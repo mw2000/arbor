@@ -125,7 +125,7 @@ impl Checkpoint {
 }
 
 /// Canonical ASCII decimal: digits only, no leading zeros, fits in u64.
-fn parse_decimal(s: &str) -> Option<u64> {
+pub fn parse_decimal(s: &str) -> Option<u64> {
     let canonical = !s.is_empty()
         && s.len() <= 20
         && s.bytes().all(|b| b.is_ascii_digit())
@@ -136,7 +136,8 @@ fn parse_decimal(s: &str) -> Option<u64> {
     s.parse::<u64>().ok()
 }
 
-fn parse_hash(s: &str) -> Option<Hash> {
+/// Canonical base64 of exactly 32 bytes.
+pub fn parse_hash(s: &str) -> Option<Hash> {
     // 32 bytes encode to exactly 44 base64 characters; check before decoding.
     if s.len() != 44 {
         return None;
@@ -260,6 +261,10 @@ impl CheckpointVerifier {
             log_keys,
             witnesses,
         })
+    }
+
+    pub fn log_keys(&self) -> &[VerifierKey] {
+        &self.log_keys
     }
 
     pub fn origin(&self) -> &str {

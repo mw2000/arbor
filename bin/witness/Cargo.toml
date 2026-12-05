@@ -1,0 +1,20 @@
+[package]
+name = "arbor-witness-bin"
+version = "0.1.0"
+edition = "2021"
+description = "HTTP tlog-witness server: cosigns checkpoints of configured transparency logs"
+
+[[bin]]
+name = "arbor-witness"
+path = "src/main.rs"
+
+[dependencies]
+arbor-tiles = { path = "../../crates/tiles" }
+arbor-witness = { path = "../../crates/witness" }
+aws-lc-rs = "1.19"
+axum = "0.7"
+base64 = "0.22"
+clap = { version = "4", features = ["derive"] }
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "net", "time", "signal"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }

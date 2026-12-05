@@ -18,6 +18,8 @@ Order of priorities: safety, performance, developer experience.
 | `crates/store` | Durable job, proof, and checkpoint storage (SQLite) |
 | `crates/server` | gRPC service; sync, job queue, and prover engine and metrics (landing) |
 | `crates/sim` | Deterministic simulation testing (DST) of the engine (landing) |
+| `crates/witness` | C2SP tlog-witness: verify consistency, cosign (Ed25519 and ML-DSA-44), per-log state behind `WitnessStore` |
+| `bin/witness` | The `arbor-witness` HTTP server (push `add-checkpoint`, pull `--follow`, monitoring) |
 | `bin/service` | The `arbor-service-bin` binary |
 
 ## Checks

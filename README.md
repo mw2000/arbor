@@ -19,12 +19,14 @@ arbor/
     log/        -- LogBackend / LogWriter traits
     trillian/   -- Trillian gRPC client: syncs log leaves, verifies roots
     tiles/      -- C2SP tlog-tiles client (Tessera, Sunlight, Rekor v2): checkpoints, witnesses, proofs
+    witness/    -- C2SP tlog-witness: cosigns checkpoints of Tessera, Rekor v2, and CT logs
     server/     -- gRPC service layer (library)
     store/      -- Proof + job storage (SQLite)
     verify/     -- Standalone verifier for all proof types
     bench/      -- Criterion benchmarks and the proving benchmark
   bin/
     service/    -- Server binary (arbor-service-bin)
+    witness/    -- Witness server binary (arbor-witness)
   examples/     -- Rust examples (bank-ledger, audit-log, supply-chain, CT)
   etc/
     docker/     -- Dockerfile and docker-compose

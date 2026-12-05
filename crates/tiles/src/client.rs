@@ -80,6 +80,11 @@ impl<F: Fetcher> TileLog<F> {
         }
     }
 
+    /// The origin this client verifies checkpoints for.
+    pub fn verifier_origin(&self) -> &str {
+        self.verifier.origin()
+    }
+
     pub fn fetcher(&self) -> &F {
         &self.fetcher
     }

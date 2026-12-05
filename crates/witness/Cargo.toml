@@ -1,0 +1,20 @@
+[package]
+name = "arbor-witness"
+version = "0.1.0"
+edition = "2021"
+description = "C2SP tlog-witness: verify consistency and cosign transparency log checkpoints"
+
+[dependencies]
+arbor-core = { path = "../core" }
+arbor-log = { path = "../log" }
+arbor-tiles = { path = "../tiles", default-features = false, features = ["ml-dsa"] }
+aws-lc-rs = "1.19"
+base64 = "0.22"
+ed25519-dalek = "2"
+sha2 = "0.10"
+thiserror = "2"
+
+[dev-dependencies]
+arbor-tiles = { path = "../tiles" }
+base64 = "0.22"
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "time"] }
