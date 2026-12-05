@@ -24,7 +24,8 @@ pub struct RemoteProverConfig {
     pub attempts_max: u32,
     /// Longest wait to connect to a worker.
     pub connect_timeout_ms: u64,
-    /// How long to wait for an idle worker when every worker is leased, per attempt.
+    /// The pause before the next lease when every worker is leased or a lease failed, so a
+    /// restarting worker gets about `attempts_max * idle_wait_ms` to come back.
     pub idle_wait_ms: u64,
 }
 
@@ -35,7 +36,9 @@ impl Default for RemoteProverConfig {
             lease_ms: 10 * 60 * 1000,
             attempts_max: 6,
             connect_timeout_ms: 2_000,
-            idle_wait_ms: 1_000,
+            // A worker process restarts (loads its Dory setup, preprocesses) in about 20 s;
+            // the 5 pauses between 6 leases give it 50 s.
+            idle_wait_ms: 10_000,
         }
     }
 }
@@ -277,6 +280,11 @@ impl Prover for RemoteProver {
             };
             warn!(%address, attempt, %error, "lease failed; re-leasing");
             errors.push(format!("{address}: {error}"));
+            // A refused connection fails in microseconds: without a pause, a restarting
+            // worker (the only one, or every one) would burn all leases before it is back.
+            if attempt + 1 < self.config.attempts_max {
+                std::thread::sleep(Duration::from_millis(self.config.idle_wait_ms));
+            }
         }
         assert_eq!(errors.len(), self.config.attempts_max as usize);
         Err(format!(

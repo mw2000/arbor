@@ -102,6 +102,22 @@ fn a_dead_worker_is_skipped() {
 }
 
 #[test]
+fn a_restarting_worker_gets_the_job_when_it_is_back() {
+    // Catches: re-leasing a refused connection at once, which burns every lease in
+    // microseconds and fails the job while the only worker restarts.
+    let address = dead();
+    let restarted = address.clone();
+    std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(80));
+        let listener = TcpListener::bind(&restarted).unwrap();
+        let prove: Arc<ProveFn> = Arc::new(|w: &AppendWitness| honest(w));
+        worker::serve(listener, prove, None)
+    });
+    let prover = RemoteProver::new(&[address], config(), None, None).unwrap();
+    assert!(prover.prove(&witness(&[100])).is_ok());
+}
+
+#[test]
 fn a_worker_not_yet_in_dns_is_skipped_not_fatal() {
     // Catches: resolving workers once at startup, which fails the service while a worker pod
     // is not ready and pins a restarted pod's old IP forever.
