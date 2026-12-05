@@ -1,0 +1,219 @@
+# The `arbor` command
+
+`arbor` runs a private, provable audit log from the shell. It has three
+audiences:
+
+- **Operators** sign entries, append them to a log, and prove each batch.
+- **Auditors** verify the proofs.
+- **Entry owners** check their own entry.
+
+Build it with `cargo build --release -p arbor-cli`. The binary is
+`target/release/arbor`. Proving needs the `jolt` CLI (see
+`etc/docker/Dockerfile`), or a pre-built guest passed with `--guest-elf`.
+Verifying needs neither.
+
+Exit codes are 0 when everything verified, 1 when a verification ran and
+failed, and 2 for a usage or I/O error.
+
+## Files
+
+| File | Who keeps it | What it is |
+| --- | --- | --- |
+| `signer.key` | operator, secret (0600) | `arbor-signing-key` JSON: a P-256 or Ed25519 secret |
+| `signer.key.pub` | public | `p256:<x‖y hex>` or `ed25519:<hex>` |
+| `*.policy` | public | Canonical policy bytes (`arbor/p1`); their hash is the policy_id |
+| `*.entries` | operator, private | One signed entry envelope per line, hex |
+| `*.entries.nonces` | operator, private | One nonce per entry, which hides it in the log |
+| `arbor-operator-state.json` | operator, private | Frontier, policy state (balances, last timestamp), salt |
+| `proofs/*.arbor-proof.json` | public | One per batch; see [proof-format.md](proof-format.md) |
+| `receipts/*.arbor-receipt.json` | that entry's owner | The entry, its nonce, and its inclusion path |
+| `arbor-verifier.key` | public | Verifier key for the guest program (`arbor setup`) |
+
+## Operator
+
+```sh
+arbor keys generate --scheme p256 --out hsm.key        # prints the public key
+arbor keys generate --scheme ed25519 --out teller.key
+arbor keys public hsm.key
+
+arbor policy create --out bank.policy \
+  --signer hsm.key.pub --signer teller.key.pub \
+  --field 1:ascii:1:64 --field 3:bytes:1:273 \
+  --time strict --ledger-tag 3 --issuer 0               # prints the policy_id
+arbor policy show bank.policy [--json]
+
+arbor sign --key hsm.key --entries day1.entries --timestamp 1796461200 \
+  --field "1=Payroll deposit" --postings-tag 3 --posting 0:debit:500000 --posting 1001:credit:500000
+
+arbor prove --log http://localhost:2025/ --log-key "$LOG_VKEY" \
+  --policy bank.policy --entries day1.entries
+```
+
+Options for each command:
+
+- `--signer` takes `p256:<hex>` (64-byte x‖y, 65-byte uncompressed, or
+  33-byte compressed), `ed25519:<hex>`, a P-256 PEM `PUBLIC KEY` (as cloud
+  KMS exports it), or a file holding any of these.
+- `--field TAG:ascii|bytes:MIN:MAX[:optional]` declares a schema field.
+  Fields not listed are rejected unless you pass `--allow-unknown-fields`.
+- `--time strict|non-decreasing` requires timestamps inside the batch window
+  and in order.
+- `--ledger-tag TAG --issuer ACCOUNT...` requires every entry's postings to
+  balance. No account other than the issuers may go negative.
+- `sign` signs the canonical `arbor/e1` envelope. P-256 signatures are
+  normalized to low s.
+
+`arbor prove` does the following, in this order:
+
+1. Checks the batch against the policy natively, so a bad batch fails at
+   once with the reason (for example `Overdraft { account: 1001 }`).
+2. Draws a random nonce per entry and writes them to `<entries>.nonces`
+   before submitting anything.
+3. Submits `commit_entry(nonce, entry)` for each entry, never the entry
+   itself, one at a time, and checks that each lands at the next index.
+4. Reads the leaves back from the log and proves exactly those.
+5. Checks the root it computed against the log's signed tree head.
+6. Proves the batch with the Jolt guest. Proving 1 to 35 signed entries
+   takes about 13 to 25 s.
+7. Writes `proofs/<old>-<new>.arbor-proof.json`, with the checkpoint anchor,
+   and one receipt per entry under `receipts/`.
+8. Only then updates the state file.
+
+If `prove` stops after submitting, rerun it with `--no-submit`. It reuses the
+same nonces, so the commitments already in the log still open. Use
+`--plain-leaves` only for a log whose entries are meant to be public.
+
+To create a Trillian tree, run
+`arbor log create-trillian-tree --endpoint localhost:8090`, which prints a
+`trillian://localhost:8090/<id>` locator to pass as `--log`.
+
+## Auditor
+
+```sh
+arbor setup --verifier-key-out arbor-verifier.key   # once; prints the key ID to publish
+arbor verify proofs/000000000000-000000000003.arbor-proof.json \
+  --verifier-key arbor-verifier.key --genesis --log-key "$LOG_VKEY"
+arbor audit proofs --verifier-key arbor-verifier.key --genesis --policy-id "$POLICY_ID" \
+  --log http://localhost:2025/ --log-key "$LOG_VKEY" \
+  --witness "$WITNESS_VKEY" --quorum 1 --report audit.json
+```
+
+**A trusted start is required.** A valid proof only says that *some* log
+with root `root_old` grew. Pass exactly one of these:
+
+| Option | Start |
+| --- | --- |
+| `--genesis` | The empty log and the genesis policy state. |
+| `--trusted-root SIZE:ROOT` | A tree head you already trust. Add `--trusted-state` to also pin the policy state. |
+| `--after PREV.arbor-proof.json` | Where a proof you already verified ended. |
+| `--checkpoint NOTE` | A signed checkpoint, verified with `--log-key` and your witness policy. |
+
+`audit` takes files and directories in any order. It orders them by
+`tree_size_old`, keeps only statements in memory, and verifies one proof at a
+time, so chains of thousands of batches are fine. A proof holds about 1,280
+leaves, or 35 signed entries. The audit stops at the first failure.
+
+Other options:
+
+- `--policy-id` pins the policy. Without it, the first batch's policy is
+  required of every later batch.
+- `--window-bounds MIN:MAX` bounds every batch window.
+- `--allow-plain-leaves` accepts batches whose log leaves are the entries
+  themselves. Without it, they fail with `leaf_mode_plain`.
+- `--witness VKEY` (repeatable) and `--quorum N` require N trusted witnesses
+  to have cosigned every checkpoint the audit uses. Cosigners show up in the
+  report. Run `arbor-witness` (`bin/witness`) to add your own witness.
+- `--log` checks the head against the live log, and is the only way to anchor
+  a Trillian log, whose roots are unsigned. Without `--log`, `audit` fails
+  unless the last batch's checkpoint anchor verified. Pass
+  `--allow-unanchored` to accept a head that is not tied to the log.
+
+## Reading an audit report
+
+```text
+Arbor audit report
+==================
+Verifier key   4ab98b4f…                       (1)
+Policy         91ceddea…
+Trusted start  size 0, root e3b0c442…7852b855  [genesis (empty log, genesis policy state)]   (2)
+
+Batches (2 verified)
+  #1   0 -> 3 (+3 entries), window [1796428800, 1796515199], zk proof ok   (3)
+        file proofs/000000000000-000000000003.arbor-proof.json
+        root_new 6c3a…
+        anchor checkpoint at size 3 (signature verified), consistent   (4)
+        witnesses: none                                                  (5)
+  #2   3 -> 4 (+1 entries), ...
+
+Head           size 4, root 2f0e…
+Anchored by    anchor + live_log                                         (6)
+Live log       http://localhost:2025/ at size 4, root 2f0e…: consistent with the head
+
+PASS: 4 entries in 2 batches were appended under the policy, from the trusted start to the head.
+```
+
+1. The verifier key every proof was checked against, and the policy every
+   batch satisfied. Compare both with what the operator published.
+2. Where the chain starts, and why you trust it.
+3. Each batch has a verified zero-knowledge proof. Its first leaf continues
+   the previous batch, and its hidden policy state continues the previous
+   batch's. It shows the public window and entry count. The entries, nonces,
+   balances, and signers stay hidden.
+4. The log signed a tree head that contains this batch's `root_new`.
+5. The witnesses that cosigned that checkpoint, with their timestamps.
+6. What ties the head to the real log: a signed `anchor`, the `live_log`,
+   or both. `NOT anchored` means the chain is internally valid but you have
+   not seen the log commit to it.
+
+On failure the report names the file and the check, for example:
+
+```text
+  FAILED  proofs/000000000003-000000000006.arbor-proof.json
+          the batch starts from 3 leaves with root caab…, but the trusted root is 0 leaves with root e3b0… [root_old_untrusted]
+FAIL: do not trust this log beyond the last verified batch.
+```
+
+`--json` prints, and `--report FILE` writes, the same report as JSON
+(`arbor-audit-report` version 1). The JSON fields are `verdict`, `batches[]`,
+`head.anchored_by`, `live_log.cosigners`, and `failure.check`. Scripts should
+branch on `failure.check`, a stable code:
+
+| Code | Meaning |
+| --- | --- |
+| `read`, `format` | The file cannot be read, or is not a valid proof file (wrong format, version, unknown field, oversized). |
+| `statement_version`, `statement_shrinks` | The statement is not version 3, or claims the log shrank. |
+| `leaf_mode_plain` | The log leaves are the entries themselves (pass `--allow-plain-leaves` for a public log). |
+| `verifier_key_mismatch` | The proof was made for a different guest program. |
+| `policy_missing`, `policy_bytes_missing`, `policy_bytes_invalid`, `policy_bytes_mismatch` | No policy was proven, or the file's policy bytes are absent, invalid, or not the ones proven. |
+| `policy_unexpected` | A different policy than expected, or than the chain's first batch. |
+| `entry_count_mismatch`, `window_invalid`, `window_outside_bounds` | The policy statement does not fit the batch or your bounds. |
+| `zk_proof_malformed`, `zk_proof_invalid` | The zero-knowledge proof is malformed, not zero-knowledge, or does not verify. |
+| `root_old_untrusted` | The batch does not start at the trusted start or where the previous batch ended. This covers a gap, a replay, or a made-up history. |
+| `state_not_chained` | The hidden policy state does not continue from the previous batch. |
+| `chain_empty`, `chain_too_long` | No proof files were found, or more than 1,048,576 were. |
+| `anchor_malformed`, `anchor_signature`, `anchor_witness_quorum` | The anchor's tree head does not parse, its signature does not verify, or too few witnesses cosigned it. |
+| `anchor_too_small`, `anchor_inconsistent` | The anchored tree head does not contain `root_new`. |
+| `head_unanchored` | Nothing ties the head to the log. |
+| `log_unavailable`, `log_rolled_back`, `log_forked` | The live log cannot be read, is smaller than the proven head, or disagrees with it. |
+
+## Entry owner
+
+```sh
+arbor receipt receipts/000000000001.arbor-receipt.json \
+  --proof proofs/000000000000-000000000003.arbor-proof.json \
+  --verifier-key arbor-verifier.key --log-key "$LOG_VKEY"
+```
+
+`arbor receipt` checks four things:
+
+1. The receipt is for the batch in the proof file.
+2. The entry opens the committed leaf with its nonce, and the inclusion path
+   leads from it to `root_new`.
+3. The batch's proof verifies.
+4. `root_new` is anchored to the log: by a signed checkpoint, or the live log
+   with `--log`.
+
+The failure codes are `receipt_statement_mismatch`,
+`receipt_index_outside_batch`, and `receipt_inclusion_invalid`, plus the proof
+and anchor codes above. Because leaves are commitments, the sibling hashes on
+the path reveal nothing about other entries.

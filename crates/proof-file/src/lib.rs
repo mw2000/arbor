@@ -151,7 +151,6 @@ impl ProofFile {
     /// Pretty-printed JSON, ending in a newline.
     pub fn to_json(&self) -> String {
         assert!(self.proof_bytes.len() <= PROOF_BYTES_MAX);
-        assert!(self.statement.tree_size_new >= self.statement.tree_size_old);
         let wire = ProofWire {
             format: PROOF_FILE_FORMAT.to_string(),
             version: PROOF_FILE_VERSION,

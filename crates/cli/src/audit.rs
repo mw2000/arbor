@@ -1,0 +1,468 @@
+//! `arbor audit`: verify a whole chain of proof files from a trusted start,
+//! and build the report.
+//!
+//! Chains can be long (a proof holds about 1,280 leaves, 35 signed entries),
+//! so the audit reads every file once to order them by `tree_size_old`,
+//! keeping only statements, then verifies them one at a time, holding one
+//! proof in memory.
+
+use std::path::{Path, PathBuf};
+
+use arbor_core::{AppendStatement, Hash};
+use arbor_proof_file::{hex, ProofFile, FILE_BYTES_MAX};
+use arbor_tiles::CheckpointVerifier;
+use serde::Serialize;
+
+use crate::check::{
+    check_anchor, check_key, check_link, check_statement, check_zk, AnchorReport, CheckError,
+    CosignerReport, Expect, ProofCheck, TreeHead, TrustedStart,
+};
+
+/// Most proof files one audit reads: about 1.3 billion leaves at 1,280 each.
+pub const AUDIT_FILES_MAX: usize = 1 << 20;
+/// Most files a directory argument may hold.
+const DIRECTORY_ENTRIES_MAX: usize = AUDIT_FILES_MAX;
+
+pub const REPORT_FORMAT: &str = "arbor-audit-report";
+pub const REPORT_VERSION: u32 = 1;
+
+#[derive(Clone, Debug, Serialize)]
+pub struct AuditReport {
+    pub format: &'static str,
+    pub version: u32,
+    /// `pass` or `fail`.
+    pub verdict: &'static str,
+    pub verifier_key_id: String,
+    pub policy_id: Option<String>,
+    pub trusted_start: StartReport,
+    pub batches: Vec<BatchReport>,
+    pub entries_total: u64,
+    pub head: Option<HeadReport>,
+    pub live_log: Option<LiveReport>,
+    pub failure: Option<FailureReport>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct StartReport {
+    pub size: u64,
+    pub root: String,
+    pub state: Option<String>,
+    pub source: String,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct BatchReport {
+    pub file: String,
+    pub tree_size_old: u64,
+    pub tree_size_new: u64,
+    pub entries: u64,
+    pub root_new: String,
+    pub window: Option<[u64; 2]>,
+    pub state_after: Option<String>,
+    pub anchor: Option<AnchorReport>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct HeadReport {
+    pub size: u64,
+    pub root: String,
+    pub state: Option<String>,
+    /// What ties the head to the log: `anchor` (a signed checkpoint in the
+    /// last proof file), `live_log`, or both. Empty when nothing does.
+    pub anchored_by: Vec<&'static str>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct LiveReport {
+    pub log: String,
+    pub size: u64,
+    pub root: String,
+    /// Witnesses whose cosignatures on the live checkpoint verified.
+    pub cosigners: Vec<CosignerReport>,
+    pub consistent: bool,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct FailureReport {
+    pub file: Option<String>,
+    pub check: &'static str,
+    pub reason: String,
+}
+
+pub struct AuditConfig {
+    pub start: TrustedStart,
+    pub expect: Expect,
+    /// Verifies checkpoint anchors; `None` leaves their signatures unchecked.
+    pub checkpoint: Option<CheckpointVerifier>,
+}
+
+/// Proof file paths from arguments: files as given, directories expanded
+/// to their `*.arbor-proof.json` files.
+pub fn collect_paths(arguments: &[PathBuf]) -> Result<Vec<PathBuf>, CheckError> {
+    let mut paths = Vec::new();
+    for argument in arguments {
+        if !argument.is_dir() {
+            paths.push(argument.clone());
+            continue;
+        }
+        let entries = std::fs::read_dir(argument)
+            .map_err(|e| CheckError::Read(format!("{}: {e}", argument.display())))?;
+        for entry in entries.take(DIRECTORY_ENTRIES_MAX) {
+            let path = entry
+                .map_err(|e| CheckError::Read(format!("{}: {e}", argument.display())))?
+                .path();
+            let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+            if name.ends_with(".arbor-proof.json") {
+                paths.push(path);
+            }
+        }
+        if paths.len() > AUDIT_FILES_MAX {
+            break;
+        }
+    }
+    if paths.is_empty() {
+        return Err(CheckError::ChainEmpty);
+    }
+    if paths.len() > AUDIT_FILES_MAX {
+        return Err(CheckError::ChainTooLong {
+            count: paths.len(),
+            max: AUDIT_FILES_MAX,
+        });
+    }
+    Ok(paths)
+}
+
+pub fn read_proof_file(path: &Path) -> Result<ProofFile, CheckError> {
+    let bytes = read_bounded(path)?;
+    Ok(ProofFile::from_json(&bytes)?)
+}
+
+pub fn read_bounded(path: &Path) -> Result<Vec<u8>, CheckError> {
+    let read = |e: std::io::Error| CheckError::Read(format!("{}: {e}", path.display()));
+    let length = std::fs::metadata(path).map_err(read)?.len();
+    if length > FILE_BYTES_MAX as u64 {
+        return Err(CheckError::Read(format!(
+            "{} is {length} bytes, over the {FILE_BYTES_MAX}-byte limit",
+            path.display()
+        )));
+    }
+    std::fs::read(path).map_err(read)
+}
+
+/// Audit the chain. Stops at the first failure and reports what passed
+/// before it. Live-log checks happen afterwards, in [`finish_with_live`].
+pub fn audit_chain(
+    arguments: &[PathBuf],
+    checker: &dyn ProofCheck,
+    config: &AuditConfig,
+) -> AuditReport {
+    let mut report = AuditReport {
+        format: REPORT_FORMAT,
+        version: REPORT_VERSION,
+        verdict: "fail",
+        verifier_key_id: hex(&checker.key_id()),
+        policy_id: config.expect.policy_id.map(|id| hex(&id)),
+        trusted_start: StartReport {
+            size: config.start.head.size,
+            root: hex(&config.start.head.root),
+            state: config.start.state.map(|s| hex(&s)),
+            source: config.start.source.clone(),
+        },
+        batches: Vec::new(),
+        entries_total: 0,
+        head: None,
+        live_log: None,
+        failure: None,
+    };
+    let fail = |report: &mut AuditReport, file: Option<&Path>, error: CheckError| {
+        report.failure = Some(FailureReport {
+            file: file.map(|p| p.display().to_string()),
+            check: error.code(),
+            reason: error.to_string(),
+        });
+    };
+    let ordered = match order_chain(arguments) {
+        Ok(ordered) => ordered,
+        Err((file, error)) => {
+            fail(&mut report, file.as_deref(), error);
+            return report;
+        }
+    };
+    let mut expect = config.expect.clone();
+    let mut head = config.start.head;
+    let mut state = config.start.state;
+    for path in &ordered {
+        let (batch, file) = match check_batch(path, checker, config, &expect, &head, state.as_ref())
+        {
+            Ok(result) => result,
+            Err(error) => {
+                fail(&mut report, Some(path), error);
+                return report;
+            }
+        };
+        if let Some(policy) = file.statement.policy {
+            expect.policy_id.get_or_insert(policy.policy_id);
+            report.policy_id = Some(hex(&policy.policy_id));
+            state = Some(policy.state_after);
+        }
+        head = TreeHead {
+            size: file.statement.tree_size_new,
+            root: file.statement.root_new,
+        };
+        report.entries_total += batch.entries;
+        report.batches.push(batch);
+    }
+    assert!(!report.batches.is_empty());
+    let anchored = report
+        .batches
+        .last()
+        .and_then(|b| b.anchor.as_ref())
+        .is_some_and(|a| a.signature_verified);
+    report.head = Some(HeadReport {
+        size: head.size,
+        root: hex(&head.root),
+        state: state.map(|s| hex(&s)),
+        anchored_by: if anchored { vec!["anchor"] } else { vec![] },
+    });
+    report.verdict = "pass";
+    report
+}
+
+/// Read every file's statement and order the chain by `tree_size_old`.
+fn order_chain(arguments: &[PathBuf]) -> Result<Vec<PathBuf>, (Option<PathBuf>, CheckError)> {
+    let paths = collect_paths(arguments).map_err(|e| (None, e))?;
+    let mut statements: Vec<(AppendStatement, PathBuf)> = Vec::with_capacity(paths.len());
+    for path in paths {
+        match read_proof_file(&path) {
+            Ok(file) => statements.push((file.statement, path)),
+            Err(error) => return Err((Some(path), error)),
+        }
+    }
+    // Stable: equal starts keep argument order, and the link check rejects
+    // the second one.
+    statements.sort_by_key(|(statement, _)| statement.tree_size_old);
+    Ok(statements.into_iter().map(|(_, path)| path).collect())
+}
+
+fn check_batch(
+    path: &Path,
+    checker: &dyn ProofCheck,
+    config: &AuditConfig,
+    expect: &Expect,
+    head: &TreeHead,
+    state: Option<&Hash>,
+) -> Result<(BatchReport, ProofFile), CheckError> {
+    let span = tracing::info_span!("audit_batch", file = %path.display());
+    let _guard = span.enter();
+    let file = read_proof_file(path)?;
+    check_statement(&file, expect)?;
+    check_link(head, state, &file.statement)?;
+    check_key(&file, checker)?;
+    let anchor = match &file.anchor {
+        Some(anchor) => Some(check_anchor(
+            &file.statement,
+            anchor,
+            config.checkpoint.as_ref(),
+        )?),
+        None => None,
+    };
+    check_zk(&file, checker)?;
+    let statement = &file.statement;
+    tracing::info!(
+        tree_size_old = statement.tree_size_old,
+        tree_size_new = statement.tree_size_new,
+        "batch verified"
+    );
+    let batch = BatchReport {
+        file: path.display().to_string(),
+        tree_size_old: statement.tree_size_old,
+        tree_size_new: statement.tree_size_new,
+        entries: statement.leaves_appended_count(),
+        root_new: hex(&statement.root_new),
+        window: statement
+            .policy
+            .map(|p| [p.window_not_before, p.window_not_after]),
+        state_after: statement.policy.map(|p| hex(&p.state_after)),
+        anchor,
+    };
+    Ok((batch, file))
+}
+
+/// Record the live log check, then require the head to be anchored unless
+/// the auditor explicitly allowed otherwise.
+pub fn finish_with_live(
+    report: &mut AuditReport,
+    live: Option<Result<LiveReport, CheckError>>,
+    allow_unanchored: bool,
+) {
+    if report.failure.is_some() {
+        report.verdict = "fail";
+        return;
+    }
+    match live {
+        Some(Ok(live)) => {
+            assert!(live.consistent);
+            if let Some(head) = report.head.as_mut() {
+                head.anchored_by.push("live_log");
+            }
+            report.live_log = Some(live);
+        }
+        Some(Err(error)) => {
+            report.failure = Some(FailureReport {
+                file: None,
+                check: error.code(),
+                reason: error.to_string(),
+            });
+        }
+        None => {}
+    }
+    let anchored = report
+        .head
+        .as_ref()
+        .is_some_and(|h| !h.anchored_by.is_empty());
+    if report.failure.is_none() && !anchored && !allow_unanchored {
+        let error = CheckError::HeadUnanchored;
+        report.failure = Some(FailureReport {
+            file: report.batches.last().map(|b| b.file.clone()),
+            check: error.code(),
+            reason: error.to_string(),
+        });
+    }
+    report.verdict = if report.failure.is_none() {
+        "pass"
+    } else {
+        "fail"
+    };
+}
+
+/// The human-readable report.
+pub fn render(report: &AuditReport) -> String {
+    let mut out = String::new();
+    let mut line = |text: String| {
+        out.push_str(&text);
+        out.push('\n');
+    };
+    line("Arbor audit report".into());
+    line("==================".into());
+    line(format!("Verifier key   {}", report.verifier_key_id));
+    line(format!(
+        "Policy         {}",
+        report.policy_id.as_deref().unwrap_or("(none)")
+    ));
+    let start = &report.trusted_start;
+    line(format!(
+        "Trusted start  size {}, root {}  [{}]",
+        start.size,
+        short(&start.root),
+        start.source
+    ));
+    line(String::new());
+    line(format!("Batches ({} verified)", report.batches.len()));
+    for (index, batch) in report.batches.iter().enumerate() {
+        render_batch(&mut line, index, batch);
+    }
+    if let Some(failure) = &report.failure {
+        line(format!(
+            "  FAILED  {}",
+            failure.file.as_deref().unwrap_or("(chain)")
+        ));
+        line(format!("          {} [{}]", failure.reason, failure.check));
+    }
+    line(String::new());
+    if let Some(head) = &report.head {
+        line(format!(
+            "Head           size {}, root {}",
+            head.size,
+            short(&head.root)
+        ));
+        let by = if head.anchored_by.is_empty() {
+            "NOT anchored to the log".to_string()
+        } else {
+            head.anchored_by.join(" + ")
+        };
+        line(format!("Anchored by    {by}"));
+    }
+    if let Some(live) = &report.live_log {
+        line(format!(
+            "Live log       {} at size {}, root {}: consistent with the head",
+            live.log,
+            live.size,
+            short(&live.root)
+        ));
+        line(format!(
+            "               witnesses: {}",
+            cosigner_list(&live.cosigners)
+        ));
+    }
+    line(String::new());
+    line(match report.verdict {
+        "pass" => format!(
+            "PASS: {} entries in {} batch{} were appended under the policy, from the trusted start to the head.",
+            report.entries_total,
+            report.batches.len(),
+            if report.batches.len() == 1 { "" } else { "es" }
+        ),
+        _ => "FAIL: do not trust this log beyond the last verified batch.".to_string(),
+    });
+    out
+}
+
+fn render_batch(line: &mut impl FnMut(String), index: usize, batch: &BatchReport) {
+    let window = batch.window.map_or("no policy".to_string(), |[a, b]| {
+        format!("window [{a}, {b}]")
+    });
+    line(format!(
+        "  #{:<3} {} -> {} (+{} entries), {window}, zk proof ok",
+        index + 1,
+        batch.tree_size_old,
+        batch.tree_size_new,
+        batch.entries
+    ));
+    line(format!("        file {}", batch.file));
+    line(format!("        root_new {}", short(&batch.root_new)));
+    let Some(anchor) = &batch.anchor else {
+        return;
+    };
+    let status = if anchor.signature_verified {
+        "signature verified".to_string()
+    } else {
+        format!(
+            "signature unchecked: {}",
+            anchor.unchecked_reason.as_deref().unwrap_or("")
+        )
+    };
+    line(format!(
+        "        anchor {} at size {} ({status}), consistent",
+        anchor.kind, anchor.size
+    ));
+    if anchor.kind == "checkpoint" {
+        line(format!(
+            "        witnesses: {}",
+            cosigner_list(&anchor.cosigners)
+        ));
+    }
+    if !anchor.other_signers.is_empty() {
+        line(format!(
+            "        untrusted signatures ignored: {}",
+            anchor.other_signers.join(", ")
+        ));
+    }
+}
+
+fn cosigner_list(cosigners: &[CosignerReport]) -> String {
+    if cosigners.is_empty() {
+        return "none".into();
+    }
+    cosigners
+        .iter()
+        .map(|c| format!("{} (t={})", c.name, c.timestamp))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+fn short(hex: &str) -> String {
+    if hex.len() <= 16 {
+        return hex.to_string();
+    }
+    format!("{}…{}", &hex[..8], &hex[hex.len() - 8..])
+}

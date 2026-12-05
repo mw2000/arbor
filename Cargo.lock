@@ -391,6 +391,35 @@ dependencies = [
 ]
 
 [[package]]
+name = "arbor-cli"
+version = "0.1.0"
+dependencies = [
+ "arbor-core",
+ "arbor-guest",
+ "arbor-log",
+ "arbor-policy",
+ "arbor-proof-file",
+ "arbor-tiles",
+ "arbor-trillian",
+ "arbor-verify",
+ "base64",
+ "clap",
+ "ed25519-dalek",
+ "getrandom 0.2.17",
+ "jolt-inlines-sha2",
+ "jolt-sdk",
+ "p256",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tempfile",
+ "thiserror",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
+]
+
+[[package]]
 name = "arbor-core"
 version = "0.1.0"
 dependencies = [

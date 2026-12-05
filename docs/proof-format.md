@@ -161,7 +161,8 @@ order:
 
 1. The file parses (format, version, shapes, limits).
 2. `statement.version` is 3, and `tree_size_new ≥ tree_size_old`. An auditor
-   that expects a private log also requires `leaf_mode` to be `"committed"`.
+   that expects a private log also requires `leaf_mode` to be `"committed"`
+   (`arbor` does unless given `--allow-plain-leaves`).
 3. `verifier_key_id` equals the ID of the auditor's verifier key.
 4. If there is a policy: `policy` decodes, and its policy ID equals
    `statement.policy.policy_id`. The policy ID also equals the one the
@@ -169,14 +170,19 @@ order:
    window is well formed and inside the bounds the auditor accepts.
 5. The zero-knowledge proof verifies under the auditor's key. The proof must
    be a BlindFold proof, and the guest must not have panicked.
-6. Chain (audit only): `tree_size_old` and `root_old` equal the previous
-   batch's `tree_size_new` and `root_new`. The first batch starts from the
-   trusted start, which is the empty tree unless the auditor gives another.
-   `state_before` equals the previous `state_after`. The first batch starts
-   from `arbor_policy::State::genesis_commitment()`.
+6. Chain: `tree_size_old` and `root_old` equal the previous batch's
+   `tree_size_new` and `root_new`, and `state_before` equals the previous
+   `state_after`. The first batch must start from a trusted start the auditor
+   names explicitly: the empty tree and
+   `arbor_policy::State::genesis_commitment()` (`--genesis`), a tree head they
+   trust (`--trusted-root`), a proof file they already verified (`--after`), or
+   a signed checkpoint (`--checkpoint`). Without one, a valid proof could start
+   from a history the operator made up, so `arbor` refuses to run.
 7. Anchor: the tree head verifies, as described in [Anchors](#anchors), and
-   `consistency` links `root_new` to it. The audit requires an anchor on the
-   last batch, the head of the chain.
+   `consistency` links `root_new` to it. The audit requires the head of the
+   chain to be tied to the log: by a signed checkpoint anchor on the last
+   batch, or by `--log`, which checks that the live log's tree extends the
+   head (no rollback, no fork).
 
 ## Versioning
 

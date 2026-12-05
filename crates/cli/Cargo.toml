@@ -1,0 +1,37 @@
+[package]
+name = "arbor-cli"
+version = "0.1.0"
+edition = "2021"
+description = "The arbor command: policies, keys, signing, proving, verifying, auditing, and receipts"
+
+[[bin]]
+name = "arbor"
+path = "src/main.rs"
+
+[dependencies]
+arbor-core = { path = "../core" }
+arbor-log = { path = "../log" }
+arbor-policy = { path = "../policy" }
+arbor-proof-file = { path = "../proof-file" }
+arbor-tiles = { path = "../tiles" }
+arbor-trillian = { path = "../trillian" }
+arbor-verify = { path = "../verify" }
+guest = { package = "arbor-guest", path = "../guest" }
+jolt-sdk = { workspace = true, features = ["host", "zk"] }
+jolt-inlines-sha2 = { workspace = true, features = ["host"] }
+
+base64 = "0.22"
+clap = { version = "4", features = ["derive"] }
+ed25519-dalek = { version = "2.1", default-features = false, features = ["fast", "std"] }
+getrandom = "0.2"
+p256 = { version = "0.13", default-features = false, features = ["ecdsa", "pkcs8", "pem", "std"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+thiserror = "2"
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "time"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+
+[dev-dependencies]
+tempfile = "3"
