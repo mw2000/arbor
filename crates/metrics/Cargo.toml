@@ -1,0 +1,8 @@
+[package]
+name = "arbor-metrics"
+version = "0.1.0"
+edition = "2021"
+description = "The shared Prometheus registry every Arbor crate registers its metrics in"
+
+[dependencies]
+prometheus = { version = "0.14", default-features = false }
