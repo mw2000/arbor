@@ -13,6 +13,7 @@ use arbor_core::{
     AppendStatement, AppendWitness, BatchTree, CommittedEntry, CompactRange, EntriesNew, Hash,
     Nonce, PolicyWitness,
 };
+use arbor_policy::transition::Transition;
 use arbor_policy::{check_batch, Entry, Manifest, Policy, PolicyId, State, Window};
 use arbor_proof_file::{hex, unhex, unhex_hash, ProofFile, ReceiptFile};
 use arbor_verify::Verifier;
@@ -184,7 +185,8 @@ fn load_state(path: &Path, log: &str, policy_id: &Hash) -> Result<Option<Operato
     }
     if file.policy_id != hex(policy_id) {
         return Err(format!(
-            "{} was proven under policy {}; a new policy needs a new state file",
+            "{} is at policy {}: pass that policy file (a signed transition switches it; \
+             a new policy without one needs a new state file)",
             path.display(),
             file.policy_id
         ));
@@ -262,7 +264,11 @@ pub fn default_window(entries: &[Vec<u8>]) -> Result<Window, String> {
     let mut first = u64::MAX;
     let mut last = 0;
     for (index, bytes) in entries.iter().enumerate() {
-        let timestamp = if Manifest::is_manifest(bytes) {
+        let timestamp = if Transition::is_transition(bytes) {
+            Transition::parse(bytes)
+                .map_err(|e| format!("leaf {index}: transition {e:?}"))?
+                .time
+        } else if Manifest::is_manifest(bytes) {
             Manifest::parse(bytes)
                 .map_err(|e| format!("leaf {index}: manifest {e:?}"))?
                 .time
@@ -557,7 +563,21 @@ pub async fn prove(options: &ProveOptions) -> Result<PathBuf, String> {
     assert_eq!(operator.tree.root(), statement.root_new);
     operator.policy_state = policy_state_after;
     operator.salt = salt_after;
-    save_state(&options.state, &locator, &policy_id, &operator)?;
+    // A proven transition switched the policy: the next batch runs under
+    // the new one, so the state file names it.
+    let checked = statement.policy.expect("proven under a policy");
+    if checked.policy_id_after != policy_id {
+        eprintln!(
+            "This batch switched the policy to {}: prove the next batch with that policy file.",
+            hex(&checked.policy_id_after)
+        );
+    }
+    save_state(
+        &options.state,
+        &locator,
+        &checked.policy_id_after,
+        &operator,
+    )?;
     Ok(out)
 }
 

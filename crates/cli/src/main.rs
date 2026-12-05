@@ -28,6 +28,7 @@ mod prove;
 mod query_policy;
 mod seq;
 mod server;
+mod transition;
 mod witness;
 
 use std::path::{Path, PathBuf};

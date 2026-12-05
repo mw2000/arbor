@@ -7,7 +7,9 @@
 # with a 2-witness quorum, a customer checks their receipt, a regulator gets
 # proven answers (payroll volume, no sanctioned payments, a balance bound)
 # instead of data, and an overdraft, a forged transfer, a false claim, an
-# edited answer, and a tampered proof are all caught.
+# edited answer, and a tampered proof are all caught. When the teller's key
+# leaks, two of three board members revoke it at once inside the log, and a
+# limit raise they announce takes effect only after its delay.
 #
 # Prerequisites (from the repository root):
 #   docker compose -f etc/docker/docker-compose.examples.yml up -d --build --wait
@@ -71,11 +73,21 @@ scene "1. Two signers and the bank's policy"
 say "The payments HSM signs with P-256; the branch teller with Ed25519."
 run arbor keys generate --scheme p256 --out hsm.key
 run arbor keys generate --scheme ed25519 --out teller.key
+for member in 1 2 3; do arbor keys generate --scheme ed25519 --out "board$member.key" >/dev/null 2>&1; done
 say "Every entry: signed by one of them, a memo and postings, timestamps in order,"
-say "debits equal credits, and only account 0 (external cash) may go negative."
-policy_id=$(arbor policy create --out bank.policy --origin "$origin" --signer hsm.key.pub --signer teller.key.pub \
-  --field 1:ascii:1:64 --field 3:bytes:1:273 --time strict --ledger-tag 3 --issuer 0)
-echo "${bold}\$ arbor policy create --out bank.policy --origin $origin --signer hsm.key.pub --signer teller.key.pub --field 1:ascii:1:64 --field 3:bytes:1:273 --time strict --ledger-tag 3 --issuer 0${reset}"
+say "debits equal credits, only account 0 (external cash) may go negative, and at most"
+say "6,000.00 per transaction. Two of three board members can change these rules (board*.key)."
+# The policy every scene uses; scene 9 changes its signers and limit.
+bank_policy() { # out limit signer-keys...
+  local out=$1 limit=$2; shift 2
+  local signers=(); for key in "$@"; do signers+=(--signer "$key"); done
+  arbor policy create --out "$out" --origin "$origin" "${signers[@]}" \
+    --field 1:ascii:1:64 --field 3:bytes:1:273 --time strict --ledger-tag 3 --issuer 0 \
+    --limit-entry-max "$limit" --admin board1.key.pub --admin board2.key.pub --admin board3.key.pub \
+    --quorum 2 --delay 300
+}
+policy_id=$(bank_policy bank.policy 600000 hsm.key.pub teller.key.pub)
+echo "${bold}\$ arbor policy create --out bank.policy --origin $origin --signer hsm.key.pub --signer teller.key.pub --field 1:ascii:1:64 --field 3:bytes:1:273 --time strict --ledger-tag 3 --issuer 0 --limit-entry-max 600000 --admin board1.key.pub --admin board2.key.pub --admin board3.key.pub --quorum 2 --delay 300${reset}"
 echo "$policy_id"
 run arbor policy show bank.policy
 
@@ -125,8 +137,9 @@ transfer() { # key time memo from to cents file
     --postings-tag 3 --posting "$4:debit:$6" --posting "$5:credit:$6" 2>/dev/null
   echo "  signed with $1: $3, $4 -> $5, $(printf '%d.%02d' $(($6 / 100)) $(($6 % 100)))"
 }
+policy_now=bank.policy   # the policy in force; a signed transition in scene 9 switches it
 prove() { # entries
-  run arbor prove --log "$log" --log-key "$log_key" --policy bank.policy --entries "$1" \
+  run arbor prove --log "$log" --log-key "$log_key" --policy "$policy_now" --entries "$1" \
     --window "$window" --guest-elf guest-elf --out-dir proofs --receipts receipts
 }
 
@@ -145,7 +158,7 @@ prove tuesday.entries
 witness_round 3 proofs/000000000003-000000000004.arbor-proof.json
 
 scene "5. What the bank cannot prove"
-transfer teller.key $((t0 + 120)) "Overdraft" 1001 5500 9999999 overdraft.entries
+transfer teller.key $((t0 + 120)) "Overdraft" 1001 5500 400000 overdraft.entries
 expect_fail arbor prove --log "$log" --log-key "$log_key" --policy bank.policy \
   --entries overdraft.entries --window "$window" --guest-elf guest-elf
 transfer teller.key $((t0 + 121)) "Small refund" 0 1001 9900 forged.entries
@@ -236,7 +249,49 @@ python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); d["statement"]["cla
 expect_fail arbor verify-disclosure edited.arbor-disclosure.json proofs --disclosure-key disclosure.key \
   --verifier-key arbor-verifier.key --genesis --log-key "$log_key"
 
-scene "9. Someone tampers with a proof file"
+scene "9. The teller's key leaks: the board revokes it at once, and raises a limit only after a delay"
+say "The same policy without the teller key only takes powers away, so a quorum may apply it immediately:"
+bank_policy bank-revoked.policy 600000 hsm.key.pub >/dev/null 2>&1
+run arbor policy transition revoke --policy bank.policy --to bank-revoked.policy --time $((t0 + 240)) --out revoke.transition
+run arbor policy transition sign revoke.transition --key board1.key
+run arbor policy transition sign revoke.transition --key board2.key
+run arbor policy transition append revoke.transition --entries wednesday.entries
+transfer hsm.key $((t0 + 241)) "Supplies" 1001 5500 10000 wednesday.entries
+prove wednesday.entries
+policy_now=bank-revoked.policy
+say "Whoever stole the teller key can still sign with it, but the log refuses the entry:"
+transfer teller.key $((t0 + 250)) "Stolen funds" 2044 666 100000 stolen.entries
+expect_fail arbor prove --log "$log" --log-key "$log_key" --policy "$policy_now" \
+  --entries stolen.entries --window "$window" --guest-elf guest-elf
+say "Raising the limit to 10,000.00 loosens the policy: announced now, in force 300 s later."
+bank_policy bank-raised.policy 1000000 hsm.key.pub >/dev/null 2>&1
+run arbor policy transition announce --policy bank-revoked.policy --to bank-raised.policy \
+  --time $((t0 + 260)) --out raise.transition
+run arbor policy transition sign raise.transition --key board2.key
+run arbor policy transition sign raise.transition --key board3.key
+run arbor policy transition append raise.transition --entries thursday.entries
+prove thursday.entries
+say "Until then an 8,000.00 deposit is over the limit, and activating one second early is refused:"
+transfer hsm.key $((t0 + 300)) "Wire deposit" 0 1001 800000 wire-early.entries
+expect_fail arbor prove --log "$log" --log-key "$log_key" --policy "$policy_now" \
+  --entries wire-early.entries --window "$window" --guest-elf guest-elf
+run arbor policy transition activate --policy bank-revoked.policy --to bank-raised.policy \
+  --time $((t0 + 559)) --out early.transition
+arbor policy transition append early.transition --entries activate-early.entries 2>/dev/null
+expect_fail arbor prove --log "$log" --log-key "$log_key" --policy "$policy_now" \
+  --entries activate-early.entries --window "$window" --guest-elf guest-elf
+say "At its effective time anyone may activate it (no signatures), and the deposit goes through:"
+run arbor policy transition activate --policy bank-revoked.policy --to bank-raised.policy \
+  --time $((t0 + 560)) --out activate.transition
+arbor policy transition append activate.transition --entries friday.entries 2>/dev/null
+transfer hsm.key $((t0 + 561)) "Wire deposit" 0 1001 800000 friday.entries
+prove friday.entries
+policy_now=bank-raised.policy
+say "The auditor, who trusts only the starting policy, sees every change and that each was proven:"
+run arbor audit proofs --verifier-key arbor-verifier.key --genesis --policy-id "$policy_id" \
+  --log "$log" --log-key "$log_key"
+
+scene "10. Someone tampers with a proof file"
 mkdir tampered
 cp proofs/000000000000-000000000003.arbor-proof.json tampered/
 say "Tuesday's proof, with its public window narrowed by one second:"

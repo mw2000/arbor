@@ -81,6 +81,12 @@ Options for each command:
   entries with one signed `arbor/m3` manifest instead of one signature each
   (an HSM signing a whole run of payments). Entries outside a manifest still
   need their own signature.
+- `--limit-entry-max AMOUNT [--limit-period S --limit-period-max AMOUNT]` caps
+  what one signer moves per transaction and per period (needs `--ledger-tag`
+  and `--time`).
+- `--admin KEY... --quorum N --delay S` adds governance: `N` of the admins
+  (default: a majority) may change the policy with a signed transition. A
+  policy without admins can never change.
 
 Signing a batch with one manifest:
 
@@ -134,6 +140,44 @@ log's latest checkpoint, then the signed checkpoint. POST it to
 `/add-checkpoint`, or wrap it with proof files for an attesting witness's
 `/arbor/attest-checkpoint` (see [witness.md](witness.md) and
 `scripts/demo.sh`).
+
+### Changing the policy
+
+A governed policy changes inside the log, at a transition leaf the guest
+checks like any other, so every auditor sees and verifies every change.
+Write the new policy with `arbor policy create`, then:
+
+```sh
+# A leaked key: a change that only takes powers away applies at its leaf.
+arbor policy transition revoke --policy bank.policy --to bank-revoked.policy --out revoke.transition
+arbor policy transition sign revoke.transition --key board1.key    # each admin, in turn
+arbor policy transition sign revoke.transition --key board2.key
+arbor policy transition append revoke.transition --entries day2.entries
+arbor prove ... --policy bank.policy --entries day2.entries          # the policy in force
+
+# Anything else (a new signer, a higher limit) is announced, then waits out the delay.
+arbor policy transition announce --policy bank-revoked.policy --to bank-raised.policy --out raise.transition
+#   ... sign by a quorum, append, prove ...
+arbor policy transition activate --policy bank-revoked.policy --to bank-raised.policy --out activate.transition
+arbor policy transition append activate.transition --entries day3.entries
+```
+
+- `revoke` refuses a new policy that does more than remove signers,
+  approvers, or onboarding admins. It takes effect at its own `--time`.
+- `announce` takes effect at `--time` plus the delay, or a later
+  `--effective-time`. Until then every proof's statement shows it as pending.
+- `activate` needs no signatures; anyone may append it. Its effective time
+  comes from the operator state's pending announcement. The guest refuses it
+  before that time (`TransitionTooEarly`), and the CLI does not pre-check
+  this, so an early attempt fails in `arbor prove`.
+- The transition file (`arbor-policy-transition` version 1, JSON) holds the
+  unsigned leaf and the old policy's admin keys. It is public. `sign` checks
+  the key is an admin and has not signed yet, `show` lists who signed, and
+  `append` checks every signature and the quorum, then appends the leaf.
+  `--time` (default now) must be after every earlier leaf in the log.
+- Prove each batch with the policy in force at its start. After a batch that
+  switches the policy, `arbor prove` records the new policy ID in the state
+  file and refuses the old policy file for the next batch.
 
 To create a Trillian tree, run
 `arbor log create-trillian-tree --endpoint localhost:8090`, which prints a
@@ -223,6 +267,8 @@ Arbor audit report
 ==================
 Verifier key   4ab98b4f…                       (1)
 Policy         91ceddea…
+Policy changes leaf 4: 5d1f0b2a… by signed transition                   (7)
+Announced      e81c44d0… takes effect at 1796462100 (proven, not yet in force)
 Trusted start  size 0, root e3b0c442…7852b855  [genesis (empty log, genesis policy state)]   (2)
 
 Batches (2 verified)
@@ -242,7 +288,8 @@ PASS: 4 entries in 2 batches were appended under the policy, from the trusted st
 
 1. The verifier key every proof was checked against, and the policy every
    batch satisfied. Compare both with what the operator published.
-2. Where the chain starts, and why you trust it.
+2. Where the chain starts, and why you trust it. `Policy` is the policy the
+   chain started under (compare it with `--policy-id`).
 3. Each batch has a verified zero-knowledge proof. Its first leaf continues
    the previous batch, and its hidden policy state continues the previous
    batch's. It shows the public window and what it appended: entries, plus
@@ -253,6 +300,12 @@ PASS: 4 entries in 2 batches were appended under the policy, from the trusted st
 6. What ties the head to the real log: a signed `anchor`, the `live_log`,
    or both. `NOT anchored` means the chain is internally valid but you have
    not seen the log commit to it.
+7. Every policy switch the guest proved: the transition leaf's index and the
+   policy in force after it (the last line is the policy at the head). Each
+   needed a quorum of the previous policy's admins, and a loosening one waited
+   out its delay. `Announced` is a change signed but not yet in force. In
+   JSON: `policy_changes[]` (`leaf_index`, `from`, `to`) and
+   `policy_announced`.
 
 When the head batch ends inside a signed manifest that continues into the
 next batch, the PASS line adds "The last N entries are under a signed

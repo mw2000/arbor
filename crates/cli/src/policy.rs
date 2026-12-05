@@ -7,8 +7,8 @@ use std::path::PathBuf;
 
 use arbor_policy::rules::ledger::{Posting, Side};
 use arbor_policy::{
-    FieldKind, FieldRule, LedgerRule, ManifestRule, Policy, SchemaRule, SignerKey, SignerRule,
-    TimeRule, ENTRY_BYTES_MAX, LEDGER_POSTINGS_MAX,
+    FieldKind, FieldRule, GovernanceRule, LedgerRule, LimitRule, ManifestRule, Policy, SchemaRule,
+    SignerKey, SignerRule, TimeRule, ENTRY_BYTES_MAX, LEDGER_POSTINGS_MAX,
 };
 use arbor_proof_file::hex;
 
@@ -27,6 +27,12 @@ pub enum PolicyCommand {
         policy: PathBuf,
         #[arg(long)]
         json: bool,
+    },
+    /// Change the policy inside the log with a signed transition: build it,
+    /// collect the admins' signatures, and append it to a batch file.
+    Transition {
+        #[command(subcommand)]
+        command: crate::transition::TransitionCommand,
     },
 }
 
@@ -66,6 +72,28 @@ pub struct CreateArgs {
     /// (`arbor sign --manifest`) instead of signing each. Needs --signer.
     #[arg(long, value_name = "N")]
     manifest_entries_max: Option<u16>,
+    /// A governance admin, who may sign policy transitions (repeatable; a key
+    /// or a file with one, as for --signer). Without admins the policy can
+    /// never change.
+    #[arg(long = "admin", value_name = "KEY")]
+    admins: Vec<String>,
+    /// Distinct admins that must sign a transition. Default: a majority.
+    #[arg(long, requires = "admins")]
+    quorum: Option<u8>,
+    /// Seconds between announcing a change that loosens the policy and its
+    /// taking effect. Revocations (changes that only take powers away) skip it.
+    #[arg(long, default_value_t = 0, requires = "admins")]
+    delay: u64,
+    /// Most one signer may move in one transaction (per-signer limit; needs
+    /// --ledger-tag and --time).
+    #[arg(long, value_name = "AMOUNT")]
+    limit_entry_max: Option<u64>,
+    /// The limit period in seconds (with --limit-entry-max).
+    #[arg(long, default_value_t = 86_400, requires = "limit_entry_max")]
+    limit_period: u64,
+    /// Most one signer may move per period. Default: unlimited.
+    #[arg(long, value_name = "AMOUNT", requires = "limit_entry_max")]
+    limit_period_max: Option<u64>,
 }
 
 pub fn run(command: PolicyCommand) -> Result<(), String> {
@@ -103,7 +131,24 @@ pub fn run(command: PolicyCommand) -> Result<(), String> {
             }
             Ok(())
         }
+        PolicyCommand::Transition { command } => crate::transition::run(command),
     }
+}
+
+/// Read and decode a policy file, bounded by `POLICY_FILE_BYTES_MAX`.
+/// Returns the canonical bytes and the decoded policy.
+pub fn load(path: &std::path::Path) -> Result<(Vec<u8>, Policy), String> {
+    let length = std::fs::metadata(path)
+        .map_err(|e| format!("{}: {e}", path.display()))?
+        .len();
+    if length > POLICY_FILE_BYTES_MAX {
+        return Err(format!("{} is too large for a policy", path.display()));
+    }
+    let bytes = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let policy = Policy::decode(&bytes)
+        .map_err(|e| format!("{}: not a canonical policy: {e:?}", path.display()))?;
+    assert_eq!(policy.encode(), bytes);
+    Ok((bytes, policy))
 }
 
 fn build(args: &CreateArgs) -> Result<Policy, String> {
@@ -160,6 +205,26 @@ fn build(args: &CreateArgs) -> Result<Policy, String> {
     // signed entry from being appended twice.
     if args.time.is_none() && (policy.signer.is_some() || policy.ledger.is_some()) {
         policy.time = Some(TimeRule { strict: true });
+    }
+    if let Some(entry_max) = args.limit_entry_max {
+        policy.limit = Some(LimitRule {
+            entry_max,
+            period: args.limit_period,
+            period_max: args.limit_period_max.unwrap_or(u64::MAX),
+        });
+    }
+    if !args.admins.is_empty() {
+        let mut admins = Vec::with_capacity(args.admins.len());
+        for admin in &args.admins {
+            admins.push(parse_public_key(&text_or_file(admin)?)?);
+        }
+        admins.sort_by_key(SignerKey::id);
+        let majority = u8::try_from(admins.len() / 2 + 1).map_err(|_| "too many admins")?;
+        policy.governance = Some(GovernanceRule {
+            admins,
+            quorum: args.quorum.unwrap_or(majority),
+            delay: args.delay,
+        });
     }
     policy.manifest = args
         .manifest_entries_max
@@ -306,6 +371,31 @@ pub fn describe(policy: &Policy) -> String {
         )),
         None => out.push_str("manifest  none: every entry carries its own signature\n"),
     }
+    if let Some(rule) = &policy.limit {
+        let period_max = if rule.period_max == u64::MAX {
+            "unlimited".to_string()
+        } else {
+            rule.period_max.to_string()
+        };
+        out.push_str(&format!(
+            "limit     each signer moves at most {} per transaction and {period_max} per {} s\n",
+            rule.entry_max, rule.period
+        ));
+    }
+    match &policy.governance {
+        Some(rule) => {
+            out.push_str(&format!(
+                "governance {} of {} admins sign a change; loosening waits {} s, revocation is immediate:\n",
+                rule.quorum,
+                rule.admins.len(),
+                rule.delay
+            ));
+            for key in &rule.admins {
+                out.push_str(&format!("            {}\n", key_text(key)));
+            }
+        }
+        None => out.push_str("governance none: this policy can never change\n"),
+    }
     out
 }
 
@@ -327,5 +417,12 @@ fn describe_json(policy: &Policy) -> serde_json::Value {
             "postings_tag": r.postings_tag, "issuers": r.issuers,
         })),
         "manifest": policy.manifest.map(|r| serde_json::json!({ "entries_max": r.entries_max })),
+        "limit": policy.limit.map(|r| serde_json::json!({
+            "entry_max": r.entry_max, "period": r.period, "period_max": r.period_max,
+        })),
+        "governance": policy.governance.as_ref().map(|r| serde_json::json!({
+            "admins": r.admins.iter().map(format_public_key).collect::<Vec<_>>(),
+            "quorum": r.quorum, "delay": r.delay,
+        })),
     })
 }

@@ -695,7 +695,11 @@ pub fn render(report: &DisclosureReport) -> String {
         "Audited chain  {} ({} batches, {}, head {head})",
         chain.verdict.to_uppercase(),
         chain.batches.len(),
-        audit::counts(chain.entries_total, chain.manifests_total)
+        audit::counts(
+            chain.entries_total,
+            chain.manifests_total,
+            chain.transitions_possible,
+        )
     ));
     if chain.verdict != "pass" {
         line(String::new());

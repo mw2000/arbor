@@ -38,7 +38,14 @@ pub struct AuditReport {
     /// `pass` or `fail`.
     pub verdict: &'static str,
     pub verifier_key_id: String,
+    /// The policy the chain started under.
     pub policy_id: Option<String>,
+    /// Every proven policy switch, in log order: signed transitions the guest
+    /// checked. The policy in force at the head is the last `to`.
+    pub policy_changes: Vec<PolicyChangeReport>,
+    /// A change the governance admins announced that has not taken effect
+    /// at the head.
+    pub policy_announced: Option<AnnouncedReport>,
     /// The log origin the policy governs; every anchor, the live log, and
     /// the witnesses' checkpoints must be that log.
     pub origin: Option<String>,
@@ -48,6 +55,9 @@ pub struct AuditReport {
     pub leaves_total: u64,
     pub entries_total: u64,
     pub manifests_total: u64,
+    /// Whether any batch may hold policy transition leaves, which
+    /// `entries_total` then counts: the statement does not count them yet.
+    pub transitions_possible: bool,
     pub head: Option<HeadReport>,
     pub live_log: Option<LiveReport>,
     /// What each `--witness-url` showed.
@@ -56,6 +66,20 @@ pub struct AuditReport {
     pub witness_quorum: Option<QuorumReport>,
     pub attestation: Option<AttestationReport>,
     pub failure: Option<FailureReport>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct PolicyChangeReport {
+    /// The transition leaf; the leaves after it follow `to`.
+    pub leaf_index: u64,
+    pub from: String,
+    pub to: String,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct AnnouncedReport {
+    pub policy_id: String,
+    pub effective_time: u64,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -85,6 +109,9 @@ pub struct BatchReport {
     /// Entries this batch appended, and manifest leaves; they sum to `leaves`.
     pub entries: u64,
     pub manifests: u64,
+    /// The batch switched the policy or carries an announced change, so
+    /// `entries` may include policy transition leaves.
+    pub transitions_possible: bool,
     pub root_new: String,
     pub window: Option<[u64; 2]>,
     pub state_after: Option<String>,
@@ -198,6 +225,8 @@ pub fn audit_chain(
         verdict: "fail",
         verifier_key_id: hex(&checker.key_id()),
         policy_id: config.expect.policy_id.map(|id| hex(&id)),
+        policy_changes: Vec::new(),
+        policy_announced: None,
         origin: None,
         trusted_start: StartReport {
             size: config.start.head.size,
@@ -208,6 +237,7 @@ pub fn audit_chain(
         batches: Vec::new(),
         leaves_total: 0,
         entries_total: 0,
+        transitions_possible: false,
         manifests_total: 0,
         head: None,
         live_log: None,
@@ -249,7 +279,7 @@ pub fn audit_chain(
         };
         if let Some(policy) = file.statement.policy {
             expect.policy_id.get_or_insert(policy.policy_id);
-            report.policy_id = Some(hex(&policy.policy_id));
+            report.policy_id.get_or_insert(hex(&policy.policy_id));
             // The guest refuses a transition to another origin, so every
             // batch of the chain names the same one.
             let origin = file.policy().ok().flatten().map(|p| p.origin);
@@ -269,6 +299,7 @@ pub fn audit_chain(
         report.leaves_total += batch.leaves;
         report.entries_total += batch.entries;
         report.manifests_total += batch.manifests;
+        report.transitions_possible |= batch.transitions_possible;
         report.batches.push(batch);
     }
     assert!(!report.batches.is_empty());
@@ -277,6 +308,22 @@ pub fn audit_chain(
         .last()
         .and_then(|b| b.anchor.as_ref())
         .is_some_and(|a| a.signature_verified);
+    let statements: Vec<AppendStatement> = report.batches.iter().map(|b| b.statement).collect();
+    report.policy_changes = arbor_chain::policy_changes(&statements)
+        .into_iter()
+        .map(|change| PolicyChangeReport {
+            leaf_index: change.leaf_index,
+            from: hex(&change.from),
+            to: hex(&change.to),
+        })
+        .collect();
+    report.policy_announced = statements.last().and_then(|s| s.policy).and_then(|p| {
+        p.pending_policy_id.map(|id| AnnouncedReport {
+            policy_id: hex(&id),
+            effective_time: p.pending_effective_time,
+        })
+    });
+    assert!(report.policy_changes.len() <= statements.len());
     report.head = Some(HeadReport {
         size: head.tree_size,
         root: hex(&head.root),
@@ -354,6 +401,9 @@ fn check_batch(
         leaves: statement.leaves_appended_count(),
         entries: statement.leaves_appended_count() - manifests,
         manifests,
+        transitions_possible: statement
+            .policy
+            .is_some_and(|p| p.transition_index.is_some() || p.pending_policy_id.is_some()),
         root_new: hex(&statement.root_new),
         window: statement
             .policy
@@ -513,6 +563,24 @@ pub fn render(report: &AuditReport) -> String {
         "Policy         {}",
         report.policy_id.as_deref().unwrap_or("(none)")
     ));
+    for (index, change) in report.policy_changes.iter().enumerate() {
+        line(format!(
+            "{}leaf {}: {} by signed transition",
+            if index == 0 {
+                "Policy changes "
+            } else {
+                "               "
+            },
+            change.leaf_index,
+            change.to
+        ));
+    }
+    if let Some(announced) = &report.policy_announced {
+        line(format!(
+            "Announced      {} takes effect at {} (proven, not yet in force)",
+            announced.policy_id, announced.effective_time
+        ));
+    }
     let start = &report.trusted_start;
     line(format!(
         "Trusted start  size {}, root {}  [{}]",
@@ -600,7 +668,11 @@ pub fn render(report: &AuditReport) -> String {
     line(match report.verdict {
         "pass" => format!(
             "PASS: {} in {} batch{} were appended under the policy, from the trusted start to the head.",
-            counts(report.entries_total, report.manifests_total),
+            counts(
+                report.entries_total,
+                report.manifests_total,
+                report.transitions_possible
+            ),
             report.batches.len(),
             if report.batches.len() == 1 { "" } else { "es" }
         ),
@@ -617,8 +689,13 @@ pub fn render(report: &AuditReport) -> String {
 }
 
 /// "3 entries + 1 manifest", or "3 entries" when there are no manifests.
-pub fn counts(entries: u64, manifests: u64) -> String {
-    let entries_text = format!("{entries} entr{}", if entries == 1 { "y" } else { "ies" });
+/// With `transitions`, the statement counted policy transition leaves as
+/// entries, and the text says so.
+pub fn counts(entries: u64, manifests: u64, transitions: bool) -> String {
+    let entries_text = match transitions {
+        false => format!("{entries} entr{}", if entries == 1 { "y" } else { "ies" }),
+        true => format!("{entries} entries and policy transitions"),
+    };
     match manifests {
         0 => entries_text,
         1 => format!("{entries_text} + 1 manifest"),
@@ -635,7 +712,7 @@ fn render_batch(line: &mut impl FnMut(String), index: usize, batch: &BatchReport
         index + 1,
         batch.tree_size_old,
         batch.tree_size_new,
-        counts(batch.entries, batch.manifests)
+        counts(batch.entries, batch.manifests, batch.transitions_possible)
     ));
     line(format!("        file {}", batch.file));
     line(format!("        root_new {}", short(&batch.root_new)));

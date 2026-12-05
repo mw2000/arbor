@@ -230,6 +230,52 @@ fn manifest_leaves_are_reported_apart_from_entries() {
 }
 
 #[test]
+fn the_report_lists_proven_policy_changes_and_announcements() {
+    let mut chain = chain(&[3, 2]);
+    let report = run_audit(&chain.files, &config(&chain.log, 0));
+    assert!(report.policy_changes.is_empty());
+    assert!(report.policy_announced.is_none());
+    let start = report.policy_id.clone().unwrap();
+    // The guest sets these when a transition leaf switches the policy or an
+    // announcement is pending; the fake checker accepts the proof.
+    let policy = chain.files[1].statement.policy.as_mut().unwrap();
+    policy.transition_index = Some(1);
+    policy.policy_id_after = [7; 32];
+    policy.pending_policy_id = Some([9; 32]);
+    policy.pending_effective_time = 4_000;
+    let report = run_audit(&chain.files, &config(&chain.log, 0));
+    assert_eq!(report.verdict, "pass", "{:?}", report.failure);
+    // The policy line stays the one the chain started under.
+    assert_eq!(report.policy_id.as_deref(), Some(start.as_str()));
+    assert_eq!(report.policy_changes.len(), 1);
+    assert_eq!(report.policy_changes[0].leaf_index, 4);
+    assert_eq!(report.policy_changes[0].from, start);
+    assert_eq!(report.policy_changes[0].to, hex(&[7; 32]));
+    let text = crate::audit::render(&report);
+    assert!(
+        text.contains(&format!("Policy changes leaf 4: {}", hex(&[7; 32]))),
+        "{text}"
+    );
+    assert!(
+        text.contains(&format!(
+            "Announced      {} takes effect at 4000",
+            hex(&[9; 32])
+        )),
+        "{text}"
+    );
+    // The statement does not count transition leaves apart from entries yet,
+    // so the counts must not claim they are all entries.
+    assert!(
+        text.contains("3 -> 5 (+2 entries and policy transitions)"),
+        "{text}"
+    );
+    assert!(
+        text.contains("PASS: 5 entries and policy transitions in 2 batches"),
+        "{text}"
+    );
+}
+
+#[test]
 fn a_head_under_an_open_manifest_is_reported_as_not_yet_signed() {
     let mut chain = chain(&[3, 2]);
     let report = run_audit(&chain.files, &config(&chain.log, 0));
