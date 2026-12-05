@@ -486,13 +486,16 @@ pub async fn prove(options: &ProveOptions) -> Result<PathBuf, String> {
         ));
     }
 
+    let state_before =
+        guest::open_policy_state(&policy_bytes, &operator.policy_state, window, &entries_new)
+            .map_err(|e| format!("policy check: {e:?}"))?;
     let witness = AppendWitness {
         frontier_old: operator.tree.frontier().to_vec(),
         tree_size_old: size_old,
         entries_new,
         policy: Some(PolicyWitness {
             policy_bytes: policy_bytes.clone(),
-            state_before: operator.policy_state.encode(),
+            state_before,
             salt_before: operator.salt,
             salt_after,
             window_not_before: window.not_before,

@@ -24,6 +24,12 @@ all-zero salt. Without this check, a prover could restart from a state of its ch
 example one with fake balances. Each batch uses a fresh random salt, so equal states do not
 produce equal commitments.
 
+The guest does not need the whole state. `open_for_batch` runs the check natively, records
+every account a rule touches, and returns a `PartialState`: the meta, those accounts, and a
+multiproof against the account tree. Checking the batch against it gives the same verdict and
+the same commitments as the full state (property-tested in `tests/compose.rs`), at a cost of
+about log2(accounts) hashes per touched account instead of one per account in the state.
+
 ## Rules
 
 A policy has at most one of each rule. The rules are checked in this order, and the first

@@ -192,6 +192,42 @@ fn forged_state_opens_a_different_commitment() {
 }
 
 #[test]
+fn partial_opening_proves_the_same_claim_and_cannot_be_forged() {
+    let (state, salt, state_after) = ledger_state();
+    let witness = |bytes: Vec<u8>, account: u64| {
+        DisclosureWitness::Balance(BalanceWitness {
+            state: bytes,
+            salt,
+            account,
+            bound: BalanceBound::AtLeast(350),
+        })
+    };
+    let opening = PartialState::open(&state, &[10]).encode();
+    let full = disclose_open(&witness(state.encode(), 10)).unwrap();
+    assert_eq!(disclose_open(&witness(opening.clone(), 10)).unwrap(), full);
+    let Claim::Balance(claim) = full.claim else {
+        panic!("balance claim expected")
+    };
+    assert_eq!(claim.state, state_after.0);
+
+    // Account 10's balance edited in the opening, with the honest multiproof.
+    // Offsets: magic 8, meta, opened_count 4, then { account 8, balance 8 }.
+    let balance_at = 8 + state.encode_meta().len() + 4 + 8;
+    let mut forged = opening.clone();
+    forged[balance_at..balance_at + 8].copy_from_slice(&1_000_000i64.to_le_bytes());
+    let Claim::Balance(claim) = disclose_open(&witness(forged, 10)).unwrap().claim else {
+        panic!("balance claim expected")
+    };
+    assert_ne!(claim.state, state_after.0);
+
+    // An opening that leaves the account out proves nothing about it.
+    assert!(matches!(
+        disclose_open(&witness(opening, 11)),
+        Err(DisclosureError::StateMalformed(_))
+    ));
+}
+
+#[test]
 fn non_canonical_state_is_rejected() {
     let (state, salt, _) = ledger_state();
     let mut bytes = state.encode();

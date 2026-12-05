@@ -117,13 +117,16 @@ impl Operator {
         let salt_after = fresh_salt();
         let entries_new = EntriesNew::Committed(entries.clone());
         let log_leaves = entries_new.log_leaves();
+        let state_before =
+            guest::open_policy_state(&self.policy_bytes, &self.state, window, &entries_new)
+                .expect("checked above");
         let witness = AppendWitness {
             frontier_old: self.tree.frontier().to_vec(),
             tree_size_old: self.tree.size(),
             entries_new,
             policy: Some(PolicyWitness {
                 policy_bytes: self.policy_bytes.clone(),
-                state_before: self.state.encode(),
+                state_before,
                 salt_before: self.salt,
                 salt_after,
                 window_not_before: window.not_before,

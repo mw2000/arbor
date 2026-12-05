@@ -65,7 +65,7 @@ const STATE_COMMITMENT_DOMAIN: &[u8] = b"arbor/state/v2";
 /// The account flag an onboarding entry sets: the account may be a
 /// counterparty to ledger postings.
 pub const ACCOUNT_FLAG_ONBOARDED: u8 = 1;
-const ACCOUNT_FLAGS_ALL: u8 = ACCOUNT_FLAG_ONBOARDED;
+pub(crate) const ACCOUNT_FLAGS_ALL: u8 = ACCOUNT_FLAG_ONBOARDED;
 /// Bytes of one account record in the full encoding.
 pub const ACCOUNT_RECORD_BYTES: usize = 8 + 8 + 1;
 const SIGNER_RECORD_BYTES: usize = 32 + 8 + 8 + 8 + 8;
@@ -352,8 +352,32 @@ impl State {
         accounts_tree::root(&self.account_leaves())
     }
 
+    /// This state without its accounts: the meta a partial state carries.
+    pub(crate) fn without_accounts(&self) -> State {
+        State {
+            last_timestamp: self.last_timestamp,
+            balances: Vec::new(),
+            counterparties: Vec::new(),
+            seqs: self.seqs.clone(),
+            spends: self.spends.clone(),
+            open: self.open,
+        }
+    }
+
     /// The meta encoding: everything but the account records.
     pub fn encode_meta(&self) -> Vec<u8> {
+        self.encode_meta_with(self.account_count(), self.counterparty_count())
+    }
+
+    /// The meta encoding with counts given by the caller: a partial state
+    /// holds only some accounts but knows the totals.
+    pub(crate) fn encode_meta_with(
+        &self,
+        account_count: usize,
+        counterparty_count: usize,
+    ) -> Vec<u8> {
+        assert!(counterparty_count <= account_count);
+        assert!(account_count <= STATE_ACCOUNTS_MAX as usize);
         let signers = self.signer_records();
         let mut out = Vec::with_capacity(
             8 + 9 + 8 + 2 + signers.len() * SIGNER_RECORD_BYTES + 1 + OPEN_RECORD_BYTES,
@@ -361,13 +385,10 @@ impl State {
         out.extend_from_slice(&STATE_MAGIC);
         put_u8(&mut out, u8::from(self.last_timestamp.is_some()));
         put_u64(&mut out, self.last_timestamp.unwrap_or(0));
+        put_u32(&mut out, u32::try_from(account_count).expect("bounded"));
         put_u32(
             &mut out,
-            u32::try_from(self.account_count()).expect("bounded"),
-        );
-        put_u32(
-            &mut out,
-            u32::try_from(self.counterparty_count()).expect("bounded"),
+            u32::try_from(counterparty_count).expect("bounded"),
         );
         put_u16(&mut out, u16::try_from(signers.len()).expect("bounded"));
         for (signer, seq, spend) in &signers {
@@ -441,7 +462,7 @@ impl State {
 }
 
 /// The meta, with the declared account and counterparty counts.
-fn decode_meta(reader: &mut Reader<'_>) -> Result<(State, u32, u32), DecodeError> {
+pub(crate) fn decode_meta(reader: &mut Reader<'_>) -> Result<(State, u32, u32), DecodeError> {
     if reader.array::<8>()? != STATE_MAGIC {
         return Err(DecodeError::BadHeader);
     }

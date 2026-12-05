@@ -22,9 +22,9 @@
 use arbor_core::{commit_entry, CommittedEntry};
 use arbor_policy::rules::ledger::{encode_postings, Posting, Side};
 use arbor_policy::{
-    build_manifest, check_batch, Checker, EntryBuilder, LedgerRule, Manifest, ManifestRule, Policy,
-    PolicyState, Rejection, Salt, SignerKey, SignerRule, State, StateCommitment, StateError,
-    Statement, TimeRule, Violation, Window,
+    build_manifest, check_batch, open_for_batch, Checker, EntryBuilder, LedgerRule, Manifest,
+    ManifestRule, PartialState, Policy, PolicyState, Rejection, Salt, SignerKey, SignerRule, State,
+    StateCommitment, StateError, Statement, TimeRule, Violation, Window,
 };
 use ed25519_dalek::{Signer, SigningKey};
 use std::cell::RefCell;
@@ -539,4 +539,47 @@ fn partial_states_match_the_full_state_or_halt_on_the_missing_account() {
         halted >= 200 && hidden_unread >= 200,
         "{halted} halted, {hidden_unread} unread"
     );
+}
+
+#[test]
+fn partial_states_from_open_for_batch_prove_what_the_full_state_proves() {
+    // The guest checks each batch against open_for_batch's opening. Its
+    // statement, both state commitments included, must equal the full
+    // state's while accounts appear, change and vanish among many others.
+    let world = world();
+    for seed in 1..=SEQUENCES {
+        let mut rng = Rng(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15));
+        let leaves = sequence(&world, &mut rng);
+        let mut state = State::default();
+        for account in 0..rng.below(200) {
+            state
+                .set_balance(1000 + account * 7, 1 + account as i64)
+                .unwrap();
+        }
+        let mut start = 0;
+        while start < leaves.len() {
+            let end = (start + 1 + rng.below(6) as usize).min(leaves.len());
+            let entries = committed(&leaves[start..end]);
+            let full = check_batch(
+                &world.bytes,
+                state.clone(),
+                &[3; 32],
+                &[4; 32],
+                WINDOW,
+                &entries,
+            );
+            let partial = open_for_batch(&world.bytes, &state, WINDOW, &entries).and_then(|p| {
+                let p = PartialState::decode(&p.encode()).unwrap();
+                check_batch(&world.bytes, p, &[3; 32], &[4; 32], WINDOW, &entries)
+            });
+            assert_eq!(
+                partial.as_ref().map(|(statement, _)| statement),
+                full.as_ref().map(|(statement, _)| statement),
+                "seed {seed}"
+            );
+            let Ok((_, next)) = full else { break };
+            state = next;
+            start = end;
+        }
+    }
 }

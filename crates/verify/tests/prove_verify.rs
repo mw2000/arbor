@@ -116,10 +116,18 @@ fn witness_with_policy() -> AppendWitness {
     entries[0].entry = build_manifest(&policy.id(), &signer, 1, 1_005, &commitments, |m| {
         key.sign(m).to_bytes()
     });
+    // The state goes in as a partial opening, the way provers send it.
+    let window = arbor_policy::Window {
+        not_before: 1_000,
+        not_after: 2_000,
+    };
+    let state_before =
+        guest::open_policy_state(&policy.encode(), &State::default(), window, &leaves).unwrap();
+    assert!(state_before.starts_with(&arbor_policy::PARTIAL_MAGIC));
     witness.entries_new = leaves;
     witness.policy = Some(PolicyWitness {
         policy_bytes: policy.encode(),
-        state_before: State::default().encode(),
+        state_before,
         salt_before: [0; 32],
         salt_after: [0x5a; 32],
         window_not_before: 1_000,

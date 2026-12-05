@@ -2,12 +2,13 @@
 //! resident memory belongs to that run alone.
 //!
 //! ```sh
-//! cargo run --release -p arbor-bench --bin prove_disclosure -- balance <accounts>
+//! cargo run --release -p arbor-bench --bin prove_disclosure -- balance|balance-full <accounts>
 //! cargo run --release -p arbor-bench --bin prove_disclosure -- range <entries>
 //! ```
 //!
-//! `balance`: open a policy state of `<accounts>` non-zero balances and prove
-//! one account's balance is at least a bound. `range`: open `<entries>`
+//! `balance`: open one account of a policy state of `<accounts>` non-zero
+//! balances (a partial state) and prove its balance is at least a bound;
+//! `balance-full` does the same from the whole state. `range`: open `<entries>`
 //! committed ledger transfers and total one account's flows. Prints one JSON
 //! line; `ARBOR_BENCH_TRACE_ONLY=1` reports the trace length only.
 
@@ -22,7 +23,7 @@ use arbor_disclosure::{
     LedgerMatch, QueryPolicy, RangeWitness,
 };
 use arbor_policy::rules::ledger::{encode_postings, Posting, Side};
-use arbor_policy::{EntryBuilder, State, STATE_ACCOUNTS_MAX};
+use arbor_policy::{EntryBuilder, PartialState, State, STATE_ACCOUNTS_MAX};
 use arbor_verify::DisclosureVerifier;
 use jolt_sdk::PrivateInput;
 
@@ -38,9 +39,10 @@ fn main() {
     let witness = DisclosureInput {
         query_policy: QueryPolicy::UNRESTRICTED.encode(),
         witness: match kind {
-            "balance" => balance_witness(size),
+            "balance" => balance_witness(size, true),
+            "balance-full" => balance_witness(size, false),
             "range" => range_witness(size),
-            other => panic!("kind must be balance or range, got {other}"),
+            other => panic!("kind must be balance, balance-full or range, got {other}"),
         },
     };
     let witness_bytes = jolt_sdk::postcard::to_stdvec(&witness).unwrap().len();
@@ -86,7 +88,8 @@ fn main() {
     );
 }
 
-fn balance_witness(accounts: u64) -> DisclosureWitness {
+/// `partial`: open only the account asked about; otherwise the whole state.
+fn balance_witness(accounts: u64, partial: bool) -> DisclosureWitness {
     assert!(accounts >= 1);
     assert!(accounts <= u64::from(STATE_ACCOUNTS_MAX));
     let mut state = State::default();
@@ -94,10 +97,15 @@ fn balance_witness(accounts: u64) -> DisclosureWitness {
     for account in 0..accounts {
         state.set_balance(account, 1_000 + account as i64).unwrap();
     }
+    let account = accounts / 2;
     DisclosureWitness::Balance(BalanceWitness {
-        state: state.encode(),
+        state: if partial {
+            PartialState::open(&state, &[account]).encode()
+        } else {
+            state.encode()
+        },
         salt: [0x42; 32],
-        account: accounts / 2,
+        account,
         bound: BalanceBound::AtLeast(1_000),
     })
 }

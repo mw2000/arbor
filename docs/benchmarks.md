@@ -119,7 +119,42 @@ plus preprocessing) is 9 to 12 s per process and not included in Prove.
 
 ## Balance: open a policy state, prove one account's balance is at least B
 
-The state has `<size>` non-zero balances (16 bytes each in the encoding).
+### State v2, one account opened (`PartialState`, current)
+
+The witness opens one account of a state of `<size>` accounts with a
+multiproof against the sparse Merkle account tree
+(`PartialState::open(&state, &[account])`); the guest walks the account's
+path once and needs nothing else.
+
+| Accounts in state | Trace (cycles) | Prove | Verify | Proof size | Peak RSS |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | 32,191 | 3.7 s | 0.28 s | 78.9 KB | 280 MiB |
+| 1,024 | 126,091 | 5.9 s | 0.30 s | 82.4 KB | 302 MiB |
+| 65,536 (`STATE_ACCOUNTS_MAX`) | 131,988 | 6.8 s | 0.30 s | 82.8 KB | 307 MiB |
+
+Cost grows with the account's depth, about log2(n): one SHA-256
+compression per level plus walk bookkeeping, about 6,000 cycles a level.
+Every state size the policy allows now fits, with the trace 127 times under
+the cap.
+
+### State v2, whole state (before `PartialState`, trace only)
+
+A full-state witness still verifies, but the guest then rebuilds the whole
+account tree: a key hash, a leaf hash, and a node per account, about 11,300
+cycles per account.
+
+| Accounts in state | Trace (cycles) |
+| ---: | ---: |
+| 1 | 29,797 |
+| 1,024 | 11,593,974 |
+| 4,096 | 47,442,748 (over the 2^24 cap) |
+| 16,384 | 193,453,126 (over the 2^24 cap) |
+
+About 1,400 accounts was the largest state that fit.
+
+### State v1 (hash of the whole encoding, replaced)
+
+The state had `<size>` non-zero balances (16 bytes each in the encoding).
 
 | Accounts in state | Trace (cycles) | Prove | Verify | Proof size | Peak RSS |
 | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -133,12 +168,9 @@ SHA-256 compression) is most of that; canonical decoding is the rest. The
 first version also re-encoded the decoded state to commit to it. Hashing the
 private bytes as given cut 16%, from 773 to 645 cycles per account.
 
-These numbers are for state v1, which hashed the whole encoding. State v2
-commits to accounts in a sparse Merkle tree; until the balance guest opens
-one account with a multiproof (`PartialState`, next), it rebuilds the whole
-tree, which costs more per account than v1. The table will be re-measured
-when the guest switches to openings, whose cost is logarithmic in the number
-of accounts.
+v1 hashed the encoding linearly, so it was cheap per account but capped
+the state at 26,000 accounts for a disclosure, and policed appends paid that
+hash twice per batch (about 13,000 accounts at most).
 
 ## Range: open every entry between two checkpoints and total one account's flows
 
@@ -164,4 +196,71 @@ cargo build --release -p arbor-bench --bin prove_disclosure
 ./target/release/prove_disclosure balance 16384
 ./target/release/prove_disclosure range 256
 ARBOR_BENCH_TRACE_ONLY=1 ./target/release/prove_disclosure range 750   # trace length only
+```
+
+# Policed append benchmarks (ledger rule, state v2)
+
+`prove_ledger <entries> <accounts> [partial|full]`: committed two-posting
+transfers between pseudo-random distinct accounts (the worst case for
+sharing tree paths) under a ledger policy, over a state of `<accounts>`
+funded accounts, appended onto a log of 1,000,003 leaves. Same machine, Jolt
+rev, and BlindFold as above; one process per row; setup (9 to 13 s) not
+included in Prove.
+
+## Partial state (`arbor_policy::open_for_batch`, current)
+
+The prover runs the policy natively, records every account a rule reads or
+writes (balances and onboarding flags), and hands the guest only those,
+opened with one multiproof (`guest::open_policy_state`). The guest commits
+to the state before the batch from the opening, applies the batch, and
+rebuilds the root from the same proof with the new values: accounts that
+appear or vanish split or collapse their subtree exactly as the full tree
+does (property-tested against it in `crates/policy`).
+
+| Entries | Accounts in state | Trace (cycles) | Per entry | Prove | Verify | Proof size | Peak RSS |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | 1,024 | 392,014 | 392,014 | 9.7 s | 0.34 s | 85.8 KB | 375 MiB |
+| 16 | 1,024 | 3,270,580 | 204,411 | 36.1 s | 0.35 s | 89.7 KB | 1,031 MiB |
+| 112 (largest that fits) | 1,024 | 16,022,657 | 143,059 | trace only | | | |
+| 1 | 65,536 | 510,887 | 510,887 | 11.0 s | 0.37 s | 85.8 KB | 403 MiB |
+| 16 | 65,536 | 5,591,045 | 349,440 | 47.9 s | 0.36 s | 92.7 KB | 1,591 MiB |
+| 40 | 65,536 | 12,625,566 | 315,639 | 94.1 s | 0.36 s | 93.1 KB | 3,510 MiB |
+| 52 (largest that fits) | 65,536 | 15,830,268 | 304,428 | trace only | | | |
+
+The same batches over a 2-account state cost 26,000 cycles per entry (the
+ledger rule, entry decoding, and leaf commitment), so the account tree is
+most of the cost. Each touched account costs its key hash, its leaf hash
+before and after, and two node compressions (old root, new root) for each
+level below where its path joins another opened path: about 20 SHA-256
+compressions at about 4,000 cycles each inside the guest. Hot accounts
+shared by many entries are opened once, so real workloads, where a few
+accounts appear in most transfers, cost less per entry than these rows.
+
+Caching the old root from the decode walk (so committing to the state
+before the batch walks the tree once, not twice) cut a one-account balance
+opening from 212,334 to 126,091 cycles at 1,024 accounts; hashing neighbor
+leaves once instead of per walk saved another 3% on appends.
+
+## Whole state (before `PartialState`, trace only)
+
+| Entries | Accounts in state | Trace (cycles) |
+| ---: | ---: | ---: |
+| 1 | 1,024 | 25,270,923 (over the 2^24 cap) |
+| 16 | 1,024 | 25,674,716 (over the 2^24 cap) |
+| 16 | 64 | 2,040,159 |
+
+The guest rebuilt the whole tree twice per batch (before and after), so a
+policed append over 1,024 accounts no longer fit at any batch size; with
+`PartialState` the same state takes batches of up to about 112 transfers.
+Larger batches need fewer distinct accounts per batch, or a tree hash that
+is cheaper than SHA-256 inside the guest.
+
+## Reproduce
+
+```sh
+cargo build --release -p arbor-bench --bin prove_ledger --bin prove_disclosure
+./target/release/prove_ledger 16 65536 partial
+ARBOR_BENCH_TRACE_ONLY=1 ./target/release/prove_ledger 16 1024 full
+./target/release/prove_disclosure balance 65536        # one account opened
+ARBOR_BENCH_TRACE_ONLY=1 ./target/release/prove_disclosure balance-full 1024
 ```

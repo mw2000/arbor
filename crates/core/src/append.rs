@@ -192,7 +192,10 @@ impl AppendStatement {
 pub struct PolicyWitness {
     /// Canonical policy encoding (`arbor_policy::Policy::encode`).
     pub policy_bytes: Vec<u8>,
-    /// Policy state before the batch (`arbor_policy::State::encode`).
+    /// Policy state before the batch: an `arbor_policy::PartialState` that
+    /// opens the accounts the batch touches (`guest::open_policy_state`), or
+    /// a whole `arbor_policy::State` encoding, which costs the guest a hash
+    /// per account.
     pub state_before: Vec<u8>,
     pub salt_before: Hash,
     pub salt_after: Hash,

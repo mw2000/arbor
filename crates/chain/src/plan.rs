@@ -105,7 +105,7 @@ fn advance(
     };
     let witness = PolicyWitness {
         policy_bytes: carry.policy_bytes.clone(),
-        state_before: carry.state.encode(),
+        state_before: guest::open_policy_state(bytes, &carry.state, window, chunk)?,
         salt_before: carry.salt,
         salt_after,
         window_not_before: carry.window.not_before,

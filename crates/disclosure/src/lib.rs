@@ -40,7 +40,7 @@ use core::fmt;
 use serde::{Deserialize, Serialize};
 
 use arbor_core::{apply_append, AppendError, AppendWitness, EntriesNew, Hash};
-use arbor_policy::State;
+use arbor_policy::{DecodeError, PartialState, PolicyState, State, PARTIAL_MAGIC};
 
 #[cfg(not(feature = "guest"))]
 pub use guard::{
@@ -62,7 +62,9 @@ pub const WITNESS_BYTES_MAX: u64 = 1 << 21;
 /// Private input of a balance disclosure.
 #[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct BalanceWitness {
-    /// Canonical `arbor_policy::State` encoding.
+    /// An `arbor_policy::PartialState` that opens `account`
+    /// (`PartialState::open(&state, &[account]).encode()`, cost logarithmic in
+    /// the number of accounts), or a canonical full `State` encoding.
     #[serde(with = "serde_bytes")]
     pub state: alloc::vec::Vec<u8>,
     /// The salt the state was committed under.
@@ -159,11 +161,18 @@ pub fn disclose(input: &DisclosureInput) -> Result<DisclosureStatement, Disclosu
 /// recomputed from the opened bytes, so the claim names the state the bytes
 /// really are (barring a SHA-256 collision).
 fn disclose_balance(witness: &BalanceWitness) -> Result<BalanceClaim, DisclosureError> {
-    let state = State::decode(&witness.state).map_err(DisclosureError::StateMalformed)?;
-    // The commitment hashes the meta and the account tree root, so it is
-    // recomputed from the decoded state.
-    let state_commitment = state.commit(&witness.salt);
-    let balance = state.balance(witness.account);
+    // A partial state opening the account costs a tree path; a full state
+    // costs a hash per account.
+    let (state_commitment, balance) = if witness.state.starts_with(&PARTIAL_MAGIC) {
+        let state =
+            PartialState::decode(&witness.state).map_err(DisclosureError::StateMalformed)?;
+        let balance = PolicyState::balance(&state, witness.account)
+            .map_err(|_| DisclosureError::StateMalformed(DecodeError::Invalid))?;
+        (PolicyState::commit(&state, &witness.salt), balance)
+    } else {
+        let state = State::decode(&witness.state).map_err(DisclosureError::StateMalformed)?;
+        (state.commit(&witness.salt), state.balance(witness.account))
+    };
     if !witness.bound.holds(balance) {
         return Err(DisclosureError::BoundNotMet);
     }

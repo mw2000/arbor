@@ -41,7 +41,8 @@ pub const WITNESS_BYTES_MAX: u64 = 1 << 20;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum GuestError {
     Append(arbor_core::AppendError),
-    /// The policy state bytes are not a canonical `arbor_policy::State`.
+    /// The policy state bytes are neither a canonical `arbor_policy::State`
+    /// nor a well-formed `arbor_policy::PartialState`.
     PolicyState(arbor_policy::DecodeError),
     /// The policy rejected the batch (bad policy, window, or an entry).
     Policy(arbor_policy::Rejection),
@@ -65,31 +66,17 @@ pub fn append_checked(witness: &AppendWitness) -> Result<AppendStatement, GuestE
         assert!(statement.policy.is_none());
         return Ok(statement);
     };
-    let state =
-        arbor_policy::State::decode(&policy.state_before).map_err(GuestError::PolicyState)?;
-    let window = arbor_policy::Window {
-        not_before: policy.window_not_before,
-        not_after: policy.window_not_after,
+    // A partial state opens only the accounts this batch touches; a full
+    // state costs a hash per account and stays accepted for small states.
+    let state_bytes = &policy.state_before;
+    let checked = if state_bytes.starts_with(&arbor_policy::PARTIAL_MAGIC) {
+        let state =
+            arbor_policy::PartialState::decode(state_bytes).map_err(GuestError::PolicyState)?;
+        check_policy(policy, state, &witness.entries_new, &leaves)?
+    } else {
+        let state = arbor_policy::State::decode(state_bytes).map_err(GuestError::PolicyState)?;
+        check_policy(policy, state, &witness.entries_new, &leaves)?
     };
-    let (salt_before, salt_after) = (&policy.salt_before, &policy.salt_after);
-    let bytes = &policy.policy_bytes;
-    let (checked, _state_after) = match &witness.entries_new {
-        EntriesNew::Committed(entries) => {
-            let opened: Vec<arbor_policy::CommittedLeaf<'_>> = entries
-                .iter()
-                .zip(&leaves)
-                .map(|(entry, leaf)| arbor_policy::CommittedLeaf {
-                    entry: &entry.entry,
-                    commitment: *leaf,
-                })
-                .collect();
-            arbor_policy::check_batch(bytes, state, salt_before, salt_after, window, &opened)
-        }
-        EntriesNew::Plain(leaves) => {
-            arbor_policy::check_batch(bytes, state, salt_before, salt_after, window, leaves)
-        }
-    }
-    .map_err(GuestError::Policy)?;
     assert_eq!(
         u64::from(checked.entry_count),
         statement.leaves_appended_count()
@@ -106,6 +93,61 @@ pub fn append_checked(witness: &AppendWitness) -> Result<AppendStatement, GuestE
         entries_pending: checked.entries_pending,
     });
     Ok(statement)
+}
+
+/// The `PolicyWitness::state_before` bytes for checking `entries_new`
+/// against `state`: a partial state that opens only the accounts the check
+/// touches, so the guest's cost grows with those accounts times the tree
+/// depth instead of with the whole state. Fails as the check itself would.
+pub fn open_policy_state(
+    policy_bytes: &[u8],
+    state: &arbor_policy::State,
+    window: arbor_policy::Window,
+    entries_new: &EntriesNew,
+) -> Result<Vec<u8>, arbor_policy::Rejection> {
+    let partial = match entries_new {
+        EntriesNew::Committed(entries) => {
+            arbor_policy::open_for_batch(policy_bytes, state, window, entries)
+        }
+        EntriesNew::Plain(entries) => {
+            arbor_policy::open_for_batch(policy_bytes, state, window, entries)
+        }
+    }?;
+    Ok(partial.encode())
+}
+
+/// Runs the policy over the batch's entries, opened from their commitments
+/// in committed mode.
+fn check_policy<S: arbor_policy::PolicyState>(
+    policy: &PolicyWitness,
+    state: S,
+    entries_new: &EntriesNew,
+    leaves: &[arbor_core::Hash],
+) -> Result<arbor_policy::Statement, GuestError> {
+    let window = arbor_policy::Window {
+        not_before: policy.window_not_before,
+        not_after: policy.window_not_after,
+    };
+    let (salt_before, salt_after) = (&policy.salt_before, &policy.salt_after);
+    let bytes = &policy.policy_bytes;
+    let (checked, _state_after) = match entries_new {
+        EntriesNew::Committed(entries) => {
+            let opened: Vec<arbor_policy::CommittedLeaf<'_>> = entries
+                .iter()
+                .zip(leaves)
+                .map(|(entry, leaf)| arbor_policy::CommittedLeaf {
+                    entry: &entry.entry,
+                    commitment: *leaf,
+                })
+                .collect();
+            arbor_policy::check_batch(bytes, state, salt_before, salt_after, window, &opened)
+        }
+        EntriesNew::Plain(leaves) => {
+            arbor_policy::check_batch(bytes, state, salt_before, salt_after, window, leaves)
+        }
+    }
+    .map_err(GuestError::Policy)?;
+    Ok(checked)
 }
 
 /// Prove that appending the witness's leaves to the tree its frontier

@@ -37,6 +37,7 @@ mod codec;
 mod entry;
 mod hash;
 pub mod manifest;
+mod partial;
 mod policy;
 pub mod rules;
 mod state;
@@ -50,6 +51,7 @@ pub use codec::DecodeError;
 pub use entry::{Entry, EntryBuilder, Field};
 pub use hash::{sha256, Hash};
 pub use manifest::{build_manifest, Manifest, MANIFEST_MAGIC};
+pub use partial::{open_for_batch, PartialState, TreeItem, PARTIAL_MAGIC};
 pub use policy::{
     ApprovalRule, CounterpartyRule, FieldKind, FieldRule, LedgerRule, LimitRule, ManifestRule,
     Policy, PolicyId, SchemaRule, SignerKey, SignerRule, TimeRule,
