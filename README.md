@@ -145,6 +145,51 @@ checking the live log (`--log`). The Rust examples (`just example
 bank-ledger`, `audit-log`, `tessera-tiles`) show the same flows as library
 code; see [examples/README.md](examples/README.md).
 
+## The bank demo
+
+![The Arbor bank demo](assets/demo.gif)
+
+`scripts/demo.sh` runs a whole bank story against the compose stack with real
+zero-knowledge proofs, in about two minutes:
+
+1. A payments HSM (P-256) and a branch teller (Ed25519) are the only signers
+   the bank's policy allows.
+2. Two batches of transfers are proven privately; the tile log holds only
+   commitments.
+3. An attesting witness checks the proofs before it cosigns; a second
+   witness cosigns too.
+4. An auditor audits the chain with a 2-witness quorum and the attestation.
+5. A customer checks the receipt for their own deposit, from files and from
+   the Arbor service.
+6. A regulator asks three questions (payroll volume, any payment to a
+   sanctioned account, is a vendor owed at least 3,000.00) and gets proofs,
+   not data.
+7. An overdraft, a forged transfer, a false balance claim, an edited answer,
+   and a tampered proof are all caught.
+
+```sh
+docker compose -f etc/docker/docker-compose.examples.yml build
+docker compose -f etc/docker/docker-compose.examples.yml up -d --wait mysql trillian-server trillian-signer arbor
+cargo build --release -p arbor-cli
+scripts/demo.sh
+```
+
+## Asking a question: private disclosures
+
+```sh
+arbor setup --verifier-key-out arbor-verifier.key --disclosure-key-out disclosure.key
+arbor disclose range --proof proofs/000000000000-000000000003.arbor-proof.json \
+  --batch day1.entries --ledger-tag 3 --account 666 --out sanctions.arbor-disclosure.json
+arbor verify-disclosure sanctions.arbor-disclosure.json proofs \
+  --disclosure-key disclosure.key --verifier-key arbor-verifier.key --genesis --log-key $LOG_KEY
+```
+
+`verify-disclosure` audits the chain first, then checks that the answer is
+about that chain (its state or range is one the append proofs published) and
+that its proof verifies. It prints the answer, and for counts whether every
+entry was read, which a zero count needs to prove absence. See
+[docs/cli.md](docs/cli.md#regulator-private-disclosures).
+
 ## Reading an audit report
 
 ```text
@@ -195,8 +240,8 @@ Read it from top to bottom:
   JSON for scripts.
 
 The full guide to commands, trust options, and every failure code is in
-[docs/cli.md](docs/cli.md). The proof and receipt file formats are specified
-in [docs/proof-format.md](docs/proof-format.md).
+[docs/cli.md](docs/cli.md). The proof, receipt, and disclosure file
+formats are specified in [docs/proof-format.md](docs/proof-format.md).
 
 ## Limits
 
@@ -207,9 +252,10 @@ in [docs/proof-format.md](docs/proof-format.md).
   85 KiB. Verifying takes well under a second. See
   [docs/benchmarks.md](docs/benchmarks.md).
 - Batch size and the timestamp window are public.
-- The verifier key commits to the guest program. Publish its ID
-  (`arbor setup` prints it) so auditors check proofs against the right
-  program.
+- The verifier key commits to the guest program and, for now, to a Jolt
+  setup each machine generates on first use. Until a reproducible setup
+  lands, auditors take the key from the operator and pin its ID (see
+  [docs/cli.md](docs/cli.md#auditor)).
 
 ## Repository layout
 

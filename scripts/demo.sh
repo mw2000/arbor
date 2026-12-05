@@ -20,6 +20,7 @@
 # The customer scene uses the compose Arbor service (Trillian, port 50051);
 # it is skipped if the service is not running.
 set -euo pipefail
+trap 'echo "demo.sh: failed at line $LINENO: $BASH_COMMAND" >&2' ERR
 
 repo="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 export PATH="$repo/target/release:$PATH"
@@ -99,14 +100,17 @@ witness() { # name port extra-args...
 }
 witness witness-a 7381 --verifier-key /demo/arbor-verifier.key --policy "$policy_id" --require-proof "$origin"
 witness witness-b 7382
+# Read whole logs, then grep: `docker logs | grep -m1` would SIGPIPE docker
+# under pipefail and stop the script.
+witness_logs() { docker logs "arbor-demo-$1" 2>&1 || true; }
 for _ in $(seq 1 30); do
-  docker logs arbor-demo-witness-a 2>&1 | grep -q '/arbor-attestation+' && \
-    docker logs arbor-demo-witness-b 2>&1 | grep -q '^example.com/witness-b+' && break
+  logs_a=$(witness_logs witness-a); logs_b=$(witness_logs witness-b)
+  grep -q '/arbor-attestation+' <<<"$logs_a" && grep -q '^example.com/witness-b+' <<<"$logs_b" && break
   sleep 1
 done
-witness_a=$(docker logs arbor-demo-witness-a 2>&1 | grep -m1 '^example.com/witness-a+')
-witness_b=$(docker logs arbor-demo-witness-b 2>&1 | grep -m1 '^example.com/witness-b+')
-attester=$(docker logs arbor-demo-witness-a 2>&1 | grep -m1 '^example.com/witness-a/arbor-attestation+')
+witness_a=$(grep -m1 '^example.com/witness-a+' <<<"$logs_a")
+witness_b=$(grep -m1 '^example.com/witness-b+' <<<"$logs_b")
+attester=$(grep -m1 '^example.com/witness-a/arbor-attestation+' <<<"$logs_a")
 for port in 7381 7382; do
   for _ in $(seq 1 30); do curl -s -o /dev/null "localhost:$port/" && break; sleep 1; done
 done
