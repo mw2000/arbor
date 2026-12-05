@@ -13,7 +13,9 @@
 //! signed entries. The last one is the larger of the operator state's (which
 //! `arbor prove` saves after every batch) and any earlier manifest or signed
 //! entry by this key in the same batch file, so a batch may hold several and
-//! a manifest may follow any number of proven batches. See [`last_seq`].
+//! a manifest may follow any number of proven batches. See [`last_seq`]. The
+//! key's own counter ([`crate::seq`]) also counts batches signed but not yet
+//! proven.
 
 use std::path::Path;
 
@@ -35,6 +37,7 @@ pub struct Signed {
 /// and rewrite the batch file and its nonces with the manifest inserted.
 pub fn sign(
     signer: &EntrySigner,
+    key_path: &Path,
     entries_path: &Path,
     policy_path: &Path,
     state_path: Option<&Path>,
@@ -78,9 +81,8 @@ pub fn sign(
             "the manifest time {time} is before a covered entry's timestamp {latest}"
         ));
     }
-    let seq = last_seq(&leaves[..start], &signer_id, state_path)?
-        .checked_add(1)
-        .ok_or("the signer's manifest sequence number is exhausted")?;
+    let proven = last_seq(&leaves[..start], &signer_id, state_path)?;
+    let seq = crate::seq::reserve(key_path, proven)?;
 
     let mut nonces = prove::extend_nonces(entries_path, leaves.len())?;
     let commitments: Vec<Hash> = (start..leaves.len())
@@ -230,22 +232,25 @@ mod tests {
         let other = EntrySigner::generate(Scheme::Ed25519).unwrap();
         let policy = policy_file(dir.path(), &signer, true);
         let batch = dir.path().join("b.entries");
+        let key = dir.path().join("signer.key");
 
         // A signed entry, then two pending ones: only the trailing run is covered.
         let origin = OriginId::of("example.com/cli");
         add(&batch, &signer.sign(&EntryBuilder::new(origin, 1, 10)));
         add(&batch, &signer.pending(&EntryBuilder::new(origin, 0, 11)));
         add(&batch, &signer.pending(&EntryBuilder::new(origin, 0, 12)));
-        let error = sign(&other, &batch, &policy, None, 20).err().unwrap();
+        let error = sign(&other, &key, &batch, &policy, None, 20).err().unwrap();
         assert!(error.contains("no pending entries"), "{error}");
-        let error = sign(&signer, &batch, &policy, None, 11).err().unwrap();
+        let error = sign(&signer, &key, &batch, &policy, None, 11)
+            .err()
+            .unwrap();
         assert!(error.contains("before a covered entry"), "{error}");
         let plain = policy_file(dir.path(), &signer, false);
-        let error = sign(&signer, &batch, &plain, None, 20).err().unwrap();
+        let error = sign(&signer, &key, &batch, &plain, None, 20).err().unwrap();
         assert!(error.contains("no manifest rule"), "{error}");
 
         // The signed entry used number 1, so the manifest takes 2.
-        let first = sign(&signer, &batch, &policy, None, 20).unwrap();
+        let first = sign(&signer, &key, &batch, &policy, None, 20).unwrap();
         assert_eq!((first.seq, first.count, first.index), (2, 2, 1));
         let leaves = committed(&batch);
         assert_eq!(leaves.len(), 4);
@@ -253,7 +258,7 @@ mod tests {
 
         // A second run in the same batch continues the sequence.
         add(&batch, &signer.pending(&EntryBuilder::new(origin, 0, 21)));
-        let error = sign(&signer, &batch, &policy, None, 21).err();
+        let error = sign(&signer, &key, &batch, &policy, None, 21).err();
         assert!(error.is_none(), "{error:?}");
         let leaves = committed(&batch);
         assert_eq!(leaves.len(), 6);

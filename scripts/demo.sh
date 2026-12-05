@@ -134,11 +134,13 @@ scene "3. Monday's batch: payroll deposits and an invoice, proven privately"
 transfer hsm.key $((t0 + 1)) "Payroll deposit" 0 1001 500000 monday.entries
 transfer hsm.key $((t0 + 2)) "Payroll deposit" 0 2044 320000 monday.entries
 transfer teller.key $((t0 + 3)) "Invoice 1028" 1001 2044 150000 monday.entries
+say "The HSM signs on its own schedule: Tuesday's payment, before Monday is even proven"
+say "(each key keeps its own sequence counter, hsm.key.seq, so numbers never repeat):"
+transfer hsm.key $((t0 + 60)) "Vendor payment Q4" 2044 5500 400000 tuesday.entries
 prove monday.entries
 witness_round 0 proofs/000000000000-000000000003.arbor-proof.json
 
-scene "4. Tuesday's batch spends Monday's (hidden) balances"
-transfer hsm.key $((t0 + 60)) "Vendor payment Q4" 2044 5500 400000 tuesday.entries
+scene "4. Tuesday's batch, signed ahead, spends Monday's (hidden) balances"
 prove tuesday.entries
 witness_round 3 proofs/000000000003-000000000004.arbor-proof.json
 

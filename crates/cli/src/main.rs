@@ -26,6 +26,7 @@ mod manifest;
 mod policy;
 mod prove;
 mod query_policy;
+mod seq;
 mod server;
 mod witness;
 
@@ -168,7 +169,8 @@ struct SignArgs {
     policy: PathBuf,
     /// The operator state file (`arbor prove --state`): the signer's last
     /// sequence number in the proven log. Missing: this signer has signed
-    /// nothing in a proven batch yet.
+    /// nothing in a proven batch yet. The key's own counter (`<key>.seq`)
+    /// covers what it signed since, so it may sign ahead of the prover.
     #[arg(long, default_value = "arbor-operator-state.json")]
     state: PathBuf,
 }
@@ -563,6 +565,7 @@ fn sign(args: &SignArgs) -> Result<(), String> {
     if args.manifest {
         let signed = manifest::sign(
             &signer,
+            &args.key,
             &args.entries,
             &args.policy,
             Some(&args.state),
@@ -592,9 +595,9 @@ fn sign(args: &SignArgs) -> Result<(), String> {
         } else {
             Vec::new()
         };
-        manifest::last_seq(&earlier, &signer.public_key().id(), Some(&args.state))?
-            .checked_add(1)
-            .ok_or("the signer's sequence number is exhausted")?
+        let proven = manifest::last_seq(&earlier, &signer.public_key().id(), Some(&args.state))?;
+        // The key's own counter covers batches signed but not yet proven.
+        seq::reserve(&args.key, proven)?
     };
     let mut entry = arbor_policy::EntryBuilder::new(policy.origin_id(), seq, timestamp);
     for field in &args.fields {
@@ -1316,5 +1319,59 @@ mod tests {
         assert!(refused.contains("--allow-unpinned-key"), "{refused}");
         assert!(refused.contains(pinned), "{refused}");
         assert!(require_pinned(&other, pinned, path, true).is_ok());
+    }
+
+    /// A signer signs batch B before batch A is proven, as an HSM or a
+    /// teller does. Proving A and then B, in order, must accept both.
+    #[test]
+    fn a_signer_may_sign_ahead_of_the_prover() {
+        let dir = tempfile::tempdir().unwrap();
+        let at = |name: &str| dir.path().join(name).display().to_string();
+        let key = keys::EntrySigner::generate(keys::Scheme::Ed25519).unwrap();
+        std::fs::write(at("hsm.key"), key.to_file_json()).unwrap();
+        let mut policy = arbor_policy::Policy::new("example.com/log/test");
+        policy.signer = Some(arbor_policy::SignerRule::new(vec![key.public_key()]));
+        policy.time = Some(arbor_policy::TimeRule { strict: true });
+        std::fs::write(at("p.policy"), policy.encode()).unwrap();
+        let sign_into = |batch: &str, timestamp: u64| {
+            let argv = [
+                "arbor",
+                "sign",
+                "--key",
+                &at("hsm.key"),
+                "--policy",
+                &at("p.policy"),
+                "--state",
+                &at("state.json"),
+                "--entries",
+                &at(batch),
+                "--timestamp",
+                &timestamp.to_string(),
+                "--field",
+                "1=x",
+            ];
+            let Command::Sign(args) = Args::try_parse_from(argv).unwrap().command else {
+                unreachable!("parsed a sign command")
+            };
+            sign(&args).unwrap();
+        };
+        // Nothing is proven yet, so the state file never exists.
+        sign_into("a.entries", 10);
+        sign_into("a.entries", 11);
+        sign_into("b.entries", 12);
+
+        let check = |batch: &str, state: arbor_policy::State| {
+            let leaves = prove::read_entries(Path::new(&at(batch))).unwrap();
+            let window = arbor_policy::Window {
+                not_before: 0,
+                not_after: u64::MAX,
+            };
+            arbor_policy::check_batch(&policy.encode(), state, &[0; 32], &[1; 32], window, &leaves)
+        };
+        let (_, after_a) = check("a.entries", arbor_policy::State::default()).unwrap();
+        // Before the key's own counter, b's entry reused number 1: EntrySequence.
+        let proven_b = check("b.entries", after_a);
+        assert!(proven_b.is_ok(), "{proven_b:?}");
+        assert_eq!(proven_b.unwrap().1.seq(&key.public_key().id()), 3);
     }
 }

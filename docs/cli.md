@@ -68,11 +68,15 @@ Options for each command:
   balance. No account other than the issuers may go negative.
 - `sign --policy bank.policy` signs the canonical `arbor/e2` envelope for the
   policy's log, with the key's next sequence number: one more than the
-  largest it finds in the operator state (`--state`, default
-  `arbor-operator-state.json`) and in the batch file, so it never reuses a
-  number. The log accepts a signed entry only with a number above the
-  signer's last (manifests too), so a replayed entry is refused. P-256 signatures are
-  normalized to low s.
+  largest of the key's own counter (`<key>.seq`, next to the key file), the
+  operator state (`--state`, default `arbor-operator-state.json`), and the
+  batch file. The counter is written durably before the signature, so a key
+  never hands out a number twice, and signers may sign later batches before
+  earlier ones are proven. Keep the counter with the key; a lock file
+  (`<key>.seq.lock`) serializes concurrent `arbor sign` runs with one key.
+  The log accepts a signed entry only with a number above the signer's last
+  (manifests too; gaps are fine), so a replayed entry is refused. P-256
+  signatures are normalized to low s.
 - `--manifest-entries-max N` lets an allowed signer vouch for up to N
   entries with one signed `arbor/m3` manifest instead of one signature each
   (an HSM signing a whole run of payments). Entries outside a manifest still
@@ -92,9 +96,7 @@ arbor sign --key hsm.key --policy bank.policy --entries day1.entries --manifest 
 their nonces (the `<entries>.nonces` file `arbor prove` reuses), chains the
 leaf commitments, signs once, and inserts the manifest leaf before them. The
 manifest is a log leaf of its own and is not counted as an entry. Its
-sequence number is one more than the signer's last, read from the operator
-state (`arbor prove` saves it after each batch) and any earlier manifest in
-the same batch file. The guest rejects a skipped, replayed, or reordered
+sequence number comes from the same counter as signed entries. The guest rejects a skipped, replayed, or reordered
 number, and any covered entry or nonce changed after signing.
 
 `arbor prove` does the following, in this order:
