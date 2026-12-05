@@ -101,6 +101,7 @@ fn policy(key: SignerKey) -> Policy {
             issuers: vec![ISSUER],
         }),
         manifest: Some(ManifestRule { entries_max: 1000 }),
+        ..Policy::default()
     }
 }
 

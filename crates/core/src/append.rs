@@ -25,7 +25,7 @@ use crate::Hash;
 /// verifier; version 3 adds [`LeafMode`] so the log itself stores only
 /// commitments; version 4 adds [`PolicyStatement::entries_pending`] for
 /// signed batch manifests.
-pub const APPEND_STATEMENT_VERSION: u32 = 4;
+pub const APPEND_STATEMENT_VERSION: u32 = 5;
 
 /// What the log's leaves are. Public: auditors and receipt holders need it to
 /// interpret the tree.
@@ -147,6 +147,9 @@ pub struct PolicyStatement {
     pub window_not_after: u64,
     /// Leaves checked; always equals the statement's appended count.
     pub entry_count: u32,
+    /// Manifest leaves among the `entry_count` leaves, at most `entry_count`.
+    /// The batch logged `entry_count - manifest_count` entries.
+    pub manifest_count: u32,
     /// Entries accepted under a signed manifest that is still open after the
     /// batch: their signer signed a digest the guest has not yet checked, so
     /// they are not yet proven signed. Verifiers must not treat a head with
@@ -498,6 +501,7 @@ mod tests {
             window_not_before: _,
             window_not_after: _,
             entry_count: _,
+            manifest_count: _,
             entries_pending: _,
         } = PolicyStatement {
             policy_id: [0; 32],
@@ -506,6 +510,7 @@ mod tests {
             window_not_before: 0,
             window_not_after: 0,
             entry_count: 0,
+            manifest_count: 0,
             entries_pending: 0,
         };
 

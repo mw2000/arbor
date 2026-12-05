@@ -11,9 +11,10 @@ use crate::entry::{Entry, SIGNATURE_BYTES};
 use crate::hash::Hash;
 use crate::manifest::{self, Manifest};
 use crate::policy::{Policy, PolicyId};
+use crate::rules::controls::{self, Onboarding};
 use crate::rules::{self, ledger, signer::SignerKeys, Violation};
-use crate::state::{OpenManifest, Salt, State, StateCommitment};
-use crate::{BATCH_ENTRIES_MAX, LEDGER_POSTINGS_MAX, STATE_SIGNERS_MAX};
+use crate::state::{OpenManifest, Salt, Spend, State, StateCommitment};
+use crate::{BATCH_ENTRIES_MAX, LEDGER_POSTINGS_MAX, ONBOARDING_ACCOUNTS_MAX, STATE_SIGNERS_MAX};
 
 /// The inclusive timestamp range a batch's entries must fall in. Public.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -43,6 +44,9 @@ pub struct Statement {
     pub window: Window,
     /// Number of leaves checked: entries and manifests.
     pub entry_count: u32,
+    /// How many of the `entry_count` leaves are signed manifests rather than
+    /// entries, so `entry_count - manifest_count` entries were logged.
+    pub manifest_count: u32,
     /// Entries accepted under a manifest that is still open after the batch.
     /// Their signer has signed a digest that is not yet checked, so they are
     /// not yet proven signed. A verifier must not treat a log head with
@@ -221,12 +225,15 @@ pub fn check_batch_metered<E: Leaf, S: PolicyState>(
     let state_before = state.commit(salt_before);
     meter.end("state_commit");
 
+    let mut manifest_count = 0u32;
     for (index, leaf) in entries.iter().enumerate() {
         let index = u32::try_from(index).expect("bounded by BATCH_ENTRIES_MAX");
-        checker
-            .apply_partial_metered(&mut state, leaf, meter)
+        let opened = checker
+            .apply_step(&mut state, leaf, meter)
             .map_err(|halt| rejection(index, halt))?;
+        manifest_count += u32::from(opened);
     }
+    assert!(manifest_count as usize <= entries.len());
 
     meter.start("state_commit");
     let state_after = state.commit(salt_after);
@@ -238,6 +245,7 @@ pub fn check_batch_metered<E: Leaf, S: PolicyState>(
         state_after,
         window,
         entry_count: u32::try_from(entries.len()).expect("bounded by BATCH_ENTRIES_MAX"),
+        manifest_count,
         entries_pending: state.meta().entries_pending(),
     };
     Ok((statement, state))
@@ -265,6 +273,11 @@ struct Undo {
     seq: Option<([u8; 32], u64)>,
     balances: [(u64, i64); LEDGER_POSTINGS_MAX as usize],
     balance_count: usize,
+    /// A signer and its spend before a limit rule changed it.
+    spend: Option<([u8; 32], Spend)>,
+    /// Onboarding flags before an onboarding entry changed them.
+    flags: [(u64, bool); ONBOARDING_ACCOUNTS_MAX as usize],
+    flag_count: usize,
 }
 
 /// The state changes one accepted leaf makes, computed before any of them is
@@ -279,6 +292,10 @@ enum Step {
         timestamp: u64,
         open: Option<OpenManifest>,
         ledger: Option<ledger::Changes>,
+        /// The initiator's spend after this transaction, under a limit rule.
+        spend: Option<([u8; 32], Spend)>,
+        /// The flags an onboarding entry sets.
+        onboarding: Option<Onboarding>,
     },
 }
 
@@ -349,9 +366,20 @@ impl Checker {
         leaf: &L,
         meter: &mut impl Meter,
     ) -> Result<(), Halt> {
+        self.apply_step(state, leaf, meter).map(|_| ())
+    }
+
+    /// Applies one leaf; returns whether it was a manifest (it opened one).
+    fn apply_step<S: PolicyState, L: Leaf + ?Sized>(
+        &mut self,
+        state: &mut S,
+        leaf: &L,
+        meter: &mut impl Meter,
+    ) -> Result<bool, Halt> {
         let step = self.plan(state, leaf, meter)?;
+        let opened = matches!(step, Step::Open { .. });
         commit(state, step);
-        Ok(())
+        Ok(opened)
     }
 
     /// [`Checker::apply_all`] on any [`PolicyState`].
@@ -421,20 +449,71 @@ impl Checker {
             meter.end("rule_time");
             result?;
         }
-        let ledger = match &self.policy.ledger {
-            Some(rule) => {
+        let onboarding_value = self
+            .policy
+            .counterparty
+            .as_ref()
+            .and_then(|rule| entry.field(rule.onboarding_tag));
+        let (ledger, onboarding) = match (&self.policy.ledger, onboarding_value) {
+            (Some(ledger_rule), Some(value)) => {
+                let rule = self
+                    .policy
+                    .counterparty
+                    .as_ref()
+                    .expect("value came from it");
+                meter.start("rule_counterparty");
+                let result = controls::plan_onboarding(rule, ledger_rule, state, &entry, value);
+                meter.end("rule_counterparty");
+                (None, Some(result?))
+            }
+            (Some(rule), None) => {
                 meter.start("rule_ledger");
                 let result = ledger::plan(rule, state, &entry);
                 meter.end("rule_ledger");
-                Some(result?)
+                let changes = result?;
+                if self.policy.counterparty.is_some() {
+                    meter.start("rule_counterparty");
+                    let result = controls::check_counterparties(rule, state, changes.accounts());
+                    meter.end("rule_counterparty");
+                    result?;
+                }
+                (Some(changes), None)
             }
-            None => None,
+            (None, _) => (None, None),
+        };
+        if let Some(rule) = &self.policy.approval {
+            let keys = self
+                .signer_keys
+                .as_mut()
+                .expect("validated: approval needs signer");
+            let amount = ledger.as_ref().map_or(0, ledger::Changes::amount);
+            meter.start("rule_approval");
+            let result = controls::check_approval(rule, keys, &entry, amount);
+            meter.end("rule_approval");
+            result?;
+        }
+        let spend = match (&self.policy.limit, &ledger) {
+            (Some(rule), Some(changes)) => {
+                meter.start("rule_limit");
+                let result = controls::plan_limit(
+                    rule,
+                    meta,
+                    &entry.signer,
+                    entry.timestamp,
+                    changes.amount(),
+                );
+                meter.end("rule_limit");
+                Some((entry.signer, result?))
+            }
+            _ => None,
         };
         Ok(Step::Entry {
             timestamp: entry.timestamp,
             // `None` both outside a manifest and when this entry closes one.
             open,
             ledger,
+            spend,
+            onboarding,
         })
     }
 
@@ -542,6 +621,9 @@ fn commit<S: PolicyState>(state: &mut S, step: Step) -> Undo {
         seq: None,
         balances: [(0, 0); LEDGER_POSTINGS_MAX as usize],
         balance_count: 0,
+        spend: None,
+        flags: [(0, false); ONBOARDING_ACCOUNTS_MAX as usize],
+        flag_count: 0,
     };
     match step {
         Step::Open { seq, open } => {
@@ -555,7 +637,25 @@ fn commit<S: PolicyState>(state: &mut S, step: Step) -> Undo {
             timestamp,
             open,
             ledger,
+            spend,
+            onboarding,
         } => {
+            if let Some(onboarding) = onboarding {
+                for (slot, &(account, _)) in undo.flags.iter_mut().zip(onboarding.changes()) {
+                    let flag = state
+                        .counterparty(account)
+                        .expect("plan read, so opened, every account it changes");
+                    *slot = (account, flag);
+                    undo.flag_count += 1;
+                }
+                onboarding.apply(state);
+            }
+            if let Some((signer, spend)) = spend {
+                let meta = state.meta_mut();
+                undo.spend = Some((signer, meta.spend(&signer)));
+                meta.set_spend(&signer, spend)
+                    .expect("plan checked STATE_SIGNERS_MAX");
+            }
             if let Some(changes) = ledger {
                 for (slot, account) in undo.balances.iter_mut().zip(changes.accounts()) {
                     let balance = state
@@ -582,6 +682,20 @@ fn rollback<S: PolicyState>(state: &mut S, undo: Undo) {
     meta.open = undo.open;
     if let Some((signer, seq)) = undo.seq {
         meta.remove_or_set_seq(&signer, seq);
+    }
+    if let Some((signer, spend)) = undo.spend {
+        meta.set_spend(&signer, spend)
+            .expect("restores a state that fit");
+    }
+    // Offboarding first, so a removed leaf frees room before an added one needs it.
+    for onboarded in [false, true] {
+        for &(account, flag) in &undo.flags[..undo.flag_count] {
+            if flag == onboarded {
+                state
+                    .set_counterparty(account, flag)
+                    .expect("restores a state that fit");
+            }
+        }
     }
     let balances = &undo.balances[..undo.balance_count];
     // Zeros first, so a removal frees room before an insertion needs it.

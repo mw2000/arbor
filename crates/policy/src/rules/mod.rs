@@ -3,6 +3,7 @@
 //! Rules are evaluated in a fixed order (signer or manifest coverage, schema,
 //! time, ledger) by [`crate::Checker`]. They are public so benchmarks can time each one.
 
+pub mod controls;
 mod ecdsa;
 pub mod ledger;
 pub mod p256;
@@ -69,6 +70,29 @@ pub enum Violation {
     ManifestDigest,
     /// An entry under a manifest came without its leaf commitment (a plain log).
     ManifestNeedsCommitment,
-    /// The state would exceed `STATE_SIGNERS_MAX` manifest signers.
+    /// The state would exceed `STATE_SIGNERS_MAX` manifest signers, or
+    /// signers with tracked spending.
     SignersTooMany,
+    /// A transaction above the two-person threshold carries no approval.
+    ApprovalMissing,
+    /// The approval field is not the last field or is not 96 bytes.
+    ApprovalMalformed,
+    /// The approver is not on the approval rule's list.
+    ApprovalNotAllowed,
+    /// The approver is the initiator: segregation of duties.
+    ApprovalSelf,
+    /// The approver's signature does not verify.
+    ApprovalSignatureInvalid,
+    /// One transaction moves more than the signer's per-entry limit.
+    LimitPerEntry,
+    /// The signer's transactions in this period would exceed its period limit.
+    LimitPerPeriod,
+    /// A posting touches an account that is not onboarded (and not an issuer).
+    CounterpartyNotOnboarded { account: u64 },
+    /// An onboarding field is malformed.
+    OnboardingMalformed,
+    /// An onboarding entry is not signed by an admin.
+    OnboardingNotAdmin,
+    /// An onboarding entry also carries postings.
+    OnboardingWithPostings,
 }

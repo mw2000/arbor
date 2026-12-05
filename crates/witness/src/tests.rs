@@ -324,6 +324,7 @@ mod attesting {
                     window_not_before: NOW_S - 100,
                     window_not_after: NOW_S - 1,
                     entry_count: (new - old) as u32,
+                    manifest_count: 0,
                     entries_pending: 0,
                 }),
             },

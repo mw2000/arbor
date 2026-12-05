@@ -108,6 +108,7 @@ pub fn check<S: PolicyState>(
 pub struct Changes {
     balances: [(u64, i64); LEDGER_POSTINGS_MAX as usize],
     count: usize,
+    amount: u128,
 }
 
 impl Changes {
@@ -116,6 +117,12 @@ impl Changes {
         self.balances[..self.count]
             .iter()
             .map(|(account, _)| *account)
+    }
+
+    /// What the transaction moves: the sum of its debits, which equals its
+    /// credits. Never 0.
+    pub fn amount(&self) -> u128 {
+        self.amount
     }
 
     /// Sets every planned balance. Cannot fail: [`plan`] checked the limits.
@@ -171,13 +178,17 @@ pub fn plan<S: PolicyState>(
     let mut changes = Changes {
         balances: [(0, 0); LEDGER_POSTINGS_MAX as usize],
         count: net_count,
+        amount: debits,
     };
     let (mut added, mut removed) = (0usize, 0usize);
     for (slot, &(account, net)) in changes.balances.iter_mut().zip(&nets[..net_count]) {
         let before = state.balance(account)?;
         let after = next_balance(rule, before, account, net)?;
-        added += usize::from(before == 0 && after != 0);
-        removed += usize::from(before != 0 && after == 0);
+        // An onboarded account stays a leaf at balance 0.
+        if !state.counterparty(account)? {
+            added += usize::from(before == 0 && after != 0);
+            removed += usize::from(before != 0 && after == 0);
+        }
         *slot = (account, after);
     }
     assert!(removed <= state.account_count());

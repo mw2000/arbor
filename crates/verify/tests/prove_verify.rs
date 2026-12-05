@@ -13,8 +13,11 @@ use arbor_core::{
     apply_append, AppendProof, AppendStatement, AppendWitness, BatchTree, CommittedEntry,
     CompactRange, EntriesNew, EntryReceipt, LeafMode, PolicyStatement, PolicyWitness,
 };
-use arbor_policy::{EntryBuilder, Policy, State, TimeRule};
+use arbor_policy::{
+    build_manifest, EntryBuilder, ManifestRule, Policy, SignerKey, SignerRule, State, TimeRule,
+};
 use arbor_verify::{Verifier, VerifyError};
+use ed25519_dalek::Signer as _;
 use jolt_sdk::PrivateInput;
 
 const TARGET_DIR: &str = "/tmp/arbor-guest-targets";
@@ -89,19 +92,31 @@ fn opened(witness: &AppendWitness) -> Vec<Vec<u8>> {
         .collect()
 }
 
-/// Three entries in a strictly increasing time policy, onto a 2-leaf log.
+/// Three leaves onto a 2-leaf log, under a strictly increasing time policy
+/// with signed manifests: one manifest, then the two entries it covers.
 fn witness_with_policy() -> AppendWitness {
+    let key = ed25519_dalek::SigningKey::from_bytes(&[7; 32]);
+    let signer = key.verifying_key().to_bytes();
     let policy = Policy {
+        signer: Some(SignerRule::new(vec![SignerKey::Ed25519(signer)])),
         time: Some(TimeRule { strict: true }),
+        manifest: Some(ManifestRule { entries_max: 2 }),
         ..Policy::default()
     };
     let mut witness = witness_with_history(2, 0);
-    witness.entries_new = committed(
-        [1_000u64, 1_001, 1_005]
-            .iter()
-            .map(|t| EntryBuilder::new(*t).build(&[0; 32], |_| [0; 64]))
-            .collect(),
-    );
+    let covered = [1_000u64, 1_001]
+        .iter()
+        .map(|t| EntryBuilder::new(*t).build(&signer, |_| [0; 64]));
+    // Placeholder first, so the covered entries get their final nonces.
+    let mut leaves = committed(core::iter::once(vec![]).chain(covered).collect());
+    let EntriesNew::Committed(entries) = &mut leaves else {
+        unreachable!()
+    };
+    let commitments: Vec<_> = entries[1..].iter().map(CommittedEntry::leaf).collect();
+    entries[0].entry = build_manifest(&policy.id(), &signer, 1, 1_005, &commitments, |m| {
+        key.sign(m).to_bytes()
+    });
+    witness.entries_new = leaves;
     witness.policy = Some(PolicyWitness {
         policy_bytes: policy.encode(),
         state_before: State::default().encode(),
@@ -243,6 +258,7 @@ fn tampered_statement_does_not_verify() {
                 window_not_before: 0,
                 window_not_after: u64::MAX,
                 entry_count: 3,
+                manifest_count: 0,
                 entries_pending: 0,
             }),
             ..real
@@ -303,6 +319,8 @@ fn policy_proof_commits_policy_statement() {
     assert_eq!(proof.statement, expected);
     let policy = proof.statement.policy.unwrap();
     assert_eq!(policy.entry_count, 3);
+    assert_eq!(policy.manifest_count, 1);
+    assert_eq!(policy.entries_pending, 0);
     assert_eq!(policy.state_before, State::genesis_commitment().0);
     assert!(fixture.verifier.verify_append(proof).unwrap());
 

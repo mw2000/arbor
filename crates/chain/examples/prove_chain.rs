@@ -102,6 +102,7 @@ fn policy(key: &SignerKey) -> Policy {
             issuers: vec![ISSUER],
         }),
         manifest: None,
+        ..Policy::default()
     }
 }
 

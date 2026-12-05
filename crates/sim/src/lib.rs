@@ -290,6 +290,7 @@ impl Ledger {
             manifest: Some(ManifestRule {
                 entries_max: MANIFEST_ENTRIES_MAX as u16,
             }),
+            ..Policy::default()
         };
         Ledger {
             key,

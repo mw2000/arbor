@@ -788,6 +788,7 @@ dependencies = [
  "ark-ec",
  "ark-ff",
  "dory-pcs",
+ "ed25519-dalek",
  "jolt-inlines-sha2",
  "jolt-sdk",
  "rayon",

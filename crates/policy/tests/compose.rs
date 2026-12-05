@@ -22,7 +22,7 @@
 use arbor_core::{commit_entry, CommittedEntry};
 use arbor_policy::rules::ledger::{encode_postings, Posting, Side};
 use arbor_policy::{
-    build_manifest, check_batch, Checker, EntryBuilder, LedgerRule, ManifestRule, Policy,
+    build_manifest, check_batch, Checker, EntryBuilder, LedgerRule, Manifest, ManifestRule, Policy,
     PolicyState, Rejection, Salt, SignerKey, SignerRule, State, StateCommitment, StateError,
     Statement, TimeRule, Violation, Window,
 };
@@ -207,6 +207,9 @@ fn batch(world: &World, state: State, leaves: &[Vec<u8>]) -> Verdict {
     ) {
         Ok((statement, state)) => {
             assert_eq!(statement.entries_pending, state.entries_pending());
+            // In an accepted batch every manifest-shaped leaf opened a manifest.
+            let manifests = leaves.iter().filter(|l| Manifest::is_manifest(l)).count();
+            assert_eq!(statement.manifest_count as usize, manifests);
             Ok(state)
         }
         Err(Rejection::Entry { index, violation }) => Err((index as usize, violation)),

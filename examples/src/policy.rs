@@ -248,10 +248,11 @@ pub fn print_statement(proof: &AppendProof) {
             crate::hex(&policy.state_after)
         );
         println!(
-            "    window       [{}, {}], {} leaves checked, {} pending under an open manifest",
+            "    window       [{}, {}], {} leaves checked ({} manifests), {} pending under an open manifest",
             policy.window_not_before,
             policy.window_not_after,
             policy.entry_count,
+            policy.manifest_count,
             policy.entries_pending
         );
     }
@@ -334,6 +335,22 @@ impl EntrySigner {
                 key.sign(message).to_bytes()
             }
         }
+    }
+
+    /// Approves `entry` for `initiator` under the two-person rule: adds the
+    /// approval field `tag`, which must be the entry's largest tag.
+    pub fn approve(
+        &self,
+        entry: arbor_policy::EntryBuilder,
+        tag: u16,
+        initiator: &EntrySigner,
+    ) -> arbor_policy::EntryBuilder {
+        entry.approve(
+            tag,
+            &initiator.public_key().id(),
+            &self.public_key().id(),
+            |message| self.sign_bytes(message),
+        )
     }
 
     /// Signs an entry envelope and returns the leaf bytes.

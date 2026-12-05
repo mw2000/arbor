@@ -71,7 +71,8 @@ pub enum ChainErrorKind {
     StateNotLinked,
     /// The proof's window is inverted or outside the required window.
     WindowOutside,
-    /// `entry_count` differs from the number of appended leaves.
+    /// `entry_count` differs from the number of appended leaves, or
+    /// `manifest_count` exceeds it.
     EntryCount,
     /// The ZK proof does not verify, or is malformed.
     ProofInvalid,
@@ -159,6 +160,9 @@ fn step_policy(
         return Err(ChainErrorKind::WindowOutside);
     }
     if u64::from(checked.entry_count) != statement.leaves_appended_count() {
+        return Err(ChainErrorKind::EntryCount);
+    }
+    if checked.manifest_count > checked.entry_count {
         return Err(ChainErrorKind::EntryCount);
     }
     Ok(checked)

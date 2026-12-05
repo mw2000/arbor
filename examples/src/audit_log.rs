@@ -65,6 +65,7 @@ fn policy(signers: &[&EntrySigner]) -> Policy {
         time: Some(TimeRule { strict: true }),
         ledger: None,
         manifest: Some(ManifestRule { entries_max: 1000 }),
+        ..Policy::default()
     }
 }
 

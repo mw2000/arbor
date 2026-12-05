@@ -115,6 +115,7 @@ fn statement(old: u64, new: u64, mode: LeafMode, state: (u8, u8)) -> AppendState
             window_not_before: 1,
             window_not_after: 2,
             entry_count: (new - old) as u32,
+            manifest_count: 0,
             entries_pending: 0,
         }),
     }

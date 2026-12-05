@@ -51,8 +51,8 @@ pub use entry::{Entry, EntryBuilder, Field};
 pub use hash::{sha256, Hash};
 pub use manifest::{build_manifest, Manifest, MANIFEST_MAGIC};
 pub use policy::{
-    FieldKind, FieldRule, LedgerRule, ManifestRule, Policy, PolicyId, SchemaRule, SignerKey,
-    SignerRule, TimeRule,
+    ApprovalRule, CounterpartyRule, FieldKind, FieldRule, LedgerRule, LimitRule, ManifestRule,
+    Policy, PolicyId, SchemaRule, SignerKey, SignerRule, TimeRule,
 };
 pub use rules::Violation;
 pub use state::{
@@ -79,8 +79,11 @@ pub const LEDGER_ISSUERS_MAX: u32 = 16;
 pub const STATE_ACCOUNTS_MAX: u32 = 65_536;
 /// Most entries one signed manifest may cover.
 pub const MANIFEST_ENTRIES_MAX: u32 = 1024;
-/// Most signers with a manifest sequence number in the committed state.
+/// Most signers with a manifest sequence number, and most with spending
+/// tracked by a limit rule, in the committed state.
 pub const STATE_SIGNERS_MAX: u32 = 1024;
 /// Most open manifests in the state: one per role (signer manifest, and the
 /// approval manifest reserved for later).
 pub const OPEN_MANIFESTS_MAX: u32 = 2;
+/// Most accounts one onboarding entry changes.
+pub const ONBOARDING_ACCOUNTS_MAX: u32 = 16;

@@ -28,6 +28,7 @@ fn policy(key: &SigningKey) -> Policy {
             issuers: vec![ISSUER],
         }),
         manifest: None,
+        ..Policy::default()
     }
 }
 
@@ -309,6 +310,15 @@ fn policy_window_and_presence_are_enforced() {
     let mut miscounted = chain.clone();
     miscounted[0].policy.as_mut().unwrap().entry_count += 1;
     let e = check_links(&head, &rules(Some(requirement(&policy))), &miscounted).unwrap_err();
+    assert_eq!(e.kind, ChainErrorKind::EntryCount);
+
+    // More manifests than leaves: at the limit it links, one more does not.
+    let mut manifests = chain.clone();
+    let checked = manifests[0].policy.as_mut().unwrap();
+    checked.manifest_count = checked.entry_count;
+    assert!(check_links(&head, &rules(Some(requirement(&policy))), &manifests).is_ok());
+    manifests[0].policy.as_mut().unwrap().manifest_count += 1;
+    let e = check_links(&head, &rules(Some(requirement(&policy))), &manifests).unwrap_err();
     assert_eq!(e.kind, ChainErrorKind::EntryCount);
 }
 

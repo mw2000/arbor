@@ -15,6 +15,7 @@ tree, so the policy check and the root cover the same data.
 | `state_before`, `state_after` | Salted commitments to the private state (state v2: last timestamp, signer records, open manifests, and a sparse Merkle tree of account balances and flags). |
 | `window` | Every timestamp in the batch is inside `[not_before, not_after]`. The verifier decides whether that window is acceptable. |
 | `entry_count` | Number of leaves checked (entries and manifests). |
+| `manifest_count` | How many of those leaves are signed manifests, not entries. |
 | `entries_pending` | Entries under a signed manifest that is still open after the batch, so not yet proven signed. Must be 0 at any head an auditor reports as fully signed. |
 
 To accept batch k+1, a verifier also checks that its `state_before` equals batch k's
@@ -150,12 +151,52 @@ The first manifest format chained the raw entry (8,587 per entry, about 4 compre
 chaining the commitment the guest already computes saves 5,756 cycles per entry, from about
 387 to 447 entries per proof (+15.5%).
 
+### Controls pack
+
+Bank transfers under the full policy with a P-256 teller, plain log, marginal cycles per entry
+(`tests/controls.rs`):
+
+| Rule | Cycles per entry |
+| --- | ---: |
+| Per-signer limit (`rule_limit`) | 462 |
+| Counterparty allowlist (`rule_counterparty`, plus 880 in `rule_ledger` reading flags) | 138 + 880 |
+| Two-person rule, P-256 approver (`rule_approval`) | 451,444 |
+
+| Scenario | Cycles per entry | Entries per 2^24 proof |
+| --- | ---: | ---: |
+| Full P-256 | 476,331 | 34 |
+| + limits + counterparty allowlist | 479,981 | 33 |
+| + two-person rule on every entry | 937,573 | 17 |
+
+Limits and the allowlist cost under 1%. The two-person rule costs one more signature
+verification, but only on transactions above the threshold, and a manifest cannot amortize it:
+each approval is for one transaction. A secp256k1 approver would cost about 183k cycles.
+
+#### Future work: approval manifests
+
+An approver could sign one "arbor/a2" manifest over the leaf commitments of the entries it
+approves, as signers do with kind-5 manifests, so approvals cost one link (about 2.8k cycles)
+per entry instead of one signature. It is deferred because it is not a small extension of the
+kind-5 machinery:
+
+- Kind-5 coverage is positional, with one open manifest in the state. An approved entry can
+  also be under its initiator's manifest, so both manifests would be open at once. That needs
+  a second open-manifest slot in the committed state, which is a format change.
+- Batches must compose at any split point, so an approval manifest that is open across a batch
+  boundary must live in the state. Limiting it to one batch would break that.
+- Positional coverage makes the approved entries contiguous after their approval manifest. The
+  log order then follows the approver's batching, not the order transactions arrived in.
+- Segregation of duties stays per entry: the approver must differ from each covered entry's
+  initiator. Sequence numbers would need their own space per role, so an approver that also
+  signs kind-5 manifests cannot replay one kind as the other.
+
 Reproduce the measurements (needs the `jolt` CLI):
 
 ```sh
 cargo test --release -p arbor-policy-guest --test cycles -- --ignored --nocapture --test-threads 1
 cargo test --release -p arbor-policy-guest --test signatures -- --ignored --nocapture
 cargo test --release -p arbor-policy-guest --test manifests -- --ignored --nocapture
+cargo test --release -p arbor-policy-guest --test controls -- --ignored --nocapture --test-threads 1
 ```
 
 The same command also runs a differential check: the guest must accept and reject the same

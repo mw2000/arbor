@@ -44,6 +44,7 @@ fn chain() -> Vec<AppendStatement> {
                 window_not_before: 0,
                 window_not_after: 10,
                 entry_count: (sizes[i + 1] - sizes[i]) as u32,
+                manifest_count: 0,
                 entries_pending: 0,
             }),
         })

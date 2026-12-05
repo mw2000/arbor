@@ -166,6 +166,32 @@ impl EntryBuilder {
         out
     }
 
+    /// Adds an approval as field `tag`, which must be the largest tag: the
+    /// approver signs every byte before that field, for initiator `signer`.
+    /// Add every other field first. See [`crate::rules::controls`].
+    pub fn approve(
+        mut self,
+        tag: u16,
+        signer: &[u8; SIGNER_BYTES],
+        approver: &[u8; SIGNER_BYTES],
+        sign: impl FnOnce(&[u8]) -> [u8; SIGNATURE_BYTES],
+    ) -> Self {
+        use crate::rules::controls::{approval_message, APPROVAL_BYTES};
+        self = self.field(tag, [0; APPROVAL_BYTES]);
+        assert_eq!(
+            self.fields.last().map(|(t, _)| *t),
+            Some(tag),
+            "approval must be last"
+        );
+        let message = self.message(signer);
+        let prefix = &message[..message.len() - APPROVAL_BYTES - 4];
+        let signature = sign(&approval_message(prefix));
+        let mut value = Vec::with_capacity(APPROVAL_BYTES);
+        value.extend_from_slice(approver);
+        value.extend_from_slice(&signature);
+        self.field(tag, value)
+    }
+
     /// Signs the envelope with `sign` and returns the leaf bytes.
     pub fn build(
         &self,

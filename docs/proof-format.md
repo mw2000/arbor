@@ -54,7 +54,7 @@ see [What a verifier checks](#what-a-verifier-checks).
   "format": "arbor-proof",
   "version": 2,
   "statement": {
-    "version": 4,
+    "version": 5,
     "tree_size_old": 0,
     "tree_size_new": 3,
     "root_old": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
@@ -67,6 +67,7 @@ see [What a verifier checks](#what-a-verifier-checks).
       "window_not_before": 1796083200,
       "window_not_after": 1796169599,
       "entry_count": 3,
+      "manifest_count": 0,
       "entries_pending": 0
     }
   },
@@ -85,12 +86,12 @@ see [What a verifier checks](#what-a-verifier-checks).
 | Field | Meaning |
 | --- | --- |
 | `statement` | The public `arbor_core::AppendStatement`, exactly what the Jolt guest committed to. The zero-knowledge proof attests to it and nothing else. |
-| `statement.version` | Statement format version. Version 3 hides the frontier and the entries and records `leaf_mode`. Version 4 (current) adds `policy.entries_pending`. |
+| `statement.version` | Statement format version. Version 3 hides the frontier and the entries and records `leaf_mode`. Version 4 adds `policy.entries_pending`. Version 5 (current) adds `policy.manifest_count`. |
 | `statement.leaf_mode` | `"committed"`: each appended leaf is `SHA-256("arbor/leaf/v1" \|\| nonce \|\| entry)` for a random 32-byte nonce, and the policy ran over the entries. `"plain"`: each leaf is the entry itself, for logs whose leaves are public anyway. |
 | `statement.tree_size_old`, `root_old` | The tree the batch starts from. A verifier must compare these with a root it already trusts: the previous batch's `root_new`, or the empty tree at size 0. |
 | `statement.tree_size_new`, `root_new` | The tree after appending `tree_size_new - tree_size_old` leaves. |
-| `statement.policy` | `null` when no policy was checked. Otherwise: the policy ID; salted commitments to the private policy state before and after the batch; the public timestamp window; the number of leaves checked (`entry_count`); and `entries_pending`, the entries at the end of the batch covered by a signed manifest whose digest is not yet checked. Those entries are not yet proven signed: a later batch that completes the manifest proves them. |
-| `verifier_key_id` | SHA-256 of the verifier key (`arbor_verify::Verifier::key_id`) the prover used. For this release it must be `APPEND_VERIFIER_KEY_ID` (`6c089350…`), which anyone regenerates from the source and the public Dory seed `arbor/dory/v1` ([privacy.md](privacy.md#no-trusted-setup)). Verifiers compare it with their own key's ID for a clear error. They still verify the proof under their own key, never under one the file names. |
+| `statement.policy` | `null` when no policy was checked. Otherwise: the policy ID; salted commitments to the private policy state before and after the batch; the public timestamp window; the number of leaves checked (`entry_count`); how many of them are signed manifests rather than entries (`manifest_count`, so the batch logged `entry_count - manifest_count` entries); and `entries_pending`, the entries at the end of the batch covered by a signed manifest whose digest is not yet checked. Those entries are not yet proven signed: a later batch that completes the manifest proves them. |
+| `verifier_key_id` | SHA-256 of the verifier key (`arbor_verify::Verifier::key_id`) the prover used. For this release it must be `APPEND_VERIFIER_KEY_ID` (`78efb043…`), which anyone regenerates from the source and the public Dory seed `arbor/dory/v1` ([privacy.md](privacy.md#no-trusted-setup)). Verifiers compare it with their own key's ID for a clear error. They still verify the proof under their own key, never under one the file names. |
 | `proof` | The Jolt proof (`jolt_sdk::serialize_verifier_object`), base64. |
 | `policy` | The canonical policy encoding (`arbor_policy::Policy::encode`), hex, or `null`. Its policy ID (`SHA-256("arbor/policy-id/v1" ‖ bytes)`) must equal `statement.policy.policy_id`, so an auditor can read the exact rules that were proven. |
 | `anchor` | What ties `root_new` to a tree head the log committed to, or `null`. See below. |
@@ -140,7 +141,7 @@ receives it.
 {
   "format": "arbor-receipt",
   "version": 2,
-  "statement": { "version": 4, "leaf_mode": "committed", "...": "same as the proof file" },
+  "statement": { "version": 5, "leaf_mode": "committed", "...": "same as the proof file" },
   "leaf_index": 1,
   "inclusion": ["5d2c…", "ab31…"],
   "entry": "6172626f722f6531…",

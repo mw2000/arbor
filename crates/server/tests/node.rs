@@ -449,6 +449,7 @@ mod policy {
                 issuers: vec![ISSUER],
             }),
             manifest: None,
+            ..Policy::default()
         }
     }
 

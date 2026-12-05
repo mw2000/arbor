@@ -15,6 +15,11 @@
 //! kind 3, time:    strict bool
 //! kind 4, ledger:  postings_tag u16, issuer_count u8, issuers u64 x issuer_count (strictly increasing)
 //! kind 5, manifest: entries_max u16 (1 through MANIFEST_ENTRIES_MAX); needs a signer rule
+//! kind 6, approval: threshold u64, approval_tag u16, approver_count u16, approvers 32 bytes x count
+//!                  (key IDs strictly increasing, each allowlisted); needs signer and ledger rules
+//! kind 7, limit:   entry_max u64, period u64, period_max u64 (all non-zero); needs ledger and time rules
+//! kind 8, counterparty: onboarding_tag u16, admin_count u16, admins 32 bytes x count
+//!                  (key IDs strictly increasing, each allowlisted); needs signer and ledger rules
 //! ```
 //!
 //! Decoding accepts only canonical bytes, so `encode(decode(b)) == b` and the
@@ -40,6 +45,10 @@ const KIND_SCHEMA: u8 = 2;
 const KIND_TIME: u8 = 3;
 const KIND_LEDGER: u8 = 4;
 const KIND_MANIFEST: u8 = 5;
+const KIND_APPROVAL: u8 = 6;
+const KIND_LIMIT: u8 = 7;
+const KIND_COUNTERPARTY: u8 = 8;
+const KIND_COUNT: u32 = 8;
 
 /// The hash that names a policy in the public statement.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -149,6 +158,39 @@ pub struct ManifestRule {
     pub entries_max: u16,
 }
 
+/// Two-person rule: a transaction moving more than `threshold` needs a
+/// second signature from an approver other than its initiator. See
+/// [`crate::rules::controls`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ApprovalRule {
+    /// Transactions whose debits sum above this need an approval.
+    pub threshold: u64,
+    /// The field that carries `approver key ID || signature`, always last.
+    pub approval_tag: u16,
+    /// Key IDs that may approve, strictly increasing, each on the signer allowlist.
+    pub approvers: Vec<[u8; 32]>,
+}
+
+/// Per-signer limits on what the initiating signer moves, per transaction and
+/// per period of `period` time units (`timestamp / period` names the period).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LimitRule {
+    pub entry_max: u64,
+    pub period: u64,
+    pub period_max: u64,
+}
+
+/// Postings may touch only onboarded accounts (and issuers). Admins onboard
+/// and offboard accounts with onboarding entries.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CounterpartyRule {
+    /// The field of an onboarding entry.
+    pub onboarding_tag: u16,
+    /// Key IDs that may sign onboarding entries, strictly increasing, each
+    /// on the signer allowlist.
+    pub admins: Vec<[u8; 32]>,
+}
+
 /// A policy: each rule is optional and appears at most once.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Policy {
@@ -157,6 +199,9 @@ pub struct Policy {
     pub time: Option<TimeRule>,
     pub ledger: Option<LedgerRule>,
     pub manifest: Option<ManifestRule>,
+    pub approval: Option<ApprovalRule>,
+    pub limit: Option<LimitRule>,
+    pub counterparty: Option<CounterpartyRule>,
 }
 
 impl PolicyId {
@@ -184,6 +229,9 @@ impl Policy {
             self.time.is_some(),
             self.ledger.is_some(),
             self.manifest.is_some(),
+            self.approval.is_some(),
+            self.limit.is_some(),
+            self.counterparty.is_some(),
         ]
         .iter()
         .filter(|present| **present)
@@ -213,6 +261,23 @@ impl Policy {
             put_u8(&mut out, KIND_MANIFEST);
             put_u16(&mut out, rule.entries_max);
         }
+        if let Some(rule) = &self.approval {
+            put_u8(&mut out, KIND_APPROVAL);
+            put_u64(&mut out, rule.threshold);
+            put_u16(&mut out, rule.approval_tag);
+            put_ids(&mut out, &rule.approvers);
+        }
+        if let Some(rule) = &self.limit {
+            put_u8(&mut out, KIND_LIMIT);
+            put_u64(&mut out, rule.entry_max);
+            put_u64(&mut out, rule.period);
+            put_u64(&mut out, rule.period_max);
+        }
+        if let Some(rule) = &self.counterparty {
+            put_u8(&mut out, KIND_COUNTERPARTY);
+            put_u16(&mut out, rule.onboarding_tag);
+            put_ids(&mut out, &rule.admins);
+        }
         out
     }
 
@@ -222,7 +287,7 @@ impl Policy {
         if reader.array::<8>()? != POLICY_MAGIC {
             return Err(DecodeError::BadHeader);
         }
-        let rule_count = reader.count_u8(5)?;
+        let rule_count = reader.count_u8(KIND_COUNT)?;
         let mut policy = Policy::default();
         let mut kind_previous = 0u8;
         for _ in 0..rule_count {
@@ -243,6 +308,26 @@ impl Policy {
                 KIND_MANIFEST => {
                     policy.manifest = Some(ManifestRule {
                         entries_max: reader.u16()?,
+                    })
+                }
+                KIND_APPROVAL => {
+                    policy.approval = Some(ApprovalRule {
+                        threshold: reader.u64()?,
+                        approval_tag: reader.u16()?,
+                        approvers: read_ids(&mut reader)?,
+                    })
+                }
+                KIND_LIMIT => {
+                    policy.limit = Some(LimitRule {
+                        entry_max: reader.u64()?,
+                        period: reader.u64()?,
+                        period_max: reader.u64()?,
+                    })
+                }
+                KIND_COUNTERPARTY => {
+                    policy.counterparty = Some(CounterpartyRule {
+                        onboarding_tag: reader.u16()?,
+                        admins: read_ids(&mut reader)?,
                     })
                 }
                 _ => return Err(DecodeError::BadTag),
@@ -286,6 +371,47 @@ impl Policy {
             if self.signer.is_none() || rule.entries_max == 0 {
                 return Err(DecodeError::Invalid);
             }
+        }
+        if let Some(rule) = &self.approval {
+            self.check_role(&rule.approvers)?;
+            if self.ledger.as_ref().map(|l| l.postings_tag) == Some(rule.approval_tag) {
+                return Err(DecodeError::Invalid);
+            }
+        }
+        if let Some(rule) = &self.limit {
+            // Periods come from timestamps, so they must never go backwards.
+            if self.ledger.is_none() || self.time.is_none() {
+                return Err(DecodeError::Invalid);
+            }
+            if rule.entry_max == 0 || rule.period == 0 || rule.period_max == 0 {
+                return Err(DecodeError::Invalid);
+            }
+        }
+        if let Some(rule) = &self.counterparty {
+            self.check_role(&rule.admins)?;
+            let tag = Some(rule.onboarding_tag);
+            if self.ledger.as_ref().map(|l| l.postings_tag) == tag
+                || self.approval.as_ref().map(|a| a.approval_tag) == tag
+            {
+                return Err(DecodeError::Invalid);
+            }
+        }
+        Ok(())
+    }
+
+    /// A role (approvers, admins): a non-empty, strictly increasing list of
+    /// allowlisted key IDs, in a policy with signer and ledger rules.
+    fn check_role(&self, ids: &[[u8; 32]]) -> Result<(), DecodeError> {
+        check_list(ids, SIGNER_KEYS_MAX, |id| *id)?;
+        let (Some(signer), Some(_)) = (&self.signer, &self.ledger) else {
+            return Err(DecodeError::Invalid);
+        };
+        if ids.is_empty()
+            || ids
+                .iter()
+                .any(|id| !signer.keys.iter().any(|k| k.id() == *id))
+        {
+            return Err(DecodeError::Invalid);
         }
         Ok(())
     }
@@ -393,6 +519,28 @@ fn decode_schema(reader: &mut Reader<'_>) -> Result<SchemaRule, DecodeError> {
     })
 }
 
+fn put_ids(out: &mut Vec<u8>, ids: &[[u8; 32]]) {
+    put_u16(
+        out,
+        u16::try_from(ids.len()).expect("bounded by SIGNER_KEYS_MAX"),
+    );
+    for id in ids {
+        out.extend_from_slice(id);
+    }
+}
+
+fn read_ids(reader: &mut Reader<'_>) -> Result<Vec<[u8; 32]>, DecodeError> {
+    let count = u32::from(reader.u16()?);
+    if count > SIGNER_KEYS_MAX {
+        return Err(DecodeError::TooLarge);
+    }
+    let mut ids = Vec::with_capacity(count as usize);
+    for _ in 0..count {
+        ids.push(reader.array()?);
+    }
+    Ok(ids)
+}
+
 fn decode_ledger(reader: &mut Reader<'_>) -> Result<LedgerRule, DecodeError> {
     let postings_tag = reader.u16()?;
     let issuer_count = reader.count_u8(LEDGER_ISSUERS_MAX)?;
@@ -443,7 +591,114 @@ mod tests {
                 issuers: vec![0],
             }),
             manifest: Some(ManifestRule { entries_max: 100 }),
+            ..Policy::default()
         }
+    }
+
+    /// [`full_policy`] with the controls pack; Ed25519 `[1; 32]` approves and admins.
+    fn controls_policy() -> Policy {
+        Policy {
+            approval: Some(ApprovalRule {
+                threshold: 1_000,
+                approval_tag: 9,
+                approvers: vec![[1; 32]],
+            }),
+            limit: Some(LimitRule {
+                entry_max: 5_000,
+                period: 86_400,
+                period_max: 20_000,
+            }),
+            counterparty: Some(CounterpartyRule {
+                onboarding_tag: 8,
+                admins: vec![[1; 32]],
+            }),
+            ..full_policy()
+        }
+    }
+
+    #[test]
+    fn controls_round_trip_and_every_field_changes_the_id() {
+        let base = controls_policy();
+        let bytes = base.encode();
+        let decoded = Policy::decode(&bytes).unwrap();
+        assert_eq!(decoded, base);
+        assert_eq!(decoded.encode(), bytes);
+        for len in 0..bytes.len() {
+            assert!(Policy::decode(&bytes[..len]).is_err());
+        }
+        let p2 = SignerKey::P256([2; 64]).id();
+        let mut both = vec![[1; 32], p2];
+        both.sort();
+        let variants: Vec<fn(&mut Policy, &[[u8; 32]])> = vec![
+            |p, _| p.approval.as_mut().unwrap().threshold = 1_001,
+            |p, _| p.approval.as_mut().unwrap().approval_tag = 10,
+            |p, ids| p.approval.as_mut().unwrap().approvers = ids.to_vec(),
+            |p, _| p.approval = None,
+            |p, _| p.limit.as_mut().unwrap().entry_max = 5_001,
+            |p, _| p.limit.as_mut().unwrap().period = 86_401,
+            |p, _| p.limit.as_mut().unwrap().period_max = 20_001,
+            |p, _| p.limit = None,
+            |p, _| p.counterparty.as_mut().unwrap().onboarding_tag = 7,
+            |p, ids| p.counterparty.as_mut().unwrap().admins = ids.to_vec(),
+            |p, _| p.counterparty = None,
+        ];
+        for variant in variants {
+            let mut p = base.clone();
+            variant(&mut p, &both);
+            assert_ne!(p.id(), base.id(), "{p:?}");
+            assert_eq!(Policy::decode(&p.encode()).unwrap(), p);
+        }
+    }
+
+    #[test]
+    fn controls_reject_unsound_configurations() {
+        let invalid = |edit: fn(&mut Policy)| {
+            let mut p = controls_policy();
+            edit(&mut p);
+            p.validate()
+        };
+        // Roles name allowlisted keys only, sorted, without repeats, never empty.
+        assert_eq!(
+            invalid(|p| p.approval.as_mut().unwrap().approvers = vec![[7; 32]]),
+            Err(DecodeError::Invalid)
+        );
+        assert_eq!(
+            invalid(|p| p.counterparty.as_mut().unwrap().admins = vec![[7; 32]]),
+            Err(DecodeError::Invalid)
+        );
+        assert_eq!(
+            invalid(|p| p.approval.as_mut().unwrap().approvers = vec![]),
+            Err(DecodeError::Invalid)
+        );
+        assert_eq!(
+            invalid(|p| p.counterparty.as_mut().unwrap().admins = vec![[1; 32], [1; 32]]),
+            Err(DecodeError::NotCanonical)
+        );
+        // Every control needs the ledger; limits also need monotonic time.
+        assert_eq!(invalid(|p| p.ledger = None), Err(DecodeError::Invalid));
+        assert_eq!(invalid(|p| p.time = None), Err(DecodeError::Invalid));
+        // Zero limits or a zero period are unusable.
+        assert_eq!(
+            invalid(|p| p.limit.as_mut().unwrap().period = 0),
+            Err(DecodeError::Invalid)
+        );
+        assert_eq!(
+            invalid(|p| p.limit.as_mut().unwrap().entry_max = 0),
+            Err(DecodeError::Invalid)
+        );
+        // A field cannot be both postings and an approval or onboarding.
+        assert_eq!(
+            invalid(|p| p.approval.as_mut().unwrap().approval_tag = 2),
+            Err(DecodeError::Invalid)
+        );
+        assert_eq!(
+            invalid(|p| p.counterparty.as_mut().unwrap().onboarding_tag = 2),
+            Err(DecodeError::Invalid)
+        );
+        assert_eq!(
+            invalid(|p| p.counterparty.as_mut().unwrap().onboarding_tag = 9),
+            Err(DecodeError::Invalid)
+        );
     }
 
     #[test]

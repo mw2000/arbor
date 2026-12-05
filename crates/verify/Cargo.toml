@@ -24,6 +24,7 @@ tracing = "0.1"
 
 [dev-dependencies]
 arbor-policy = { path = "../policy" }
+ed25519-dalek = { version = "2.1", default-features = false, features = ["fast"] }
 serde_json = "1"
 tracing-subscriber = "0.3"
 

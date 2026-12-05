@@ -94,6 +94,7 @@ pub fn append_checked(witness: &AppendWitness) -> Result<AppendStatement, GuestE
         u64::from(checked.entry_count),
         statement.leaves_appended_count()
     );
+    assert!(checked.manifest_count <= checked.entry_count);
     statement.policy = Some(PolicyStatement {
         policy_id: checked.policy_id.0,
         state_before: checked.state_before.0,
@@ -101,6 +102,7 @@ pub fn append_checked(witness: &AppendWitness) -> Result<AppendStatement, GuestE
         window_not_before: checked.window.not_before,
         window_not_after: checked.window.not_after,
         entry_count: checked.entry_count,
+        manifest_count: checked.manifest_count,
         entries_pending: checked.entries_pending,
     });
     Ok(statement)

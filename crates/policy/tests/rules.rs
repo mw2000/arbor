@@ -721,7 +721,7 @@ fn full_policy_batch_and_statement_chain() {
         schema: Some(schema()),
         time: Some(TimeRule { strict: true }),
         ledger: Some(ledger()),
-        manifest: None,
+        ..Policy::default()
     };
     let policy_bytes = policy.encode();
     let window = Window {
