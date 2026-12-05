@@ -250,7 +250,7 @@ mod leaves_as_bytes {
 }
 
 /// Why a witness cannot produce a statement.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum AppendError {
     /// The frontier length is not the popcount of `tree_size_old`.
     FrontierShape,

@@ -1,9 +1,10 @@
 //! Bounded little-endian decoding and encoding for policy, entry, and state bytes.
 
 use alloc::vec::Vec;
+use serde::{Deserialize, Serialize};
 
 /// Why a byte string is not a valid policy, entry, or state encoding.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum DecodeError {
     /// The input ended before a value was complete.
     Truncated,

@@ -460,6 +460,7 @@ dependencies = [
  "jolt-sdk",
  "serde",
  "serde_bytes",
+ "serde_json",
 ]
 
 [[package]]

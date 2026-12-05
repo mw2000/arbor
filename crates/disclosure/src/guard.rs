@@ -11,6 +11,8 @@ use std::collections::VecDeque;
 use std::string::{String, ToString};
 use std::vec::Vec;
 
+use serde::{Deserialize, Serialize};
+
 use crate::query::{ClaimRefusal, QueryPolicy};
 use crate::{disclose, DisclosureError, DisclosureInput, DisclosureStatement, DisclosureWitness};
 
@@ -21,7 +23,7 @@ pub const GUARD_ATTEMPTS_MAX: usize = 1 << 16;
 pub const REQUESTER_BYTES_MAX: usize = 256;
 
 /// Why the guard refuses a query.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum QueryRefusal {
     /// The requester ID is empty or longer than `REQUESTER_BYTES_MAX`.
     RequesterInvalid,
@@ -42,7 +44,8 @@ pub enum QueryRefusal {
 
 /// One logged decision. Holds only public data: the requester, the time,
 /// the account asked about, and the statement that would be proven.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct QueryRecord {
     pub time_ms: u64,
     pub requester: String,
@@ -63,6 +66,24 @@ pub trait QueryLog {
 impl QueryLog for Vec<QueryRecord> {
     fn record(&mut self, record: &QueryRecord) {
         self.push(record.clone());
+    }
+}
+
+/// A logged record that does not replay the way it was decided: the log was
+/// edited, reordered, or written under another policy.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HistoryMismatch {
+    /// Position of the record in the history, from 0.
+    pub index: usize,
+    /// How the record replays: `None` when it counts against the budgets.
+    pub replayed: Option<QueryRefusal>,
+}
+
+impl QueryRefusal {
+    /// Whether a query refused this way still counts against the budgets:
+    /// it reached evaluation, so the refusal itself answered something.
+    pub fn counts(&self) -> bool {
+        matches!(self, QueryRefusal::Claim(_) | QueryRefusal::Witness(_))
     }
 }
 
@@ -91,6 +112,40 @@ impl<L: QueryLog> QueryGuard<L> {
             attempts: VecDeque::new(),
             log,
         }
+    }
+
+    /// A guard that continues from `history`, the records an earlier guard
+    /// under the same policy logged, oldest first, so budgets span runs.
+    /// Each record is decided again from its requester, account, and time;
+    /// it must count, or be refused, exactly as logged. Replayed records are
+    /// not written to `log` again.
+    pub fn resume(
+        policy: QueryPolicy,
+        history: impl IntoIterator<Item = QueryRecord>,
+        log: L,
+    ) -> Result<Self, HistoryMismatch> {
+        let mut guard = Self::new(policy, log);
+        let policy_id = guard.policy.id();
+        for (index, record) in history.into_iter().enumerate() {
+            let counted = guard.count(&record.requester, record.account, record.time_ms);
+            let replayed = counted.err();
+            let logged_counts = record.refusal.is_none_or(|r| r.counts());
+            let consistent = match (&record.statement, record.refusal) {
+                (Some(statement), None) => statement.query_policy_id == policy_id,
+                (None, Some(_)) => true,
+                _ => false,
+            };
+            let same = if logged_counts {
+                replayed.is_none()
+            } else {
+                replayed == record.refusal
+            };
+            if !consistent || !same {
+                return Err(HistoryMismatch { index, replayed });
+            }
+        }
+        assert!(guard.attempts.len() <= GUARD_ATTEMPTS_MAX);
+        Ok(guard)
     }
 
     pub fn policy(&self) -> &QueryPolicy {
@@ -130,6 +185,26 @@ impl<L: QueryLog> QueryGuard<L> {
         time_ms: u64,
         account: Option<u64>,
     ) -> Result<(DisclosureInput, DisclosureStatement), QueryRefusal> {
+        self.count(requester, account, time_ms)?;
+        let input = DisclosureInput {
+            query_policy: self.policy_bytes.clone(),
+            witness,
+        };
+        match disclose(&input) {
+            Ok(statement) => Ok((input, statement)),
+            Err(DisclosureError::Refused(refusal)) => Err(QueryRefusal::Claim(refusal)),
+            Err(error) => Err(QueryRefusal::Witness(error)),
+        }
+    }
+
+    /// The budget checks. On success the attempt is counted, whatever the
+    /// witness turns out to prove.
+    fn count(
+        &mut self,
+        requester: &str,
+        account: Option<u64>,
+        time_ms: u64,
+    ) -> Result<(), QueryRefusal> {
         if requester.is_empty() || requester.len() > REQUESTER_BYTES_MAX {
             return Err(QueryRefusal::RequesterInvalid);
         }
@@ -158,16 +233,7 @@ impl<L: QueryLog> QueryGuard<L> {
             account,
         });
         assert!(self.attempts.len() <= GUARD_ATTEMPTS_MAX);
-
-        let input = DisclosureInput {
-            query_policy: self.policy_bytes.clone(),
-            witness,
-        };
-        match disclose(&input) {
-            Ok(statement) => Ok((input, statement)),
-            Err(DisclosureError::Refused(refusal)) => Err(QueryRefusal::Claim(refusal)),
-            Err(error) => Err(QueryRefusal::Witness(error)),
-        }
+        Ok(())
     }
 
     /// Drops attempts older than the window. Bounded by the queue length.

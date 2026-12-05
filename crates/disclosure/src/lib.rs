@@ -44,7 +44,8 @@ use arbor_policy::State;
 
 #[cfg(not(feature = "guest"))]
 pub use guard::{
-    QueryGuard, QueryLog, QueryRecord, QueryRefusal, GUARD_ATTEMPTS_MAX, REQUESTER_BYTES_MAX,
+    HistoryMismatch, QueryGuard, QueryLog, QueryRecord, QueryRefusal, GUARD_ATTEMPTS_MAX,
+    REQUESTER_BYTES_MAX,
 };
 pub use query::{
     ClaimRefusal, QueryPolicy, QueryPolicyError, QUERY_POLICY_BYTES, QUERY_POLICY_MAGIC,
@@ -117,7 +118,7 @@ pub struct DisclosureInput {
 }
 
 /// Why the guest refuses to prove a disclosure.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum DisclosureError {
     /// The state bytes are not a canonical `arbor_policy::State`.
     StateMalformed(arbor_policy::DecodeError),

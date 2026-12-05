@@ -502,3 +502,58 @@ fn forbidden_claim_panics_in_guest_function() {
     };
     prove_disclosure(jolt::PrivateInput::new(input));
 }
+
+#[test]
+fn resumed_guard_keeps_budgets_across_runs() {
+    let mut first = guarded();
+    let at_least = |bound| balance_witness(10, BalanceBound::AtLeast(bound));
+    assert!(first.check("r", at_least(400), 0).is_err());
+    assert!(first.check("r", at_least(300), 1).is_ok());
+    assert_eq!(
+        first.check("r", at_least(200), 2),
+        Err(QueryRefusal::AccountBudgetExhausted)
+    );
+    // The log survives a round trip through JSON with the crate's own types.
+    let json = serde_json::to_string(first.log()).unwrap();
+    let history: Vec<QueryRecord> = serde_json::from_str(&json).unwrap();
+    assert_eq!(&history, first.log());
+
+    let policy = *first.policy();
+    let mut resumed = QueryGuard::resume(policy, history.clone(), Vec::new()).unwrap();
+    assert!(resumed.log().is_empty());
+    // Catches: resume counting only allowed queries; the refused AtLeast(400)
+    // answered too, so account 10 is still exhausted.
+    assert_eq!(
+        resumed.check("r", at_least(100), 3),
+        Err(QueryRefusal::AccountBudgetExhausted)
+    );
+    // Requester budget 3 minus 2 counted: one more on another account.
+    assert!(resumed
+        .check("r", balance_witness(11, BalanceBound::AtLeast(0)), 4)
+        .is_ok());
+    assert_eq!(
+        resumed.check("r", balance_witness(12, BalanceBound::AtLeast(0)), 5),
+        Err(QueryRefusal::BudgetExhausted)
+    );
+    // A clock that went backwards across runs is still refused.
+    assert_eq!(
+        resumed.check("other", at_least(0), 3),
+        Err(QueryRefusal::TimeNotMonotonic)
+    );
+
+    // Edited histories do not resume.
+    let mut dropped = history.clone();
+    dropped.remove(0);
+    // Without the refused first query, the third one fits the account
+    // budget, but it was logged as refused.
+    let mismatch = QueryGuard::resume(policy, dropped, Vec::new()).err();
+    assert_eq!(mismatch.map(|m| m.index), Some(1));
+    let mut reordered = history.clone();
+    reordered.swap(0, 2);
+    assert!(QueryGuard::resume(policy, reordered, Vec::new()).is_err());
+    let other = QueryPolicy {
+        account_queries_max: 1,
+        ..policy
+    };
+    assert!(QueryGuard::resume(other, history, Vec::new()).is_err());
+}

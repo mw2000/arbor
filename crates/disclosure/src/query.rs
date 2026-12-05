@@ -93,7 +93,7 @@ pub struct QueryPolicy {
 }
 
 /// Why a query policy encoding is rejected.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum QueryPolicyError {
     Length,
     BadHeader,
