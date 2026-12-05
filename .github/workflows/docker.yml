@@ -42,8 +42,9 @@ jobs:
         run: sudo apt-get update -qq && sudo apt-get install -y -qq protobuf-compiler libprotobuf-dev
       - run: rustup toolchain install
       - uses: Swatinem/rust-cache@v2
+      # bank-ledger and audit-log prove in process and need no server.
       - name: Run an example against the stack
-        run: cargo run --example bank-ledger
+        run: cargo run --example software-supply-chain
       - name: Stack logs
         if: failure()
         run: docker compose -f etc/docker/docker-compose.examples.yml logs --tail 100

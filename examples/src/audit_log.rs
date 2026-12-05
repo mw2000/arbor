@@ -1,136 +1,187 @@
-//! Audit Log — tamper-evident user access tracking for compliance.
+//! Audit log: prove that every access event came from an approved service,
+//! is well-formed, and is in order, without revealing any event.
 //!
-//! Demonstrates logging user access events to Arbor for regulatory compliance
-//! (GDPR, SOC 2, HIPAA). The ZK proof proves the audit trail is complete —
-//! no events were deleted or altered by a privileged admin.
+//! Access events (who read or exported which customer record) are sensitive:
+//! the log is evidence for SOC 2, HIPAA, or GDPR audits, but the events
+//! themselves are personal data. The company proves each batch under a policy:
 //!
-//! # Prerequisites
+//! - signed by the auth gateway's KMS key (ECDSA P-256) or the admin console's
+//!   Ed25519 key, and nothing else, so nobody can inject events;
+//! - each event has an actor, action, resource, and result within bounds;
+//! - timestamps strictly increase, across batches too, so events cannot be
+//!   backdated or reordered.
 //!
-//! 1. Start Trillian: `cd examples && docker compose up -d`
-//! 2. Start Arbor:    `cargo run -p arbor-service -- --trillian-endpoint http://localhost:8090 --create-tree`
+//! The auditor verifies two batches, chaining the root and the hidden state
+//! (the last timestamp) from one to the next.
 //!
 //! # Run
 //!
 //! ```sh
-//! cargo run --example audit-log
+//! cargo run --release --example audit-log
 //! ```
+//!
+//! Needs the `jolt` CLI to compile the guest. No server is needed.
 
-use serde::Serialize;
+use arbor_examples::policy::{print_statement, setup, Auditor, EntrySigner, Operator};
+use arbor_policy::{
+    EntryBuilder, FieldKind, FieldRule, Policy, SchemaRule, SignerRule, TimeRule, Window,
+};
 
-#[derive(Serialize)]
-struct AccessEvent {
-    event_id: &'static str,
-    timestamp: &'static str,
-    actor: &'static str,
-    action: &'static str,
-    resource: &'static str,
-    ip_address: &'static str,
-    result: &'static str,
-    data_classification: &'static str,
+const TAG_ACTOR: u16 = 1;
+const TAG_ACTION: u16 = 2;
+const TAG_RESOURCE: u16 = 3;
+const TAG_RESULT: u16 = 4;
+const TAG_CLASSIFICATION: u16 = 5;
+
+/// 2026-12-01T00:00:00Z.
+const DAY_START: u64 = 1_796_083_200;
+
+fn policy(signers: &[&EntrySigner]) -> Policy {
+    let field = |tag, required, max_len| FieldRule {
+        tag,
+        required,
+        kind: FieldKind::Ascii,
+        min_len: 1,
+        max_len,
+    };
+    Policy {
+        signer: Some(SignerRule::new(
+            signers.iter().map(|s| s.public_key()).collect(),
+        )),
+        schema: Some(SchemaRule {
+            max_entry_bytes: 512,
+            allow_unknown: false,
+            fields: vec![
+                field(TAG_ACTOR, true, 64),
+                field(TAG_ACTION, true, 16),
+                field(TAG_RESOURCE, true, 128),
+                field(TAG_RESULT, true, 8),
+                field(TAG_CLASSIFICATION, false, 16),
+            ],
+        }),
+        time: Some(TimeRule { strict: true }),
+        ledger: None,
+    }
 }
 
-fn make_leaf(event: &AccessEvent) -> Vec<u8> {
-    serde_json::to_vec(event).expect("serialization cannot fail")
+fn event(
+    seconds: u64,
+    actor: &str,
+    action: &str,
+    resource: &str,
+    result: &str,
+    class: &str,
+) -> EntryBuilder {
+    EntryBuilder::new(DAY_START + seconds)
+        .field(TAG_ACTOR, actor.as_bytes().to_vec())
+        .field(TAG_ACTION, action.as_bytes().to_vec())
+        .field(TAG_RESOURCE, resource.as_bytes().to_vec())
+        .field(TAG_RESULT, result.as_bytes().to_vec())
+        .field(TAG_CLASSIFICATION, class.as_bytes().to_vec())
 }
 
-#[tokio::main]
-async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    println!("=== Audit Log Example ===\n");
+fn main() {
+    println!("=== Audit Log: approved, well-formed, in order, proven privately ===\n");
 
-    let mut client = arbor_examples::connect(None).await?;
-
-    // -- Phase 1: Log a batch of access events --------------------------------
-    println!("Phase 1: Logging access events\n");
-
-    let events = [
-        AccessEvent {
-            event_id: "EVT-20250407-0001",
-            timestamp: "2025-04-07T09:15:32Z",
-            actor: "user:jane.doe@acme.com",
-            action: "read",
-            resource: "customers/CUST-4421/pii",
-            ip_address: "10.0.42.7",
-            result: "allowed",
-            data_classification: "PII",
-        },
-        AccessEvent {
-            event_id: "EVT-20250407-0002",
-            timestamp: "2025-04-07T09:16:01Z",
-            actor: "user:bob@acme.com",
-            action: "export",
-            resource: "reports/quarterly-revenue",
-            ip_address: "10.0.42.12",
-            result: "allowed",
-            data_classification: "confidential",
-        },
-        AccessEvent {
-            event_id: "EVT-20250407-0003",
-            timestamp: "2025-04-07T09:17:45Z",
-            actor: "admin:ops@acme.com",
-            action: "delete",
-            resource: "customers/CUST-1002",
-            ip_address: "10.0.1.1",
-            result: "denied",
-            data_classification: "PII",
-        },
-        AccessEvent {
-            event_id: "EVT-20250407-0004",
-            timestamp: "2025-04-07T09:20:00Z",
-            actor: "service:billing-worker",
-            action: "read",
-            resource: "invoices/INV-2025-0042",
-            ip_address: "10.0.50.3",
-            result: "allowed",
-            data_classification: "financial",
-        },
-    ];
-
-    let leaves: Vec<Vec<u8>> = events.iter().map(make_leaf).collect();
-    arbor_examples::queue_leaves(&mut client, leaves, "4 access events").await?;
-
-    // -- Phase 2: New event with proof for the auditor ------------------------
-    println!("Phase 2: Logging event with ZK proof for the auditor\n");
-
-    let sensitive_event = AccessEvent {
-        event_id: "EVT-20250407-0005",
-        timestamp: "2025-04-07T10:00:00Z",
-        actor: "user:jane.doe@acme.com",
-        action: "update",
-        resource: "customers/CUST-4421/address",
-        ip_address: "10.0.42.7",
-        result: "allowed",
-        data_classification: "PII",
+    let gateway = EntrySigner::p256_from_seed(7);
+    let console = EntrySigner::ed25519_from_seed(8);
+    let policy = policy(&[&gateway, &console]);
+    let window = Window {
+        not_before: DAY_START,
+        not_after: DAY_START + 86_400 - 1,
     };
 
-    let job_id = arbor_examples::submit_append(
-        &mut client,
-        vec![make_leaf(&sensitive_event)],
-        "PII update event",
-    )
-    .await?;
-    arbor_examples::wait_for_job(&mut client, &job_id).await?;
-
-    // -- Phase 3: Consistency check -------------------------------------------
-    println!("Phase 3: Verifying log consistency\n");
-
-    let response = client
-        .get_consistency_proof(arbor_server::proto::GetConsistencyProofRequest {
-            first_tree_size: 4,
-            second_tree_size: 5,
-        })
-        .await?
-        .into_inner();
-
+    let (prove, verifier) = setup();
+    let mut company = Operator::new(&policy);
+    let mut auditor = Auditor::new(verifier, &policy, window);
     println!(
-        "  Consistency proof (size 4 -> 5): {} hashes",
-        response.hashes.len()
+        "Policy ID (published to the auditor): {}\n",
+        arbor_examples::hex(&policy.id().0)
+    );
+
+    println!("Batch 1: morning access events");
+    let batch_one = vec![
+        gateway.sign(&event(
+            33_332,
+            "user:jane.doe@acme.com",
+            "read",
+            "customers/CUST-4421/pii",
+            "allowed",
+            "PII",
+        )),
+        gateway.sign(&event(
+            33_361,
+            "user:bob@acme.com",
+            "export",
+            "reports/quarterly-revenue",
+            "allowed",
+            "confidential",
+        )),
+        console.sign(&event(
+            33_465,
+            "admin:ops@acme.com",
+            "delete",
+            "customers/CUST-1002",
+            "denied",
+            "PII",
+        )),
+    ];
+    let proof_one = company.prove_batch(&prove, batch_one, window);
+    print_statement(&proof_one);
+    auditor.accept(&proof_one).expect("auditor accepts batch 1");
+    println!("  Auditor: accepted\n");
+
+    println!("Batch 2: a PII update later that morning");
+    let batch_two = vec![gateway.sign(&event(
+        36_000,
+        "user:jane.doe@acme.com",
+        "update",
+        "customers/CUST-4421/address",
+        "allowed",
+        "PII",
+    ))];
+    let proof_two = company.prove_batch(&prove, batch_two, window);
+    print_statement(&proof_two);
+    auditor.accept(&proof_two).expect("auditor accepts batch 2");
+    println!("  Auditor: accepted; its state_before is batch 1's state_after\n");
+
+    println!("What the company cannot prove:");
+    let backdated = gateway.sign(&event(
+        33_000,
+        "admin:ops@acme.com",
+        "read",
+        "customers/CUST-1002",
+        "allowed",
+        "PII",
+    ));
+    println!(
+        "  An event backdated before batch 2: {}",
+        company.check(&[backdated], window).unwrap_err()
+    );
+    let rogue = EntrySigner::p256_from_seed(9);
+    let injected = rogue.sign(&event(
+        37_000,
+        "user:mallory",
+        "export",
+        "customers/*",
+        "allowed",
+        "PII",
+    ));
+    println!(
+        "  An event from an unapproved key:  {}",
+        company.check(&[injected], window).unwrap_err()
+    );
+    let missing_result = gateway.sign(
+        &EntryBuilder::new(DAY_START + 37_100)
+            .field(TAG_ACTOR, b"svc".to_vec())
+            .field(TAG_ACTION, b"read".to_vec())
+            .field(TAG_RESOURCE, b"x".to_vec()),
+    );
+    println!(
+        "  An event without a result:        {}",
+        company.check(&[missing_result], window).unwrap_err()
     );
     println!();
-
-    arbor_examples::print_tree_state(&mut client).await?;
-
-    println!("An auditor can verify the ZK append proof to confirm the audit");
-    println!("trail is complete — no events were deleted or altered.\n");
-
-    Ok(())
+    println!("The auditor now knows every event came from an approved service, was");
+    println!("well-formed, and was logged in order, and has seen none of them.");
 }

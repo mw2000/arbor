@@ -13,6 +13,14 @@ tonic = "0.12"
 tokio = { version = "1", features = ["full"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+# Policy proofs, proved and verified in process.
+arbor-policy = { path = "../crates/policy" }
+arbor-verify = { path = "../crates/verify" }
+guest = { package = "arbor-guest", path = "../crates/guest" }
+jolt-sdk = { workspace = true, features = ["host", "zk"] }
+ed25519-dalek = { version = "2.1", default-features = false, features = ["fast"] }
+p256 = { version = "0.13", default-features = false, features = ["ecdsa"] }
+getrandom = "0.2"
 
 [[example]]
 name = "bank-ledger"

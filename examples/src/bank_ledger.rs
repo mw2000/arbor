@@ -1,109 +1,217 @@
-//! Bank Ledger — tamper-evident financial transaction log.
+//! Bank ledger: prove that every transaction was signed and balanced, without
+//! revealing any transaction.
 //!
-//! Demonstrates appending financial transactions to Arbor and generating a
-//! ZK proof that the ledger was extended correctly. An auditor can verify
-//! the proof without access to the server or the raw transactions.
+//! The bank signs each transaction with its payments HSM (ECDSA P-256) or a
+//! teller's Ed25519 key, appends it to a private log, and proves each batch
+//! with the Jolt guest under a policy:
 //!
-//! # Prerequisites
+//! - signed by an allowlisted key,
+//! - well-formed (memo, reference, and postings within bounds),
+//! - timestamps strictly increasing inside the batch window,
+//! - debits equal credits, and no customer account goes negative.
 //!
-//! 1. Start Trillian: `cd examples && docker compose up -d`
-//! 2. Start Arbor:    `cargo run -p arbor-service -- --trillian-endpoint http://localhost:8090 --create-tree`
+//! The auditor receives only the proofs. It checks each one against the root
+//! and policy-state commitment it already trusts, so the second batch must
+//! continue from the first batch's (hidden) balances. Then the bank tries to
+//! log an unbalanced transfer and a forged one; neither can be proven.
 //!
 //! # Run
 //!
 //! ```sh
-//! cargo run --example bank-ledger
+//! cargo run --release --example bank-ledger
 //! ```
+//!
+//! Needs the `jolt` CLI to compile the guest (see `etc/docker/Dockerfile`).
+//! No Trillian or Arbor server is needed: proving runs in process.
 
-use serde::Serialize;
+use arbor_examples::policy::{print_statement, setup, Auditor, EntrySigner, Operator};
+use arbor_policy::rules::ledger::{encode_postings, Posting, Side};
+use arbor_policy::{
+    EntryBuilder, FieldKind, FieldRule, LedgerRule, Policy, SchemaRule, SignerRule, TimeRule,
+    Window,
+};
 
-#[derive(Serialize)]
-struct Transaction {
-    tx_id: &'static str,
-    timestamp: &'static str,
-    from_account: &'static str,
-    to_account: &'static str,
-    amount_cents: u64,
-    currency: &'static str,
-    #[serde(rename = "type")]
-    tx_type: &'static str,
-    memo: &'static str,
+const TAG_MEMO: u16 = 1;
+const TAG_REFERENCE: u16 = 2;
+const TAG_POSTINGS: u16 = 3;
+
+/// The bank's cash account: deposits from outside enter the ledger through
+/// it, so it is the only account allowed to go negative.
+const EXTERNAL: u64 = 0;
+const ALICE: u64 = 1001;
+const BOB: u64 = 2044;
+const VENDOR: u64 = 5500;
+
+/// 2026-12-01T00:00:00Z, the start of this demo's window.
+const DAY_START: u64 = 1_796_083_200;
+
+fn policy(signers: &[&EntrySigner]) -> Policy {
+    let ascii = |tag, max_len| FieldRule {
+        tag,
+        required: true,
+        kind: FieldKind::Ascii,
+        min_len: 1,
+        max_len,
+    };
+    Policy {
+        signer: Some(SignerRule::new(
+            signers.iter().map(|s| s.public_key()).collect(),
+        )),
+        schema: Some(SchemaRule {
+            max_entry_bytes: 1024,
+            allow_unknown: false,
+            fields: vec![
+                ascii(TAG_MEMO, 64),
+                ascii(TAG_REFERENCE, 32),
+                FieldRule {
+                    tag: TAG_POSTINGS,
+                    required: true,
+                    kind: FieldKind::Bytes,
+                    min_len: 1,
+                    max_len: 1 + 16 * 17,
+                },
+            ],
+        }),
+        time: Some(TimeRule { strict: true }),
+        ledger: Some(LedgerRule {
+            postings_tag: TAG_POSTINGS,
+            issuers: vec![EXTERNAL],
+        }),
+    }
 }
 
-fn make_leaf(tx: &Transaction) -> Vec<u8> {
-    serde_json::to_vec(tx).expect("serialization cannot fail")
+fn transfer(
+    seconds: u64,
+    reference: &str,
+    memo: &str,
+    from: u64,
+    to: u64,
+    cents: u64,
+) -> EntryBuilder {
+    EntryBuilder::new(DAY_START + seconds)
+        .field(TAG_MEMO, memo.as_bytes().to_vec())
+        .field(TAG_REFERENCE, reference.as_bytes().to_vec())
+        .field(
+            TAG_POSTINGS,
+            encode_postings(&[
+                Posting {
+                    account: from,
+                    side: Side::Debit,
+                    amount: cents,
+                },
+                Posting {
+                    account: to,
+                    side: Side::Credit,
+                    amount: cents,
+                },
+            ]),
+        )
 }
 
-#[tokio::main]
-async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    println!("=== Bank Ledger Example ===\n");
+fn main() {
+    println!("=== Bank Ledger: signed and balanced, proven privately ===\n");
 
-    let mut client = arbor_examples::connect(None).await?;
-
-    // -- Phase 1: Queue an initial batch of transactions ----------------------
-    println!("Phase 1: Appending initial transactions\n");
-
-    let transactions = [
-        Transaction {
-            tx_id: "TXN-2025-00001",
-            timestamp: "2025-04-07T09:00:00Z",
-            from_account: "ACCT-1001",
-            to_account: "ACCT-2044",
-            amount_cents: 150_000,
-            currency: "USD",
-            tx_type: "wire_transfer",
-            memo: "Invoice #1028 payment",
-        },
-        Transaction {
-            tx_id: "TXN-2025-00002",
-            timestamp: "2025-04-07T09:05:00Z",
-            from_account: "EXTERNAL",
-            to_account: "ACCT-1001",
-            amount_cents: 500_000,
-            currency: "USD",
-            tx_type: "deposit",
-            memo: "Payroll deposit",
-        },
-        Transaction {
-            tx_id: "TXN-2025-00003",
-            timestamp: "2025-04-07T09:10:00Z",
-            from_account: "ACCT-3077",
-            to_account: "ACCT-3077-SAVINGS",
-            amount_cents: 25_000,
-            currency: "USD",
-            tx_type: "internal_transfer",
-            memo: "Monthly savings",
-        },
-    ];
-
-    let leaves: Vec<Vec<u8>> = transactions.iter().map(make_leaf).collect();
-    arbor_examples::queue_leaves(&mut client, leaves, "3 bank transactions").await?;
-
-    // -- Phase 2: Submit a new transaction with async proof generation ---------
-    println!("Phase 2: Submitting transaction with ZK proof generation\n");
-
-    let new_tx = Transaction {
-        tx_id: "TXN-2025-00004",
-        timestamp: "2025-04-07T10:30:00Z",
-        from_account: "ACCT-2044",
-        to_account: "ACCT-5500",
-        amount_cents: 75_000,
-        currency: "USD",
-        tx_type: "wire_transfer",
-        memo: "Vendor payment - Q2 supplies",
+    let hsm = EntrySigner::p256_from_seed(1);
+    let teller = EntrySigner::ed25519_from_seed(2);
+    let policy = policy(&[&hsm, &teller]);
+    let window = Window {
+        not_before: DAY_START,
+        not_after: DAY_START + 86_400 - 1,
     };
 
-    let job_id =
-        arbor_examples::submit_append(&mut client, vec![make_leaf(&new_tx)], "wire transfer")
-            .await?;
-    arbor_examples::wait_for_job(&mut client, &job_id).await?;
+    let (prove, verifier) = setup();
+    let mut bank = Operator::new(&policy);
+    let mut auditor = Auditor::new(verifier, &policy, window);
+    println!(
+        "Policy ID (published to the auditor): {}\n",
+        arbor_examples::hex(&policy.id().0)
+    );
 
-    // -- Phase 3: Check final tree state --------------------------------------
-    println!("Phase 3: Final ledger state\n");
-    arbor_examples::print_tree_state(&mut client).await?;
+    println!("Batch 1: payroll deposits and a wire, signed by the payments HSM and a teller");
+    let batch_one = vec![
+        hsm.sign(&transfer(
+            32_400,
+            "TXN-00001",
+            "Payroll deposit",
+            EXTERNAL,
+            ALICE,
+            500_000,
+        )),
+        hsm.sign(&transfer(
+            32_700,
+            "TXN-00002",
+            "Payroll deposit",
+            EXTERNAL,
+            BOB,
+            320_000,
+        )),
+        teller.sign(&transfer(
+            33_000,
+            "TXN-00003",
+            "Invoice #1028 payment",
+            ALICE,
+            BOB,
+            150_000,
+        )),
+    ];
+    let proof_one = bank.prove_batch(&prove, batch_one, window);
+    print_statement(&proof_one);
+    auditor.accept(&proof_one).expect("auditor accepts batch 1");
+    println!("  Auditor: accepted\n");
 
-    println!("An auditor can now verify the ZK proof to confirm the ledger");
-    println!("grew from 3 to 4 transactions without any tampering.\n");
+    println!("Batch 2: Bob pays a vendor out of the balance batch 1 created");
+    let batch_two = vec![hsm.sign(&transfer(
+        37_800,
+        "TXN-00004",
+        "Vendor payment - Q4 supplies",
+        BOB,
+        VENDOR,
+        400_000,
+    ))];
+    let proof_two = bank.prove_batch(&prove, batch_two, window);
+    print_statement(&proof_two);
+    auditor.accept(&proof_two).expect("auditor accepts batch 2");
+    println!("  Auditor: accepted; its state_before is batch 1's state_after\n");
 
-    Ok(())
+    println!("Private balances the bank holds (never sent to the auditor):");
+    for (account, cents) in bank.state().balances() {
+        println!("  account {account:>5}: {:>10.2}", *cents as f64 / 100.0);
+    }
+    println!();
+
+    println!("What the bank cannot prove:");
+    let overdraft = hsm.sign(&transfer(
+        40_000,
+        "TXN-00005",
+        "Overdraft",
+        ALICE,
+        VENDOR,
+        1_000_000,
+    ));
+    println!(
+        "  Alice spends more than she has: {}",
+        bank.check(&[overdraft], window).unwrap_err()
+    );
+    let mut forged = teller.sign(&transfer(
+        40_100,
+        "TXN-00006",
+        "Payroll deposit",
+        EXTERNAL,
+        ALICE,
+        9_900,
+    ));
+    let amount_at = forged.len() - 64 - 8;
+    forged[amount_at] ^= 0x10; // Change the credited amount after signing.
+    println!(
+        "  A deposit altered after signing:  {}",
+        bank.check(&[forged], window).unwrap_err()
+    );
+    println!(
+        "  Replaying batch 1 to the auditor: {}",
+        auditor.accept(&proof_one).unwrap_err()
+    );
+    println!();
+    println!("The auditor now knows every transaction in both batches was signed by an");
+    println!("allowed key, balanced, and left no customer account negative, and has seen");
+    println!("no transaction, amount, or balance.");
 }

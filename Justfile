@@ -56,7 +56,7 @@ test-core:
 
 compose := "docker compose -f etc/docker/docker-compose.examples.yml"
 
-# Run an example with full stack lifecycle (e.g., just example bank-ledger)
+# Run an example with full stack lifecycle (e.g., just example software-supply-chain)
 example name:
     {{compose}} down -v
     {{compose}} up -d --wait

@@ -1,5 +1,7 @@
 //! Shared helpers for Arbor examples.
 
+pub mod policy;
+
 use arbor_server::proto::arbor_client::ArborClient;
 use tonic::transport::Channel;
 
