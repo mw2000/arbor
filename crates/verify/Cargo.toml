@@ -15,6 +15,7 @@ thiserror = "2"
 tracing = "0.1"
 
 [dev-dependencies]
+arbor-policy = { path = "../policy" }
 serde_json = "1"
 tracing-subscriber = "0.3"
 

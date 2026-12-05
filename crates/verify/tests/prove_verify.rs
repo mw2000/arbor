@@ -11,8 +11,9 @@ use std::sync::OnceLock;
 
 use arbor_core::{
     apply_append, AppendProof, AppendStatement, AppendWitness, BatchTree, CompactRange,
-    EntryReceipt, PolicyStatement,
+    EntryReceipt, PolicyStatement, PolicyWitness,
 };
+use arbor_policy::{EntryBuilder, Policy, State, TimeRule};
 use arbor_verify::{Verifier, VerifyError};
 use jolt_sdk::PrivateInput;
 
@@ -26,6 +27,9 @@ struct Fixture {
     /// Proof of a run whose frontier was altered; its statement claims the
     /// forged history.
     forged: AppendProof,
+    /// Witness and proof of a batch checked against a time policy.
+    policy_witness: AppendWitness,
+    policy_proof: AppendProof,
 }
 
 /// Leaves with high-entropy bytes, so a substring search for them in the
@@ -57,6 +61,28 @@ fn witness_with_history(tree_size_old: u64, leaves_new_count: u64) -> AppendWitn
     }
 }
 
+/// Three entries in a strictly increasing time policy, onto a 2-leaf log.
+fn witness_with_policy() -> AppendWitness {
+    let policy = Policy {
+        time: Some(TimeRule { strict: true }),
+        ..Policy::default()
+    };
+    let mut witness = witness_with_history(2, 0);
+    witness.leaves_new = [1_000u64, 1_001, 1_005]
+        .iter()
+        .map(|t| EntryBuilder::new(*t).build(&[0; 32], |_| [0; 64]))
+        .collect();
+    witness.policy = Some(PolicyWitness {
+        policy_bytes: policy.encode(),
+        state_before: State::default().encode(),
+        salt_before: [0; 32],
+        salt_after: [0x5a; 32],
+        window_not_before: 1_000,
+        window_not_after: 2_000,
+    });
+    witness
+}
+
 fn fixture() -> &'static Fixture {
     static FIXTURE: OnceLock<Fixture> = OnceLock::new();
     FIXTURE.get_or_init(|| {
@@ -80,11 +106,15 @@ fn fixture() -> &'static Fixture {
         let mut forged_witness = witness.clone();
         forged_witness.frontier_old[0][7] ^= 0x40;
         let forged = prove_bundle(&forged_witness);
+        let policy_witness = witness_with_policy();
+        let policy_proof = prove_bundle(&policy_witness);
         Fixture {
             verifier,
             witness,
             honest,
             forged,
+            policy_witness,
+            policy_proof,
         }
     })
 }
@@ -224,4 +254,30 @@ fn verifier_key_round_trips_and_receipts_check() {
 
 fn contains(haystack: &[u8], needle: &[u8]) -> bool {
     haystack.windows(needle.len()).any(|w| w == needle)
+}
+
+#[test]
+#[ignore = "requires the jolt CLI and --release proving"]
+fn policy_proof_commits_policy_statement() {
+    let fixture = fixture();
+    let proof = &fixture.policy_proof;
+    let expected = guest::append_checked(&fixture.policy_witness).unwrap();
+    assert_eq!(proof.statement, expected);
+    let policy = proof.statement.policy.unwrap();
+    assert_eq!(policy.entry_count, 3);
+    assert_eq!(policy.state_before, State::genesis_commitment().0);
+    assert!(fixture.verifier.verify_append(proof).unwrap());
+
+    // Dropping the policy, or claiming another policy or state, fails.
+    let mut claims = [proof.statement; 3];
+    claims[0].policy = None;
+    claims[1].policy.as_mut().unwrap().policy_id[0] ^= 1;
+    claims[2].policy.as_mut().unwrap().state_after = policy.state_before;
+    for claim in claims {
+        let bundle = AppendProof::new(claim, proof.proof_bytes.clone());
+        assert!(
+            !fixture.verifier.verify_append(&bundle).unwrap(),
+            "{claim:?}"
+        );
+    }
 }
