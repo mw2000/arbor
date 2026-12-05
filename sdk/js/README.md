@@ -18,12 +18,13 @@ unless you pin it yourself.
 
 ## Install
 
-The wasm files are built from the repository, not committed:
+This package lives in the repository and is not published to npm (`"private": true`).
+Build it here and install it from the checkout or a tarball. The wasm files are built, not committed:
 
 ```sh
 rustup target add wasm32-unknown-unknown
 cd sdk/js && npm run build   # writes wasm/explorer.wasm (0.7 MB) and wasm/zk.wasm (5.6 MB)
-npm pack                     # or: npm install /path/to/arbor/sdk/js
+npm pack                     # a local tarball; or: npm install /path/to/arbor/sdk/js
 ```
 
 ## Use

@@ -1,7 +1,8 @@
 # arbor-client
 
 Python client for the Arbor gRPC service: submit entries, follow their proof jobs, and fetch
-owner receipts, stored proofs, and Merkle proofs.
+owner receipts, stored proofs, and Merkle proofs. It lives in the repository and is not
+published to PyPI: install it from the checkout (`pip install ./sdk/python` or `uv add ./sdk/python`).
 
 ```python
 import os

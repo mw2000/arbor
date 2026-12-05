@@ -169,6 +169,9 @@ development; in production the private keys should never be on the host.
 
 # Witness network application (draft)
 
+Not sent: whether Arbor joins the public witness network is undecided. Do not contact
+witness-network.org until the owner decides.
+
 To join [witness-network.org](https://witness-network.org/participate/), send
 the maintainers the following once the hostname and operator are decided.
 Fill in the bracketed fields.

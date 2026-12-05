@@ -1,6 +1,7 @@
 {
   "name": "@arbor/verify",
   "version": "0.1.0",
+  "private": true,
   "description": "Verify Arbor checkpoints, witness cosignatures, proof chains, receipts, and Jolt zero-knowledge append proofs, in WebAssembly",
   "license": "MIT",
   "type": "module",

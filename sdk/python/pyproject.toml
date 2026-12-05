@@ -5,6 +5,8 @@ description = "Python client for the Arbor gRPC service: submit entries, follow 
 readme = "README.md"
 license = "MIT"
 requires-python = ">=3.9"
+# In-repo package, not published: PyPI rejects uploads with this classifier.
+classifiers = ["Private :: Do Not Upload"]
 dependencies = ["grpcio>=1.71", "protobuf>=5.29"]
 
 [dependency-groups]
