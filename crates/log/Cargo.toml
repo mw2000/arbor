@@ -1,0 +1,9 @@
+[package]
+name = "arbor-log"
+version = "0.1.0"
+edition = "2021"
+description = "Backend-neutral interface between Arbor and a transparency log"
+
+[dependencies]
+arbor-core = { path = "../core" }
+thiserror = "2"

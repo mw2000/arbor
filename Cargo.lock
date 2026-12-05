@@ -183,6 +183,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "arbor-log"
+version = "0.1.0"
+dependencies = [
+ "arbor-core",
+ "thiserror",
+]
+
+[[package]]
 name = "arbor-server"
 version = "0.1.0"
 dependencies = [
@@ -239,6 +247,7 @@ name = "arbor-trillian"
 version = "0.1.0"
 dependencies = [
  "arbor-core",
+ "arbor-log",
  "prost",
  "prost-types",
  "thiserror",

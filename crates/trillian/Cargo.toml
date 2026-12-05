@@ -5,6 +5,7 @@ edition = "2021"
 
 [dependencies]
 arbor-core = { path = "../core" }
+arbor-log = { path = "../log" }
 tonic = "0.12"
 prost = "0.13"
 prost-types = "0.13"
