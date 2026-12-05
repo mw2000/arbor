@@ -60,7 +60,7 @@ What the proof does and does not guarantee:
 - The verifier rejects proofs made without zero knowledge.
 - Batch size, `tree_size_new - tree_size_old`, is public.
 
-See [`docs/privacy.md`](docs/privacy.md) for the threat model.
+See [`docs/privacy.md`](docs/privacy.md) for the threat model and [`docs/benchmarks.md`](docs/benchmarks.md) for proving cost (1 leaf: 5.3 s; 1,024 leaves: 98 s, 3.5 GiB; proofs under 100 KB, verified in 0.3 s).
 
 ## Quick start
 

@@ -37,6 +37,24 @@ fn main() {
     let witness = witness(tree_size_old, leaves_count, leaf_bytes);
     let witness_bytes = jolt_sdk::postcard::to_stdvec(&witness).unwrap().len();
 
+    // ARBOR_BENCH_TRACE_ONLY=1: report the trace length without proving.
+    if std::env::var_os("ARBOR_BENCH_TRACE_ONLY").is_some() {
+        let summary = guest::analyze_prove_append(PrivateInput::new(witness));
+        let top: Vec<String> = summary
+            .analyze()
+            .iter()
+            .take(12)
+            .map(|(name, count)| format!("\"{name}\":{count}"))
+            .collect();
+        println!(
+            "{{\"leaves\":{leaves_count},\"leaf_bytes\":{leaf_bytes},\"tree_size_old\":{tree_size_old},\
+\"trace_length\":{},\"instructions\":{{{}}}}}",
+            summary.trace_len(),
+            top.join(",")
+        );
+        return;
+    }
+
     let started = Instant::now();
     let mut program = guest::compile_prove_append(TARGET_DIR);
     let shared = guest::preprocess_shared_prove_append(&mut program).unwrap();
