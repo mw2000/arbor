@@ -1,10 +1,10 @@
 //! `arbor audit`: verify a whole chain of proof files from a trusted start,
 //! and build the report.
 //!
-//! Chains can be long (a proof holds about 1,490 leaves, 35 signed entries),
-//! so the audit reads every file once to order them by `tree_size_old`,
-//! keeping only statements, then verifies them one at a time, holding one
-//! proof in memory.
+//! Chains can be long (a proof holds about 1,490 committed leaves, or about
+//! 370 manifest-signed ledger transfers), so the audit reads every file once
+//! to order them by `tree_size_old`, keeping only statements, then verifies
+//! them one at a time, holding one proof in memory.
 
 use std::path::{Path, PathBuf};
 
