@@ -16,7 +16,9 @@ on:
 
 concurrency:
   group: docker-${{ github.ref }}
-  cancel-in-progress: true
+  # Queue instead of cancel: pushes to main are frequent and this job takes ~15 minutes, so
+  # cancelling would mean it never finishes. GitHub keeps at most one pending run.
+  cancel-in-progress: false
 
 jobs:
   stack:
