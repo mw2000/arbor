@@ -186,6 +186,22 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let store = SqliteStore::open(&args.store_path)
         .map_err(|e| format!("failed to open store {}: {e}", args.store_path))?;
     let bound_log = store.bound_log()?;
+
+    // /healthz answers from here on: 503 ("no successful sync yet") while the log is still
+    // unreachable or Jolt preprocessing runs, so a supervisor sees the service as not ready
+    // instead of a closed port or a crash loop.
+    let health = Arc::new(Health::new(
+        args.manifest_open_max_seconds.map(|seconds| seconds * 1000),
+    ));
+    let http_addr: std::net::SocketAddr = args.http_listen.parse()?;
+    let router = axum::Router::new()
+        .route("/healthz", get(healthz))
+        .route("/metrics", get(|| async { metrics_text() }))
+        .with_state(Arc::clone(&health));
+    let http_listener = tokio::net::TcpListener::bind(http_addr).await?;
+    info!(%http_addr, "serving /healthz and /metrics");
+    tokio::spawn(async move { axum::serve(http_listener, router).await });
+
     let (backend, writer, log_identity) = match &args.tiles_url {
         Some(url) => connect_tiles(&args, url).await?,
         None => connect_trillian(&args, bound_log.as_deref()).await?,
@@ -254,23 +270,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         JoltProver::new(jolt_prover),
         config,
     ));
-    let health = Arc::new(Health::new(
-        args.manifest_open_max_seconds.map(|seconds| seconds * 1000),
-    ));
     tokio::spawn(run_worker(
         Arc::clone(&node),
         Arc::clone(&health),
         Duration::from_millis(args.worker_poll_ms),
     ));
-
-    let http_addr: std::net::SocketAddr = args.http_listen.parse()?;
-    let router = axum::Router::new()
-        .route("/healthz", get(healthz))
-        .route("/metrics", get(|| async { metrics_text() }))
-        .with_state(health);
-    let http_listener = tokio::net::TcpListener::bind(http_addr).await?;
-    info!(%http_addr, "serving /healthz and /metrics");
-    tokio::spawn(async move { axum::serve(http_listener, router).await });
 
     let addr = args.listen.parse()?;
     let tls = arbor_auth::tls::server_tls(
@@ -316,11 +320,17 @@ async fn connect_trillian(
         .map(|id| id.parse::<i64>())
         .transpose()
         .map_err(|e| format!("store's bound Trillian tree ID: {e}"))?;
+    let endpoint = args.trillian_endpoint.as_str();
     let backend = match (args.create_tree, args.log_id) {
         (true, _) => match bound_tree {
             Some(log_id) => {
-                let backend = TrillianBackend::connect(&args.trillian_endpoint, log_id).await?;
-                arbor_log::LogBackend::latest_root(&backend).await.map_err(|e| {
+                let backend = retry_log_connect("Trillian tree", || async {
+                    let backend = TrillianBackend::connect(endpoint, log_id).await?;
+                    arbor_log::LogBackend::latest_root(&backend).await?;
+                    Ok::<_, arbor_log::LogError>(backend)
+                })
+                .await
+                .map_err(|e| {
                     format!(
                         "refusing to start: the store belongs to Trillian tree {log_id}, which \
                          this Trillian no longer serves ({e}); use a new --store-path for a new tree"
@@ -329,9 +339,18 @@ async fn connect_trillian(
                 info!(log_id, "--create-tree: reusing the store's tree");
                 backend
             }
-            None => TrillianBackend::create_tree(&args.trillian_endpoint).await?,
+            // A create whose reply was lost and is retried leaves an empty, unused tree; the
+            // store binds only the tree this call returns.
+            None => {
+                retry_log_connect("Trillian tree creation", || {
+                    TrillianBackend::create_tree(endpoint)
+                })
+                .await?
+            }
         },
-        (false, Some(log_id)) => TrillianBackend::connect(&args.trillian_endpoint, log_id).await?,
+        (false, Some(log_id)) => {
+            retry_log_connect("Trillian", || TrillianBackend::connect(endpoint, log_id)).await?
+        }
         (false, None) => {
             return Err("one of --log-id, --create-tree, or --tiles-url must be specified".into())
         }
@@ -379,15 +398,20 @@ async fn connect_tiles(args: &Args, url: &str) -> Result<Connected, Box<dyn std:
     // Started before the node syncs: its baseline checkpoint bounds where a write left in
     // flight by a previous process can land (see arbor_tiles::exact).
     let writer = match &args.tiles_add_url {
-        Some(add_url) => Writer::Tessera(
-            ExactWriter::start(
-                TesseraWriter::new(add_url)?,
-                Arc::clone(&log),
-                SystemClock,
-                args.tiles_add_ambiguity_ms,
+        Some(add_url) => {
+            let adder = TesseraWriter::new(add_url)?;
+            Writer::Tessera(
+                retry_log_connect("tile log checkpoint", || {
+                    ExactWriter::start(
+                        adder.clone(),
+                        Arc::clone(&log),
+                        SystemClock,
+                        args.tiles_add_ambiguity_ms,
+                    )
+                })
+                .await?,
             )
-            .await?,
-        ),
+        }
         None => Writer::ReadOnly,
     };
     info!(
@@ -399,6 +423,42 @@ async fn connect_tiles(args: &Args, url: &str) -> Result<Connected, Box<dyn std:
         "following tile log"
     );
     Ok((Backend::Tiles(log), writer, format!("tlog-tiles:{vkey}")))
+}
+
+/// Attempts to reach the log at startup before giving up: about 8 minutes with the backoff
+/// below, long enough for a log started alongside the service, short enough that a wrong
+/// endpoint or a deleted tree still ends in an error.
+const LOG_CONNECT_ATTEMPTS_MAX: u32 = 20;
+const LOG_CONNECT_DELAY_MS_MIN: u64 = 1_000;
+const LOG_CONNECT_DELAY_MS_MAX: u64 = 30_000;
+
+/// Runs `attempt` until it succeeds, waiting 1 s, 2 s, 4 s, ... (at most 30 s) between
+/// failures, and returns the last error after `LOG_CONNECT_ATTEMPTS_MAX` attempts.
+async fn retry_log_connect<T, E, F, Fut>(what: &str, mut attempt: F) -> Result<T, E>
+where
+    E: std::fmt::Display,
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = Result<T, E>>,
+{
+    let mut delay_ms = LOG_CONNECT_DELAY_MS_MIN;
+    for number in 1..=LOG_CONNECT_ATTEMPTS_MAX {
+        match attempt().await {
+            Ok(value) => return Ok(value),
+            Err(error) if number == LOG_CONNECT_ATTEMPTS_MAX => return Err(error),
+            Err(error) => {
+                tracing::warn!(
+                    what,
+                    attempt = number,
+                    retry_in_ms = delay_ms,
+                    %error,
+                    "log unreachable at startup; /healthz reports not ready"
+                );
+                tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+                delay_ms = (delay_ms * 2).min(LOG_CONNECT_DELAY_MS_MAX);
+            }
+        }
+    }
+    unreachable!("the last attempt returns");
 }
 
 /// Largest policy file the service reads.
