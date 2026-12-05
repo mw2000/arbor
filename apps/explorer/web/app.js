@@ -12,6 +12,7 @@ function verdict(c) {
   if (c.signed.ok) return pill("skip", `– log-signed; ${c.signed.cosigned} of ${c.report.quorum} witnesses so far`);
   return pill("fail", `✗ ${c.report.error}`);
 }
+const MLDSA_NOTE = "Arbor verifies ML-DSA only with aws-lc, which does not build for WebAssembly, so these are shown as skipped and never count toward the quorum here.";
 const pill = (status, text) => `<span class="pill ${status}">${esc(text ?? status)}</span>`;
 const ICON = { pass: "✓", fail: "✗", skip: "–", run: "…" };
 
@@ -182,7 +183,8 @@ function signatureList(report) {
       const status = s.verified ? "pass" : s.role === "witness_unchecked" ? "skip" : s.role === "unknown" ? "info" : "fail";
       const label = s.role === "log" ? "log" : s.role === "unknown" ? "untrusted key" : s.role === "witness_unchecked" ? "ML-DSA, not checked here" : "witness";
       const time = s.timestamp ? ` · ${when(s.timestamp)}` : "";
-      return `<div>${pill(status, `${ICON[status === "info" ? "skip" : status]} ${label}`)} <code>${esc(s.name)}</code> <span class="muted mono">${s.key_id}${time}</span></div>`;
+      const tip = s.role === "witness_unchecked" ? ` title="${esc(MLDSA_NOTE)}"` : "";
+      return `<div><span${tip}>${pill(status, `${ICON[status === "info" ? "skip" : status]} ${label}`)}</span> <code>${esc(s.name)}</code> <span class="muted mono">${s.key_id}${time}</span></div>`;
     })
     .join("");
 }
@@ -252,7 +254,8 @@ pages.checkpoints = async () => {
   const t = trust();
   let html = `<h1>Checkpoints</h1>
     <p class="lead">Every checkpoint the explorer has seen from the log and from each witness, newest first. Each row is
-    verified in your browser against the log key and your witness policy: ${t.quorum} cosignature(s) from ${t.witness_vkeys.length} trusted witness keys.</p>
+    verified in your browser against the log key and your witness policy: ${t.quorum} cosignature(s) from ${t.witness_vkeys.length} trusted witness keys.
+    ML-DSA-44 cosignatures are not checked in the browser: ${MLDSA_NOTE}</p>
     <table><tr><th>Size</th><th>Root</th><th>From</th><th>Signatures</th><th>Verdict</th><th>Seen</th></tr>`;
   for (const c of checkpoints) {
     const r = c.report;
@@ -347,10 +350,13 @@ pages.proofs = async () => {
     chain.report.links.forEach((link, i) => {
       if (i) html += `<div class="arrow">↓</div>`;
       const id = `${chain.source}-${i}`;
-      const checks = link.checks.map((c) => `<span title="${esc(c.detail)}">${pill(c.status, `${ICON[c.status]} ${c.name}`)}</span>`).join("");
+      // zk_proof is one badge: the wasm chain check leaves it to the browser verifier,
+      // so it reads "not checked yet" until Verify ZK runs and then shows that result.
+      const shown = link.checks.filter((c) => c.name !== "zk_proof");
+      const checks = shown.map((c) => `<span title="${esc(c.detail)}">${pill(c.status, `${ICON[c.status]} ${c.name}`)}</span>`).join("");
       html += `<div class="link ${link.ok ? "" : "bad"}" id="link-${id}">
         <div class="link-head"><span class="link-title">${link.size_old} → ${link.size_new} <span class="muted">· ${esc(link.label)}</span></span>
-        <span class="pills">${checks} <span id="zk-${id}"></span> <button class="secondary zk-one" data-id="${id}">Verify ZK</button></span></div>
+        <span class="pills">${checks} <span id="zk-${id}">${pill("skip", "– zk_proof not checked yet")}</span> <button class="secondary zk-one" data-id="${id}">Verify ZK</button></span></div>
         <dl class="kv"><dt>root_old → root_new</dt><dd class="hash">${short(link.root_old_hex)} → ${short(link.root_new_hex)}</dd>
         <dt>leaf_mode</dt><dd>${pill(link.leaf_mode === "committed" ? "info" : "skip", link.leaf_mode)} ${link.leaf_mode === "committed" ? "leaves are commitments; entries stay private" : "other writers' leaves, read as is"}</dd>
         <dt>policy_id</dt><dd class="hash">${link.policy_id ?? "—"}</dd>
@@ -358,7 +364,7 @@ pages.proofs = async () => {
         ${link.entries_pending ? `<dt>pending</dt><dd>${pill("skip", `${link.entries_pending} entries under an open signed manifest`)} not yet proven signed</dd>` : ""}
         ${link.window ? `<dt>window</dt><dd>${when(link.window[0])} … ${when(link.window[1])}</dd>` : ""}
         ${link.anchor_size ? `<dt>anchor</dt><dd>checkpoint at ${link.anchor_size}</dd>` : ""}
-        <dt>details</dt><dd class="muted">${link.checks.map((c) => `${c.name}: ${esc(c.detail)}`).join(" · ")}</dd></dl></div>`;
+        <dt>details</dt><dd class="muted">${shown.map((c) => `${c.name}: ${esc(c.detail)}`).join(" · ")}</dd></dl></div>`;
     });
     html += `</div>`;
   }
@@ -367,14 +373,15 @@ pages.proofs = async () => {
   const run = async (id) => {
     const link = all.find(([key]) => key === id)[1];
     const slot = $(`#zk-${id}`);
-    slot.innerHTML = pill("run", "… verifying ZK");
+    slot.innerHTML = pill("run", "… zk_proof verifying");
     try {
       const reply = await verifyZk(link);
-      slot.innerHTML = reply.ok ? pill("pass", `✓ zk_proof in browser · ${reply.ms} ms`) : pill("fail", `✗ zk_proof: ${reply.error}`);
+      slot.innerHTML = reply.ok ? pill("pass", `✓ zk_proof · ${reply.ms} ms in browser`) : pill("fail", `✗ zk_proof: ${reply.error}`);
       $("#zk-key").innerHTML = keyStatus();
       if (!reply.ok) $(`#link-${id}`).classList.add("bad");
     } catch (error) {
-      slot.innerHTML = pill("fail", `✗ ${error.message}`);
+      slot.innerHTML = pill("fail", `✗ zk_proof: ${error.message}`);
+      $(`#link-${id}`).classList.add("bad");
     }
   };
   document.querySelectorAll(".zk-one").forEach((b) => (b.onclick = () => run(b.dataset.id)));
@@ -499,7 +506,7 @@ pages.trust = async () => {
     <div class="row" style="margin-top:14px"><button id="t-save">Save in this browser</button><button class="secondary" id="t-reset">Use server defaults</button></div>
     <p class="muted" style="margin-top:16px">Checked in the browser: Ed25519 log signatures and cosignatures, attestations, Merkle
     inclusion and consistency proofs, entry commitments, statement chaining, and Jolt ZK proofs. Not checked in the browser:
-    ML-DSA-44 cosignatures (shown as skipped; they never count toward the quorum here).</p>`;
+    ML-DSA-44 cosignatures. ${MLDSA_NOTE}</p>`;
   compiledPins().then((pins) => ($("#t-pins").innerHTML = pins.length ? pins.map((p) => `<code>${p}</code>`).join(", ") : "none"));
   const lines = (text) => text.split("\n").map((l) => l.trim()).filter(Boolean);
   $("#t-save").onclick = () => {
@@ -518,7 +525,7 @@ async function route() {
   const name = location.hash.replace(/^#\/?/, "") || "overview";
   const page = pages[name] ? name : "overview";
   document.querySelectorAll("nav a").forEach((a) => a.classList.toggle("active", a.dataset.page === page));
-  $("#banner").textContent = localStorage.getItem(TRUST_KEY) ? "" : "Using the server's default keys. Pin your own under Trust.";
+  $("#banner").textContent = localStorage.getItem(TRUST_KEY) ? "" : "Using the server's default log, witness, and attestation keys. Pin your own under Trust. (The ZK verifier key is always pinned: compiled into this page, or pinned by you.)";
   try {
     await pages[page]();
   } catch (error) {

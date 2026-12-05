@@ -94,6 +94,10 @@ pub struct Args {
     web_dir: PathBuf,
     #[arg(long, default_value_t = 5)]
     poll_interval_s: u64,
+    /// Save checkpoint and attestation history here (JSON), and load it at
+    /// startup. Default: in memory only.
+    #[arg(long)]
+    history_path: Option<PathBuf>,
 }
 
 pub struct Witness {
@@ -193,7 +197,7 @@ async fn build(args: Args) -> Result<App, Box<dyn std::error::Error>> {
             EntryFormat::TlogTiles,
         ),
         witnesses,
-        history: history::History::default(),
+        history: history::History::open(args.history_path.clone())?,
         service,
         service_http,
         args,
