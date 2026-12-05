@@ -2,10 +2,30 @@
 
 # Arbor
 
-**A private, provable audit log.** You append sensitive records (ledger
-entries, access events, releases) to a transparency log. Arbor gives your
-auditors a small zero-knowledge proof that the log **only grew** and that
-**every new entry followed your rules**, without showing them a single entry.
+**Prove your books are honest without showing them.** Banks, payment
+processors, and anyone holding sensitive records live with a bad trade-off:
+to prove to an auditor or regulator that nothing was altered, dropped, or
+slipped in, they hand over the data, and every copy is a breach waiting to
+happen. Arbor keeps the records private and hands out proofs instead. Each
+batch appended to a transparency log comes with a zero-knowledge proof that
+the log only grew and that every entry was signed by an approved key, matched
+the schema, and kept the ledger balanced. Witnesses cosign the log so it
+cannot be quietly forked. A regulator who asks "did anyone pay this
+sanctioned account?" gets a proof that the answer is no across every entry,
+and never sees an entry.
+
+![The Arbor bank demo: signers, private proofs, witnesses, an audit, receipts, and a regulator's questions](assets/demo.gif)
+
+Run the same demo yourself (needs Docker, [Rust](rust-toolchain.toml), and `protoc`):
+
+```sh
+git clone https://github.com/mw2000/arbor && cd arbor
+docker compose -f etc/docker/docker-compose.examples.yml up -d --build --wait
+cargo build --release -p arbor-cli && scripts/demo.sh
+```
+
+The first build takes a while (Jolt); the demo then runs in about four minutes
+with real proofs. [What it shows](#the-bank-demo), step by step.
 
 > The log with root R_old and N entries grew to root R_new and N+K entries.
 > Every new entry was signed by an approved key, matched the schema, fell in
@@ -45,7 +65,7 @@ Static CT, Rekor v2), including witness cosignatures. Proofs come from the
 
 The [threat model](docs/privacy.md) covers the rest.
 
-## Quickstart (5 minutes)
+## Quickstart, step by step (5 minutes)
 
 You need [Rust 1.99.1](rust-toolchain.toml), [Docker](https://docs.docker.com/get-docker/),
 and the `jolt` CLI, which compiles the guest program:
@@ -148,10 +168,8 @@ code; see [examples/README.md](examples/README.md).
 
 ## The bank demo
 
-![The Arbor bank demo](assets/demo.gif)
-
-`scripts/demo.sh` runs a whole bank story against the compose stack with real
-zero-knowledge proofs, in about two minutes:
+`scripts/demo.sh` (the recording at the top) runs a whole bank story against
+the compose stack with real zero-knowledge proofs:
 
 1. A payments HSM (P-256) and a branch teller (Ed25519) are the only signers
    the bank's policy allows.
@@ -168,12 +186,8 @@ zero-knowledge proofs, in about two minutes:
 7. An overdraft, a forged transfer, a false balance claim, an edited answer,
    and a tampered proof are all caught.
 
-```sh
-docker compose -f etc/docker/docker-compose.examples.yml build
-docker compose -f etc/docker/docker-compose.examples.yml up -d --wait mysql trillian-server trillian-signer arbor
-cargo build --release -p arbor-cli
-scripts/demo.sh
-```
+CI runs it on every change to the formats, the guests, or the CLI, and
+nightly, so the pitch cannot drift from the code.
 
 ## Asking a question: private disclosures
 
@@ -253,9 +267,9 @@ formats are specified in [docs/proof-format.md](docs/proof-format.md).
   85 KiB. Verifying takes well under a second. See
   [docs/benchmarks.md](docs/benchmarks.md).
 - Batch size and the timestamp window are public.
-- The verifier key commits to the guest program and, for now, to a Jolt
-  setup each machine generates on first use. Until a reproducible setup
-  lands, auditors take the key from the operator and pin its ID (see
+- The verifier key commits to the guest program. Auditors rebuild it from
+  source and a public seed; `arbor setup` and every verifying command refuse
+  a key that is not the one pinned in the release (see
   [docs/cli.md](docs/cli.md#auditor)).
 
 ## Repository layout
