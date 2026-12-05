@@ -336,11 +336,20 @@ and, for range claims, whether the count is complete
 (`entries_unreadable == 0`), which a zero count needs to prove absence.
 `--report FILE` writes the JSON report (`arbor-disclosure-report`, version 1).
 
+Every disclosure names the query policy the guest enforced
+(`query_policy_id`, see [privacy.md](privacy.md#private-disclosures)): which
+claims are allowed and the minimum number of matches an amount total needs.
+The report prints it and says when it is the unrestricted policy. Pass
+`--query-policy-id HEX` to require the policy the operator published. Range
+reports also list signed batch manifests in the range, which are leaves but
+not entries and are not counted.
+
 | Code | Meaning |
 | --- | --- |
 | `disclosure_key_mismatch` | The disclosure was proven under another disclosure key. |
 | `disclosure_chain_key_mismatch` | The claim is about a chain proven under another append key. |
 | `disclosure_version` | The disclosure statement version is not supported. |
+| `disclosure_query_policy_mismatch` | `--query-policy-id` was given and the claim passed a different query policy. |
 | `disclosure_not_linked` | The claim's state is not any audited batch's `state_after`, or its range does not start and end at audited checkpoints in the log's leaf mode. |
 | `disclosure_proof_invalid`, `disclosure_proof_malformed` | The zero-knowledge proof does not verify, or does not decode. |
 

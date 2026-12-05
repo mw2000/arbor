@@ -228,6 +228,8 @@ pub enum CheckError {
     DisclosureProofMalformed(String),
     #[error("the claim is not about the audited chain: {0}")]
     DisclosureNotLinked(String),
+    #[error("the disclosure was checked under query policy {found}, not the expected {expected}")]
+    DisclosureQueryPolicyMismatch { expected: String, found: String },
 }
 
 impl CheckError {
@@ -277,6 +279,7 @@ impl CheckError {
             DisclosureProofInvalid => "disclosure_proof_invalid",
             DisclosureProofMalformed(_) => "disclosure_proof_malformed",
             DisclosureNotLinked(_) => "disclosure_not_linked",
+            DisclosureQueryPolicyMismatch { .. } => "disclosure_query_policy_mismatch",
         }
     }
 }

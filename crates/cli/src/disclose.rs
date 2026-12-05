@@ -295,6 +295,7 @@ pub fn check_disclosure(
     file: &DisclosureFile,
     checker: &dyn DisclosureCheck,
     append_key_id: &Hash,
+    query_policy_id: Option<&Hash>,
     batches: &[AppendStatement],
 ) -> Result<Vec<usize>, CheckError> {
     assert!(!batches.is_empty());
@@ -314,6 +315,14 @@ pub fn check_disclosure(
         return Err(CheckError::DisclosureVersion {
             found: file.statement.version,
         });
+    }
+    if let Some(expected) = query_policy_id {
+        if file.statement.query_policy_id != *expected {
+            return Err(CheckError::DisclosureQueryPolicyMismatch {
+                expected: hex(expected),
+                found: hex(&file.statement.query_policy_id),
+            });
+        }
     }
     let linked = match &file.statement.claim {
         Claim::Balance(claim) => vec![link_balance_in(claim, batches)?],
@@ -380,6 +389,10 @@ pub struct DisclosureReport {
     pub verdict: &'static str,
     pub file: String,
     pub disclosure_key_id: Option<String>,
+    /// `QueryPolicy::id` of the guardrails the guest enforced.
+    pub query_policy_id: Option<String>,
+    /// Whether that is the unrestricted policy (any claim, no minimums).
+    pub query_policy_unrestricted: Option<bool>,
     /// The public statement exactly as the proof checked it.
     pub statement: Option<serde_json::Value>,
     /// The disclosed fact in words.
@@ -396,13 +409,20 @@ pub struct DisclosureReport {
 }
 
 /// Build the report: the audit, then the disclosure checked against it.
-pub fn report(path: &Path, checker: &dyn DisclosureCheck, chain: AuditReport) -> DisclosureReport {
+pub fn report(
+    path: &Path,
+    checker: &dyn DisclosureCheck,
+    query_policy_id: Option<&Hash>,
+    chain: AuditReport,
+) -> DisclosureReport {
     let mut report = DisclosureReport {
         format: REPORT_FORMAT,
         version: REPORT_VERSION,
         verdict: "fail",
         file: path.display().to_string(),
         disclosure_key_id: Some(hex(&checker.key_id())),
+        query_policy_id: None,
+        query_policy_unrestricted: None,
         statement: None,
         answer: None,
         filter: None,
@@ -432,16 +452,21 @@ pub fn report(path: &Path, checker: &dyn DisclosureCheck, chain: AuditReport) ->
         }
     };
     report.statement = serde_json::to_value(&file.statement).ok();
+    let query_policy = file.statement.query_policy_id;
+    report.query_policy_id = Some(hex(&query_policy));
+    report.query_policy_unrestricted =
+        Some(query_policy == arbor_disclosure::QueryPolicy::UNRESTRICTED.id());
     let append_key_id = unhex_hash(&report.chain.verifier_key_id).expect("SHA-256 hex");
     let statements: Vec<AppendStatement> =
         report.chain.batches.iter().map(|b| b.statement).collect();
-    let linked = match check_disclosure(&file, checker, &append_key_id, &statements) {
-        Ok(linked) => linked,
-        Err(error) => {
-            fail(&mut report, error);
-            return report;
-        }
-    };
+    let linked =
+        match check_disclosure(&file, checker, &append_key_id, query_policy_id, &statements) {
+            Ok(linked) => linked,
+            Err(error) => {
+                fail(&mut report, error);
+                return report;
+            }
+        };
     describe(&mut report, &file.statement.claim, &linked);
     report.verdict = "pass";
     report
@@ -478,6 +503,12 @@ fn describe(report: &mut DisclosureReport, claim: &Claim, linked: &[usize]) {
                 totals.debits,
                 totals.credits
             ));
+            if totals.leaves_manifest > 0 {
+                report.caveats.push(format!(
+                    "{} leaves are signed batch manifests, not entries; they are not counted",
+                    totals.leaves_manifest
+                ));
+            }
             let complete = totals.entries_unreadable == 0;
             report.complete = Some(complete);
             if !complete {
@@ -553,13 +584,15 @@ pub fn render(report: &DisclosureReport) -> String {
     if let Some(key) = &report.disclosure_key_id {
         line(format!("Disclosure key {key}"));
     }
-    let query_policy = report
-        .statement
-        .as_ref()
-        .and_then(|s| s.get("query_policy_id"))
-        .map(|v| v.to_string());
-    if let Some(query_policy) = query_policy {
-        line(format!("Query policy   {query_policy}"));
+    if let (Some(id), Some(unrestricted)) =
+        (&report.query_policy_id, report.query_policy_unrestricted)
+    {
+        let note = if unrestricted {
+            "unrestricted: any claim, no minimum match count"
+        } else {
+            "compare with the query policy the operator published"
+        };
+        line(format!("Query policy   {id} ({note})"));
     }
     if let Some(filter) = &report.filter {
         line(format!("Filter         {filter}"));

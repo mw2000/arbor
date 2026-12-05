@@ -86,7 +86,7 @@ fn range() -> DisclosureFile {
 }
 
 fn code(file: &DisclosureFile) -> &'static str {
-    check_disclosure(file, &FakeCheck, &APPEND_KEY, &chain())
+    check_disclosure(file, &FakeCheck, &APPEND_KEY, None, &chain())
         .unwrap_err()
         .code()
 }
@@ -102,11 +102,11 @@ fn range_claim(file: &mut DisclosureFile) -> &mut RangeClaim {
 fn honest_disclosures_link_to_their_batches() {
     let chain = chain();
     assert_eq!(
-        check_disclosure(&balance(), &FakeCheck, &APPEND_KEY, &chain),
+        check_disclosure(&balance(), &FakeCheck, &APPEND_KEY, None, &chain),
         Ok(vec![1])
     );
     assert_eq!(
-        check_disclosure(&range(), &FakeCheck, &APPEND_KEY, &chain),
+        check_disclosure(&range(), &FakeCheck, &APPEND_KEY, None, &chain),
         Ok(vec![1, 2])
     );
 }
@@ -173,4 +173,19 @@ fn every_failure_is_caught_by_its_check() {
         mutate(&mut file);
         assert_eq!(code(&file), expected, "{:?}", file.statement);
     }
+}
+
+#[test]
+fn a_pinned_query_policy_rejects_any_other() {
+    let file = balance();
+    let published = file.statement.query_policy_id;
+    let chain = chain();
+    let check =
+        |expected: &Hash| check_disclosure(&file, &FakeCheck, &APPEND_KEY, Some(expected), &chain);
+    assert_eq!(check(&published), Ok(vec![1]));
+    let other = [published[0] ^ 1; 32];
+    assert_eq!(
+        check(&other).unwrap_err().code(),
+        "disclosure_query_policy_mismatch"
+    );
 }

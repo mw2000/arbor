@@ -224,6 +224,10 @@ struct VerifyDisclosureArgs {
     /// The published disclosure verifier key (`arbor setup --disclosure-key-out`).
     #[arg(long)]
     disclosure_key: PathBuf,
+    /// Require the claim to have passed this query policy (`QueryPolicy::id`, hex),
+    /// the one the operator published.
+    #[arg(long, value_name = "HEX")]
+    query_policy_id: Option<String>,
     /// The published append verifier key the chain is audited with.
     #[arg(long)]
     verifier_key: PathBuf,
@@ -870,7 +874,11 @@ async fn verify_disclosure(args: &VerifyDisclosureArgs) -> Result<bool, String> 
         args.allow_unanchored,
     )
     .await?;
-    let report = disclose::report(&args.disclosure, &checker, chain);
+    let query_policy_id = match &args.query_policy_id {
+        Some(text) => Some(unhex_hash(text).ok_or("--query-policy-id is not a hex hash")?),
+        None => None,
+    };
+    let report = disclose::report(&args.disclosure, &checker, query_policy_id.as_ref(), chain);
     if let Some(path) = &args.report {
         write_json(path, &report)?;
     }
