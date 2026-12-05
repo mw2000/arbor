@@ -24,6 +24,7 @@ mod keys;
 mod log;
 mod policy;
 mod prove;
+mod query_policy;
 mod server;
 mod witness;
 
@@ -74,6 +75,11 @@ enum Command {
     Disclose {
         #[command(subcommand)]
         command: DiscloseCommand,
+    },
+    /// Create or inspect a disclosure query policy and print its query_policy_id.
+    QueryPolicy {
+        #[command(subcommand)]
+        command: query_policy::QueryPolicyCommand,
     },
     /// Audit a chain, then verify a disclosure and link it to that chain.
     VerifyDisclosure(VerifyDisclosureArgs),
@@ -212,6 +218,17 @@ struct DiscloseCommon {
     /// Directory with a pre-compiled disclosure.elf (skips the jolt CLI).
     #[arg(long)]
     guest_elf: Option<PathBuf>,
+    /// The query policy to answer under (`arbor query-policy create`). The guest
+    /// refuses claims it forbids, including ranges off epoch checkpoints or time
+    /// buckets. Default: the unrestricted policy.
+    #[arg(long)]
+    query_policy: Option<PathBuf>,
+    /// Who is asking; the query budgets count per requester.
+    #[arg(long, default_value = "anonymous")]
+    requester: String,
+    /// Append every decision, allowed or refused, to this JSON-lines file.
+    #[arg(long)]
+    query_log: Option<PathBuf>,
 }
 
 #[derive(clap::Args)]
@@ -228,6 +245,10 @@ struct VerifyDisclosureArgs {
     /// the one the operator published.
     #[arg(long, value_name = "HEX")]
     query_policy_id: Option<String>,
+    /// Require the operator's published query policy file (its ID), and print
+    /// its proven alignment rules.
+    #[arg(long, conflicts_with = "query_policy_id")]
+    query_policy: Option<PathBuf>,
     /// The published append verifier key the chain is audited with.
     #[arg(long)]
     verifier_key: PathBuf,
@@ -463,6 +484,7 @@ async fn run(args: Args) -> Result<bool, String> {
         Command::Receipt(args) => receipt(&args).await,
         Command::Disclose { command } => disclose_command(command).await.map(|()| true),
         Command::VerifyDisclosure(args) => verify_disclosure(&args).await,
+        Command::QueryPolicy { command } => query_policy::run(command).map(|()| true),
         Command::Submit { server, entries } => {
             let entries = prove::read_entries(&entries)?;
             let job = server::submit(&server, entries)
@@ -874,11 +896,22 @@ async fn verify_disclosure(args: &VerifyDisclosureArgs) -> Result<bool, String> 
         args.allow_unanchored,
     )
     .await?;
-    let query_policy_id = match &args.query_policy_id {
-        Some(text) => Some(unhex_hash(text).ok_or("--query-policy-id is not a hex hash")?),
+    let query_policy = match &args.query_policy {
+        Some(path) => Some(query_policy::load(path)?),
         None => None,
     };
-    let report = disclose::report(&args.disclosure, &checker, query_policy_id.as_ref(), chain);
+    let expected_id = match (&query_policy, &args.query_policy_id) {
+        (Some(policy), _) => Some(policy.id()),
+        (None, Some(text)) => Some(unhex_hash(text).ok_or("--query-policy-id is not a hex hash")?),
+        (None, None) => None,
+    };
+    let report = disclose::report(
+        &args.disclosure,
+        &checker,
+        expected_id.as_ref(),
+        query_policy.as_ref(),
+        chain,
+    );
     if let Some(path) = &args.report {
         write_json(path, &report)?;
     }
@@ -945,14 +978,21 @@ async fn disclose_command(command: DiscloseCommand) -> Result<(), String> {
     if files.iter().any(|f| f.verifier_key_id != append_key_id) {
         return Err("the proof files were made under different verifier keys".into());
     }
-    let expected = disclose::check_native(&witness, &statements)?;
-    eprintln!("The claim holds and links to the proof files. Proving the disclosure...");
-    let file = disclose::prove_file(
+    let policy = match &common.query_policy {
+        Some(path) => query_policy::load(path)?,
+        None => arbor_disclosure::QueryPolicy::UNRESTRICTED,
+    };
+    let (input, expected) = disclose::admit(
         witness,
-        &expected,
-        append_key_id,
-        common.guest_elf.as_deref(),
+        policy,
+        &common.requester,
+        common.query_log.clone(),
+        &statements,
     )?;
+    eprintln!(
+        "The query policy allows the claim, and it holds and links to the proof files. Proving..."
+    );
+    let file = disclose::prove_file(input, &expected, append_key_id, common.guest_elf.as_deref())?;
     std::fs::write(&common.out, file.to_json())
         .map_err(|e| format!("{}: {e}", common.out.display()))?;
     println!("{}", common.out.display());

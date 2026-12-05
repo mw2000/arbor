@@ -14,8 +14,8 @@
 #   cargo build --release -p arbor-cli
 #   scripts/demo.sh
 #
-# The demo runs its own fresh Tessera log (port 2026) and two witnesses (7381,
-# 7382) as containers from the compose images, and removes them when done.
+# The demo runs its own fresh Tessera log (port 2126) and two witnesses (7481,
+# 7482) as containers from the compose images, and removes them when done.
 # The customer scene uses the compose Arbor service (Trillian, port 50051);
 # it is skipped if the service is not running.
 set -euo pipefail
@@ -48,7 +48,7 @@ expect_fail() {
 }
 
 # Tessera's public demo key (etc/docker/docker-compose.examples.yml). Local testing only.
-log=http://localhost:2026/
+log=http://localhost:2126/
 log_key=example.com/log/testdata+33d7b496+AeHTu4Q3hEIMHNqc6fASMsq3rKNx280NI+oO5xCFkkSx
 log_secret=PRIVATE+KEY+example.com/log/testdata+33d7b496+AeymY/SZAX0jZcJ8enZ5FY1Dz+wTML2yWSkK+9DSF3eg
 origin=example.com/log/testdata
@@ -57,7 +57,7 @@ t0=$((now - 600))
 window="$((now - 3600)):$((now + 600))"
 
 scene "Setup: a fresh tile log, and the guest program every party agrees on"
-docker run -d --name arbor-demo-tessera -p 2026:2025 -e LOG_PRIVATE_KEY="$log_secret" \
+docker run -d --name arbor-demo-tessera -p 2126:2025 -e LOG_PRIVATE_KEY="$log_secret" \
   "$tessera_image" --storage_dir=/data/log --listen=:2025 >/dev/null
 # The image's pre-built guest: the same program the Arbor service proves with.
 id=$(docker create "$arbor_image"); docker cp -q "$id:/opt/arbor/guest-elf" guest-elf; docker rm "$id" >/dev/null
@@ -87,8 +87,8 @@ witness() { # name port extra-args...
     exec arbor-witness serve --name example.com/$name --key /tmp/key --store /tmp/state \
       --listen '[::]:7380' --log-vkey $log_key $*" >/dev/null
 }
-witness witness-a 7381 --verifier-key /demo/arbor-verifier.key --policy "$policy_id" --require-proof "$origin"
-witness witness-b 7382
+witness witness-a 7481 --verifier-key /demo/arbor-verifier.key --policy "$policy_id" --require-proof "$origin"
+witness witness-b 7482
 # Read whole logs, then grep: `docker logs | grep -m1` would SIGPIPE docker
 # under pipefail and stop the script.
 witness_logs() { docker logs "arbor-demo-$1" 2>&1 || true; }
@@ -100,7 +100,7 @@ done
 witness_a=$(grep -m1 '^example.com/witness-a+' <<<"$logs_a")
 witness_b=$(grep -m1 '^example.com/witness-b+' <<<"$logs_b")
 attester=$(grep -m1 '^example.com/witness-a/arbor-attestation+' <<<"$logs_a")
-for port in 7381 7382; do
+for port in 7481 7482; do
   for _ in $(seq 1 30); do curl -s -o /dev/null "localhost:$port/" && break; sleep 1; done
 done
 echo "witness A (attesting): $witness_a"
@@ -113,11 +113,11 @@ witness_round() { # old-size proof-files...
   arbor log witness-request --log "$log" --log-key "$log_key" --old "$old" > request.txt
   jq -n --rawfile body request.txt --slurpfile proofs <(cat "$@") \
     '{add_checkpoint: $body, proofs: $proofs}' > attest.json
-  echo "${bold}\$ curl -X POST localhost:7381/arbor/attest-checkpoint -d @attest.json   # proofs: $*${reset}"
-  curl -fsS -X POST --data-binary @attest.json localhost:7381/arbor/attest-checkpoint |
+  echo "${bold}\$ curl -X POST localhost:7481/arbor/attest-checkpoint -d @attest.json   # proofs: $*${reset}"
+  curl -fsS -X POST --data-binary @attest.json localhost:7481/arbor/attest-checkpoint |
     jq -r '.attestation' | sed -n '1,12p'
-  echo "${bold}\$ curl -X POST localhost:7382/add-checkpoint --data-binary @request.txt${reset}"
-  curl -fsS -X POST --data-binary @request.txt localhost:7382/add-checkpoint | cut -c1-60
+  echo "${bold}\$ curl -X POST localhost:7482/add-checkpoint --data-binary @request.txt${reset}"
+  curl -fsS -X POST --data-binary @request.txt localhost:7482/add-checkpoint | cut -c1-60
 }
 
 transfer() { # key time memo from to cents file
@@ -160,7 +160,7 @@ say "The auditor has the verifier key, the policy, the log key, and the witness 
 run arbor audit proofs --verifier-key arbor-verifier.key --genesis --policy-id "$policy_id" \
   --log "$log" --log-key "$log_key" \
   --witness "$witness_a" --witness "$witness_b" --quorum 2 \
-  --witness-url http://localhost:7381/ --witness-url http://localhost:7382/ \
+  --witness-url http://localhost:7481/ --witness-url http://localhost:7482/ \
   --require-attestation "$attester" --report audit.json
 
 scene "7. A customer checks their own entry"
@@ -191,24 +191,37 @@ else
 fi
 
 scene "8. A regulator asks questions, and gets proofs instead of data"
+say "The bank publishes which questions it answers: no exact balances, amounts only over 2+ entries,"
+say "time windows in whole hours. The guest enforces these rules; the policy's ID is in every answer."
+run arbor query-policy create --out bank-queries.policy --deny-balance-exact \
+  --amounts-matched-min 2 --time-bucket 3600 --requester-queries-max 10 --requester-window-ms 86400000
+answer() { arbor disclose "$@" --guest-elf guest-elf --query-policy bank-queries.policy \
+  --requester regulator.example --query-log queries.jsonl; }
+say "answer = arbor disclose ... --query-policy bank-queries.policy --requester regulator.example --query-log queries.jsonl"
 say "Q1: how much payroll did the bank deposit in this chain? One proof over every entry."
-run arbor disclose range --proof proofs/000000000000-000000000003.arbor-proof.json \
+run answer range --proof proofs/000000000000-000000000003.arbor-proof.json \
   --proof proofs/000000000003-000000000004.arbor-proof.json --batch monday.entries --batch tuesday.entries \
-  --field "1=Payroll deposit" --ledger-tag 3 --guest-elf guest-elf --out payroll.arbor-disclosure.json
+  --field "1=Payroll deposit" --ledger-tag 3 --out payroll.arbor-disclosure.json
 say "Q2: did anyone pay account 666, a sanctioned counterparty?"
-run arbor disclose range --proof proofs/000000000000-000000000003.arbor-proof.json \
+run answer range --proof proofs/000000000000-000000000003.arbor-proof.json \
   --proof proofs/000000000003-000000000004.arbor-proof.json --batch monday.entries --batch tuesday.entries \
-  --ledger-tag 3 --account 666 --guest-elf guest-elf --out sanctions.arbor-disclosure.json
+  --ledger-tag 3 --account 666 --out sanctions.arbor-disclosure.json
 say "Q3: is vendor 5500 owed at least 3,000.00? The bank proves the bound, not the balance."
-run arbor disclose balance --proof proofs/000000000003-000000000004.arbor-proof.json \
-  --account 5500 --at-least 300000 --guest-elf guest-elf --out vendor.arbor-disclosure.json
+run answer balance --proof proofs/000000000003-000000000004.arbor-proof.json \
+  --account 5500 --at-least 300000 --out vendor.arbor-disclosure.json
 say "The bank cannot claim account 2044 holds 1,000.00 (it holds 700.00):"
-expect_fail arbor disclose balance --proof proofs/000000000003-000000000004.arbor-proof.json \
-  --account 2044 --at-least 100000 --guest-elf guest-elf --out false.arbor-disclosure.json
+expect_fail answer balance --proof proofs/000000000003-000000000004.arbor-proof.json \
+  --account 2044 --at-least 100000 --out false.arbor-disclosure.json
+say "Asking for an exact balance is outside the published policy, so the bank cannot answer it:"
+expect_fail answer balance --proof proofs/000000000003-000000000004.arbor-proof.json \
+  --account 5500 --exact 400000 --out exact.arbor-disclosure.json
+echo "${bold}\$ wc -l queries.jsonl   # every decision, refusals included${reset}"
+wc -l < queries.jsonl
 say "The regulator audits the chain, then checks each answer and links it to that chain:"
 for answer in payroll sanctions vendor; do
   run arbor verify-disclosure "$answer.arbor-disclosure.json" proofs --disclosure-key disclosure.key \
-    --verifier-key arbor-verifier.key --genesis --policy-id "$policy_id" --log "$log" --log-key "$log_key"
+    --verifier-key arbor-verifier.key --genesis --policy-id "$policy_id" --log "$log" --log-key "$log_key" \
+    --query-policy bank-queries.policy
 done
 say "An answer edited after proving (at least 4,000.00) does not verify:"
 python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); d["statement"]["claim"]["balance"]["bound"]={"at_least":400000}; json.dump(d,open(sys.argv[2],"w"))' \

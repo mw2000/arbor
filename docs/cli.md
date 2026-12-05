@@ -336,11 +336,38 @@ and, for range claims, whether the count is complete
 (`entries_unreadable == 0`), which a zero count needs to prove absence.
 `--report FILE` writes the JSON report (`arbor-disclosure-report`, version 1).
 
+**Query policies.** The operator publishes which questions it answers, and
+the guest refuses any claim outside them:
+
+```sh
+arbor query-policy create --out bank-queries.policy --deny-balance-exact \
+  --amounts-matched-min 2 --time-bucket 3600 --range-epoch-leaves 0 \
+  --requester-queries-max 10 --requester-window-ms 86400000   # prints query_policy_id
+arbor query-policy show bank-queries.policy
+arbor disclose balance ... --query-policy bank-queries.policy \
+  --requester regulator.example --query-log queries.jsonl
+arbor verify-disclosure ... --query-policy bank-queries.policy
+```
+
+- Proven in the guest: which claim kinds and filters are allowed
+  (`--deny-*`), the minimum entries behind any disclosed amount
+  (`--amounts-matched-min`), and alignment. With `--range-epoch-leaves E`, a
+  range must start and end at multiples of E leaves; with `--time-bucket B`,
+  its time filter must cover whole B-second buckets. Aligned ranges differ by
+  whole epochs or buckets, never by one chosen entry. 0 turns either off.
+- Declared and enforced by the operator before proving: query budgets per
+  requester and per account. `--query-log` appends every decision, refusals
+  included, as JSON lines. The CLI does not yet replay that log, so budgets
+  count only the queries of one run.
+- `disclose` without `--query-policy` answers under the unrestricted policy,
+  and the report says so.
+
 Every disclosure names the query policy the guest enforced
 (`query_policy_id`, see [privacy.md](privacy.md#private-disclosures)): which
 claims are allowed and the minimum number of matches an amount total needs.
-The report prints it and says when it is the unrestricted policy. Pass
-`--query-policy-id HEX` to require the policy the operator published. Range
+The report prints it and says when it is the unrestricted policy. Pass the
+operator's published policy file with `--query-policy FILE` to require it and
+print its alignment rules, or just its ID with `--query-policy-id HEX`. Range
 reports also list signed batch manifests in the range, which are leaves but
 not entries and are not counted.
 
@@ -349,7 +376,7 @@ not entries and are not counted.
 | `disclosure_key_mismatch` | The disclosure was proven under another disclosure key. |
 | `disclosure_chain_key_mismatch` | The claim is about a chain proven under another append key. |
 | `disclosure_version` | The disclosure statement version is not supported. |
-| `disclosure_query_policy_mismatch` | `--query-policy-id` was given and the claim passed a different query policy. |
+| `disclosure_query_policy_mismatch` | `--query-policy` or `--query-policy-id` was given and the claim passed a different query policy. |
 | `disclosure_not_linked` | The claim's state is not any audited batch's `state_after`, or its range does not start and end at audited checkpoints in the log's leaf mode. |
 | `disclosure_proof_invalid`, `disclosure_proof_malformed` | The zero-knowledge proof does not verify, or does not decode. |
 

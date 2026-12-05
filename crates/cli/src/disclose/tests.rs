@@ -189,3 +189,55 @@ fn a_pinned_query_policy_rejects_any_other() {
         "disclosure_query_policy_mismatch"
     );
 }
+
+#[test]
+fn a_query_the_policy_forbids_is_refused_and_logged() {
+    let dir = tempfile::tempdir().unwrap();
+    let log = dir.path().join("queries.jsonl");
+    let witness = || {
+        DisclosureWitness::Balance(BalanceWitness {
+            state: arbor_policy::State::default().encode(),
+            salt: [0; 32],
+            account: 1001,
+            bound: BalanceBound::Exact(0),
+        })
+    };
+    let no_exact = QueryPolicy {
+        balance_exact: false,
+        ..QueryPolicy::UNRESTRICTED
+    };
+    let refused = admit(
+        witness(),
+        no_exact,
+        "regulator",
+        Some(log.clone()),
+        &chain(),
+    )
+    .unwrap_err();
+    assert!(refused.contains("BalanceExactNotAllowed"), "{refused}");
+    // The unrestricted policy allows the claim; it then fails only on the
+    // link, because the fixture chain never left this state.
+    let unlinked = admit(
+        witness(),
+        QueryPolicy::UNRESTRICTED,
+        "regulator",
+        Some(log.clone()),
+        &chain(),
+    )
+    .unwrap_err();
+    assert!(unlinked.contains("state"), "{unlinked}");
+    let lines: Vec<serde_json::Value> = std::fs::read_to_string(&log)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(lines.len(), 2);
+    assert_eq!(lines[0]["requester"], "regulator");
+    assert_eq!(lines[0]["account"], 1001);
+    assert!(lines[0]["refusal"]
+        .as_str()
+        .unwrap()
+        .contains("BalanceExactNotAllowed"));
+    assert!(lines[0]["statement"].is_null());
+    assert!(lines[1]["refusal"].is_null());
+}

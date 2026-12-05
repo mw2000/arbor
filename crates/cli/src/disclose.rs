@@ -13,8 +13,9 @@ use std::time::Instant;
 
 use arbor_core::{AppendStatement, AppendWitness, CommittedEntry, EntriesNew, Hash, LeafMode};
 use arbor_disclosure::{
-    BalanceBound, BalanceClaim, BalanceWitness, Claim, DisclosureProof, DisclosureStatement,
-    DisclosureWitness, Filter, RangeClaim, RangeWitness, DISCLOSURE_STATEMENT_VERSION,
+    BalanceBound, BalanceClaim, BalanceWitness, Claim, DisclosureInput, DisclosureProof,
+    DisclosureStatement, DisclosureWitness, Filter, QueryGuard, QueryLog, QueryPolicy, QueryRecord,
+    QueryRefusal, RangeClaim, RangeWitness, DISCLOSURE_STATEMENT_VERSION,
 };
 use arbor_policy::StateCommitment;
 use arbor_proof_file::{hex, unhex_hash, DisclosureFile, ProofFile};
@@ -189,31 +190,75 @@ pub async fn range_witness(
     Ok((witness, files))
 }
 
-/// The guest input under the unrestricted query policy. The statement's
-/// public `query_policy_id` says so; a `--query-policy` and an
-/// `arbor_disclosure::QueryGuard` would replace this.
-fn unrestricted(witness: DisclosureWitness) -> arbor_disclosure::DisclosureInput {
-    arbor_disclosure::DisclosureInput {
-        query_policy: arbor_disclosure::QueryPolicy::UNRESTRICTED.encode(),
-        witness,
+/// A JSON-lines file of every query decision the guard makes: the evidence
+/// that the declared budgets were respected. Holds only public data.
+pub struct FileQueryLog {
+    path: PathBuf,
+    error: Option<String>,
+}
+
+impl FileQueryLog {
+    pub fn new(path: PathBuf) -> FileQueryLog {
+        FileQueryLog { path, error: None }
     }
 }
 
-/// Check the witness natively and that its claim links to `statements`,
-/// so a disclosure that would not verify fails before proving.
-pub fn check_native(
-    witness: &DisclosureWitness,
+impl QueryLog for FileQueryLog {
+    fn record(&mut self, record: &QueryRecord) {
+        use std::io::Write as _;
+        let line = serde_json::json!({
+            "time_ms": record.time_ms,
+            "requester": record.requester,
+            "account": record.account,
+            "statement": record.statement,
+            "refusal": record.refusal.map(|r| format!("{r:?}")),
+        });
+        let written = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&self.path)
+            .and_then(|mut file| writeln!(file, "{line}").and_then(|()| file.sync_all()));
+        if let Err(e) = written {
+            self.error = Some(format!("{}: {e}", self.path.display()));
+        }
+    }
+}
+
+/// Run the query through the operator's guard under `policy`, log the
+/// decision, and check that the claim links to `statements`, so a
+/// disclosure that would not verify fails before proving. Returns the guest
+/// input and the statement it must prove.
+///
+/// Budgets count only the queries this run sees: the guard keeps no history
+/// across runs yet, so `--query-log` records decisions but does not refuse on
+/// earlier ones.
+pub fn admit(
+    witness: DisclosureWitness,
+    policy: QueryPolicy,
+    requester: &str,
+    log: Option<PathBuf>,
     statements: &[AppendStatement],
-) -> Result<DisclosureStatement, String> {
+) -> Result<(DisclosureInput, DisclosureStatement), String> {
     assert!(!statements.is_empty());
-    let statement =
-        arbor_disclosure::disclose(&unrestricted(witness.clone())).map_err(|e| match e {
-            arbor_disclosure::DisclosureError::BoundNotMet => {
-                "the balance does not meet that bound, so there is nothing true to prove"
-                    .to_string()
-            }
-            other => format!("the disclosure witness is invalid: {other:?}"),
-        })?;
+    assert!(policy.is_valid());
+    let time_ms = log::now_s().saturating_mul(1000);
+    let (input, mut file_log) = match log {
+        Some(path) => {
+            let mut guard = QueryGuard::new(policy, FileQueryLog::new(path));
+            let result = guard.check(requester, witness, time_ms);
+            (result, Some(guard))
+        }
+        None => (
+            QueryGuard::new(policy, Vec::new()).check(requester, witness, time_ms),
+            None,
+        ),
+    };
+    if let Some(error) = file_log.as_mut().and_then(|g| g.log().error.clone()) {
+        return Err(format!("could not log the query decision: {error}"));
+    }
+    let input = input.map_err(refusal_message)?;
+    let statement = arbor_disclosure::disclose(&input).map_err(|e| format!("{e:?}"))?;
+    assert_eq!(statement.query_policy_id, policy.id());
     match &statement.claim {
         Claim::Balance(claim) => {
             link_balance(claim, statements.last().expect("non-empty")).map_err(|e| e.to_string())?
@@ -221,19 +266,30 @@ pub fn check_native(
         Claim::Range(claim) => link_range(claim, &statements[0], statements.last().unwrap())
             .map_err(|e| e.to_string())?,
     }
-    Ok(statement)
+    Ok((input, statement))
+}
+
+fn refusal_message(refusal: QueryRefusal) -> String {
+    match refusal {
+        QueryRefusal::Witness(arbor_disclosure::DisclosureError::BoundNotMet) => {
+            "the balance does not meet that bound, so there is nothing true to prove".to_string()
+        }
+        QueryRefusal::Claim(claim) => format!("the query policy refuses this claim: {claim:?}"),
+        QueryRefusal::Witness(other) => format!("the disclosure witness is invalid: {other:?}"),
+        other => format!("the query guard refused the query: {other:?}"),
+    }
 }
 
 /// Prove the disclosure and build its file.
 pub fn prove_file(
-    witness: DisclosureWitness,
+    input: DisclosureInput,
     expected: &DisclosureStatement,
     append_key_id: Hash,
     guest_elf: Option<&Path>,
 ) -> Result<DisclosureFile, String> {
     let (prove_fn, verifier) = setup_prover(load_program(guest_elf)?)?;
     let started = Instant::now();
-    let (statement, proof, device) = prove_fn(PrivateInput::new(unrestricted(witness)));
+    let (statement, proof, device) = prove_fn(PrivateInput::new(input));
     if device.panic || statement != *expected {
         return Err("the disclosure guest rejected a witness the native check accepted".into());
     }
@@ -393,6 +449,8 @@ pub struct DisclosureReport {
     pub query_policy_id: Option<String>,
     /// Whether that is the unrestricted policy (any claim, no minimums).
     pub query_policy_unrestricted: Option<bool>,
+    /// The proven range alignment, when the verifier gave the policy file.
+    pub query_policy_alignment: Option<String>,
     /// The public statement exactly as the proof checked it.
     pub statement: Option<serde_json::Value>,
     /// The disclosed fact in words.
@@ -413,8 +471,12 @@ pub fn report(
     path: &Path,
     checker: &dyn DisclosureCheck,
     query_policy_id: Option<&Hash>,
+    query_policy: Option<&QueryPolicy>,
     chain: AuditReport,
 ) -> DisclosureReport {
+    assert!(
+        query_policy.is_none() || query_policy.map(QueryPolicy::id).as_ref() == query_policy_id
+    );
     let mut report = DisclosureReport {
         format: REPORT_FORMAT,
         version: REPORT_VERSION,
@@ -423,6 +485,7 @@ pub fn report(
         disclosure_key_id: Some(hex(&checker.key_id())),
         query_policy_id: None,
         query_policy_unrestricted: None,
+        query_policy_alignment: None,
         statement: None,
         answer: None,
         filter: None,
@@ -452,10 +515,10 @@ pub fn report(
         }
     };
     report.statement = serde_json::to_value(&file.statement).ok();
-    let query_policy = file.statement.query_policy_id;
-    report.query_policy_id = Some(hex(&query_policy));
-    report.query_policy_unrestricted =
-        Some(query_policy == arbor_disclosure::QueryPolicy::UNRESTRICTED.id());
+    let proven_policy_id = file.statement.query_policy_id;
+    report.query_policy_id = Some(hex(&proven_policy_id));
+    report.query_policy_unrestricted = Some(proven_policy_id == QueryPolicy::UNRESTRICTED.id());
+    report.query_policy_alignment = query_policy.map(crate::query_policy::alignment);
     let append_key_id = unhex_hash(&report.chain.verifier_key_id).expect("SHA-256 hex");
     let statements: Vec<AppendStatement> =
         report.chain.batches.iter().map(|b| b.statement).collect();
@@ -587,12 +650,15 @@ pub fn render(report: &DisclosureReport) -> String {
     if let (Some(id), Some(unrestricted)) =
         (&report.query_policy_id, report.query_policy_unrestricted)
     {
-        let note = if unrestricted {
-            "unrestricted: any claim, no minimum match count"
-        } else {
-            "compare with the query policy the operator published"
+        let note = match (unrestricted, &report.query_policy_alignment) {
+            (true, _) => "unrestricted: any claim, no minimum match count",
+            (false, Some(_)) => "the published policy you gave",
+            (false, None) => "compare with the query policy the operator published",
         };
         line(format!("Query policy   {id} ({note})"));
+        if let Some(alignment) = &report.query_policy_alignment {
+            line(format!("Alignment      {alignment}"));
+        }
     }
     if let Some(filter) = &report.filter {
         line(format!("Filter         {filter}"));
