@@ -32,3 +32,6 @@ sdk/js/wasm/
 sdk/js/node_modules/
 sdk/python/.venv/
 __pycache__/
+
+# Demo prover mTLS keys (etc/docker/prover-certs.sh)
+etc/docker/prover-tls/

@@ -1,22 +1,61 @@
-# A pool of stateless prover workers (arbor-prover), layered on the examples stack.
+# Four stateless prover workers (arbor-prover) behind mTLS, layered on the examples stack. The
+# arbor service proves on them instead of in its own process, one prove loop per worker.
 #
+#   etc/docker/prover-certs.sh        # once: a demo CA and both sides' certificates
 #   docker compose -f etc/docker/docker-compose.examples.yml \
-#                  -f etc/docker/docker-compose.provers.yml up -d --scale prover=3
+#                  -f etc/docker/docker-compose.provers.yml up -d
 #
-# Each worker proves one witness at a time and keeps no state, so scale freely; a proof of a
-# full 2^24-cycle chunk needs about 4.5 GB and all cores of its host, so one worker per machine
-# is the useful unit. RemoteProver resolves each address once, so list every replica by its
-# container name (for example docker-prover-1:7400, docker-prover-2:7400).
+# A witness holds private entries and nonces, so workers accept only a client certificate
+# naming arbor-service from the demo CA, and the service checks each worker's certificate
+# for its name and every returned proof against the pinned verifier key.
+#
+# Each worker gets a fixed CPU share (PROVER_CPUS, default 2) so throughput scales with the
+# worker count, not with whatever cores happen to be idle. A proof of a full 2^24-cycle
+# chunk needs about 4.5 GB. To run fewer workers, drop their --prover-worker lines below:
+# the service runs one prove loop per listed worker.
+
+x-prover: &prover
+  image: arbor:local
+  entrypoint: ["tini", "--", "arbor-prover"]
+  command:
+    - --listen=0.0.0.0:7400
+    - --precompiled-elf=/opt/arbor/guest-elf
+    - --tls-cert=/etc/arbor/prover-tls/prover.crt
+    - --tls-key=/etc/arbor/prover-tls/prover.key
+    - --tls-client-ca=/etc/arbor/prover-tls/ca.crt
+    - --tls-client-name=arbor-service
+  volumes:
+    - ./prover-tls:/etc/arbor/prover-tls:ro
+  cpus: ${PROVER_CPUS:-2}
+  expose:
+    - "7400"
+  restart: on-failure
 
 services:
-  prover:
-    image: arbor:local
-    entrypoint: ["tini", "--", "arbor-prover"]
+  prover-1: *prover
+  prover-2: *prover
+  prover-3: *prover
+  prover-4: *prover
+
+  arbor:
+    volumes:
+      - ./prover-tls:/etc/arbor/prover-tls:ro
     command:
-      - --listen=0.0.0.0:7400
-      - --precompiled-elf=/opt/arbor/guest-elf
-      # Local demo only: witnesses cross the compose network in plaintext. Production
-      # workers serve mTLS (--tls-cert, --tls-key, --tls-client-ca; see etc/deploy).
-      - --allow-plaintext
-    expose:
-      - "7400"
+      - --listen
+      - "[::]:50051"
+      - --trillian-endpoint
+      - http://trillian-server:8090
+      - --create-tree
+      - --store-path
+      - /data/arbor.db
+      - --http-listen
+      - "[::]:9090"
+      - --precompiled-elf
+      - /opt/arbor/guest-elf
+      - --prover-worker=prover-1:7400
+      - --prover-worker=prover-2:7400
+      - --prover-worker=prover-3:7400
+      - --prover-worker=prover-4:7400
+      - --prover-tls-ca=/etc/arbor/prover-tls/ca.crt
+      - --prover-tls-cert=/etc/arbor/prover-tls/service.crt
+      - --prover-tls-key=/etc/arbor/prover-tls/service.key
