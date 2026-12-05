@@ -17,7 +17,7 @@ use arbor_disclosure::{
     DisclosureStatement, DisclosureWitness, Filter, QueryGuard, QueryLog, QueryPolicy, QueryRecord,
     QueryRefusal, RangeClaim, RangeWitness, DISCLOSURE_STATEMENT_VERSION,
 };
-use arbor_policy::StateCommitment;
+use arbor_policy::State;
 use arbor_proof_file::{hex, unhex_hash, DisclosureFile, ProofFile};
 use arbor_verify::{link_balance, link_range, DisclosureVerifier};
 use jolt_sdk::PrivateInput;
@@ -104,7 +104,8 @@ pub fn balance_witness(options: &BalanceOptions) -> Result<(DisclosureWitness, P
         .statement
         .policy
         .ok_or("the proof file checked no policy, so it commits to no balances")?;
-    if StateCommitment::of_encoding(&state, &salt).0 != policy.state_after {
+    let decoded = State::decode(&state).map_err(|e| format!("policy state: {e:?}"))?;
+    if decoded.commit(&salt).0 != policy.state_after {
         return Err(format!(
             "{} holds the state after a different batch than {}; disclose against the \
              operator's latest proof file",

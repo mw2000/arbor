@@ -460,7 +460,10 @@ impl Checker {
         if manifest.time < self.window.not_before || manifest.time > self.window.not_after {
             return Err(Violation::ManifestTimeOutsideWindow);
         }
-        if seq_previous == 0 && state.signers_count() >= STATE_SIGNERS_MAX as usize {
+        // A signer with spending but no manifest yet already has a record.
+        let signer_new =
+            seq_previous == 0 && state.spend(&manifest.signer) == crate::Spend::default();
+        if signer_new && state.signers_count() >= STATE_SIGNERS_MAX as usize {
             return Err(Violation::SignersTooMany);
         }
         let keys = self

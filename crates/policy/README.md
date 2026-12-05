@@ -12,7 +12,7 @@ tree, so the policy check and the root cover the same data.
 | Field | Meaning |
 | --- | --- |
 | `policy_id` | SHA-256 of the policy's canonical bytes. The verifier hashes the policy it expects and compares. |
-| `state_before`, `state_after` | Salted commitments to the private state (last timestamp, ledger balances). |
+| `state_before`, `state_after` | Salted commitments to the private state (state v2: last timestamp, signer records, open manifests, and a sparse Merkle tree of account balances and flags). |
 | `window` | Every timestamp in the batch is inside `[not_before, not_after]`. The verifier decides whether that window is acceptable. |
 | `entry_count` | Number of leaves checked (entries and manifests). |
 | `entries_pending` | Entries under a signed manifest that is still open after the batch, so not yet proven signed. Must be 0 at any head an auditor reports as fully signed. |

@@ -398,8 +398,24 @@ impl PolicyState for Partial {
         Ok(())
     }
 
+    fn counterparty(&self, account: u64) -> Result<bool, StateError> {
+        self.check(account)?;
+        self.reads.borrow_mut().push(account);
+        Ok(self.full.counterparty(account))
+    }
+
+    fn set_counterparty(&mut self, account: u64, onboarded: bool) -> Result<(), StateError> {
+        self.check(account)?;
+        self.full.set_counterparty(account, onboarded).unwrap();
+        Ok(())
+    }
+
     fn account_count(&self) -> usize {
-        self.full.balances().len()
+        self.full.account_count()
+    }
+
+    fn counterparty_count(&self) -> usize {
+        self.full.counterparty_count()
     }
 
     fn commit(&self, salt: &Salt) -> StateCommitment {

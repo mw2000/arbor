@@ -30,6 +30,7 @@
 
 extern crate alloc;
 
+pub mod accounts_tree;
 mod balances;
 mod batch;
 mod codec;
@@ -54,7 +55,10 @@ pub use policy::{
     SignerRule, TimeRule,
 };
 pub use rules::Violation;
-pub use state::{OpenManifest, Salt, State, StateCommitment};
+pub use state::{
+    OpenManifest, Salt, Spend, State, StateCommitment, ACCOUNT_FLAG_ONBOARDED, OPEN_ROLE_APPROVER,
+    OPEN_ROLE_SIGNER, STATE_MAGIC,
+};
 
 /// Largest entry envelope, in bytes. Bounds guest memory per entry.
 pub const ENTRY_BYTES_MAX: u32 = 16 * 1024;
@@ -77,3 +81,6 @@ pub const STATE_ACCOUNTS_MAX: u32 = 65_536;
 pub const MANIFEST_ENTRIES_MAX: u32 = 1024;
 /// Most signers with a manifest sequence number in the committed state.
 pub const STATE_SIGNERS_MAX: u32 = 1024;
+/// Most open manifests in the state: one per role (signer manifest, and the
+/// approval manifest reserved for later).
+pub const OPEN_MANIFESTS_MAX: u32 = 2;

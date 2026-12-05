@@ -40,7 +40,7 @@ use core::fmt;
 use serde::{Deserialize, Serialize};
 
 use arbor_core::{apply_append, AppendError, AppendWitness, EntriesNew, Hash};
-use arbor_policy::{State, StateCommitment};
+use arbor_policy::State;
 
 #[cfg(not(feature = "guest"))]
 pub use guard::{
@@ -159,9 +159,9 @@ pub fn disclose(input: &DisclosureInput) -> Result<DisclosureStatement, Disclosu
 /// really are (barring a SHA-256 collision).
 fn disclose_balance(witness: &BalanceWitness) -> Result<BalanceClaim, DisclosureError> {
     let state = State::decode(&witness.state).map_err(DisclosureError::StateMalformed)?;
-    // Decoding accepts only canonical bytes, so hashing them as given equals
-    // `state.commit(salt)` without encoding the state again.
-    let state_commitment = StateCommitment::of_encoding(&witness.state, &witness.salt);
+    // The commitment hashes the meta and the account tree root, so it is
+    // recomputed from the decoded state.
+    let state_commitment = state.commit(&witness.salt);
     let balance = state.balance(witness.account);
     if !witness.bound.holds(balance) {
         return Err(DisclosureError::BoundNotMet);

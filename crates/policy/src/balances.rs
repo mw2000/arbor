@@ -19,8 +19,8 @@ pub enum StateError {
 
 /// The policy state as the rules see it.
 pub trait PolicyState {
-    /// Everything but balances: last timestamp, manifest sequence numbers, and
-    /// the open manifest. The balances of the returned `State` are unused.
+    /// Everything but accounts: last timestamp, signer records, and the open
+    /// manifest. The accounts of the returned `State` are unused.
     fn meta(&self) -> &State;
     fn meta_mut(&mut self) -> &mut State;
 
@@ -32,8 +32,20 @@ pub trait PolicyState {
     /// `STATE_ACCOUNTS_MAX` against [`PolicyState::account_count`] first.
     fn set_balance(&mut self, account: u64, balance: i64) -> Result<(), StateError>;
 
-    /// Accounts with a non-zero balance in the whole state, opened or not.
+    /// Whether the account is onboarded as a counterparty. A partial state
+    /// fails for an account it does not open.
+    fn counterparty(&self, account: u64) -> Result<bool, StateError>;
+
+    /// Sets or clears the onboarded flag. Callers check `STATE_ACCOUNTS_MAX`
+    /// against [`PolicyState::account_count`] first.
+    fn set_counterparty(&mut self, account: u64, onboarded: bool) -> Result<(), StateError>;
+
+    /// Accounts with a balance or a flag in the whole state, opened or not:
+    /// the leaves of the account tree.
     fn account_count(&self) -> usize;
+
+    /// Onboarded accounts in the whole state, opened or not.
+    fn counterparty_count(&self) -> usize;
 
     /// The salted commitment the public statement carries.
     fn commit(&self, salt: &Salt) -> StateCommitment;
@@ -58,8 +70,22 @@ impl PolicyState for State {
         Ok(())
     }
 
+    fn counterparty(&self, account: u64) -> Result<bool, StateError> {
+        Ok(State::counterparty(self, account))
+    }
+
+    fn set_counterparty(&mut self, account: u64, onboarded: bool) -> Result<(), StateError> {
+        State::set_counterparty(self, account, onboarded)
+            .expect("caller checked STATE_ACCOUNTS_MAX");
+        Ok(())
+    }
+
     fn account_count(&self) -> usize {
-        self.balances().len()
+        State::account_count(self)
+    }
+
+    fn counterparty_count(&self) -> usize {
+        State::counterparty_count(self)
     }
 
     fn commit(&self, salt: &Salt) -> StateCommitment {

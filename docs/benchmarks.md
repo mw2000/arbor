@@ -131,12 +131,14 @@ The state has `<size>` non-zero balances (16 bytes each in the encoding).
 About 645 cycles per account. Hashing the 16-byte record (a quarter of a
 SHA-256 compression) is most of that; canonical decoding is the rest. The
 first version also re-encoded the decoded state to commit to it. Hashing the
-private bytes as given (`StateCommitment::of_encoding`, which is sound because
-decoding accepts only canonical bytes) cut 16%, from 773 to 645 cycles per
-account. Cost is linear because the commitment hashes the whole state. A
-sparse-Merkle state commitment would make an opening cost about 64
-compressions (one per level of a tree keyed by 64-bit account) regardless of size, and is the planned fix if states outgrow
-26,000 accounts.
+private bytes as given cut 16%, from 773 to 645 cycles per account.
+
+These numbers are for state v1, which hashed the whole encoding. State v2
+commits to accounts in a sparse Merkle tree; until the balance guest opens
+one account with a multiproof (`PartialState`, next), it rebuilds the whole
+tree, which costs more per account than v1. The table will be re-measured
+when the guest switches to openings, whose cost is logarithmic in the number
+of accounts.
 
 ## Range: open every entry between two checkpoints and total one account's flows
 

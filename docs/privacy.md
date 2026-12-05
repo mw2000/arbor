@@ -143,10 +143,10 @@ guest's `#[jolt::provable]` attributes and `--features guest`. The repo pins all
 
 | Pin | Value |
 | --- | --- |
-| `APPEND_GUEST_ELF_SHA256` | `64ce5aa0bf64f11a0fd8a93cfa32e7ccb9b0235b73bc5b0f0265253f26355268` |
-| `APPEND_VERIFIER_KEY_ID` | `6e02ab77cee07167111887acf974230a202d69a75a1df2a46c16f82afb43a0e6` |
-| `DISCLOSURE_GUEST_ELF_SHA256` | `d1466ad634ba8c566fd0485a3eb7a5b87a8ec143ad6e449710af4118e56737bc` |
-| `DISCLOSURE_VERIFIER_KEY_ID` | `2237bed57fb808ea07ca036af3e2769fb194bd7534bb7ca51b35ffe6fafc92db` |
+| `APPEND_GUEST_ELF_SHA256` | `eebc0115c204f94d304071cb78fbeb3dd30db7b436923fa61700f2b7e8a2f483` |
+| `APPEND_VERIFIER_KEY_ID` | `c01912a655fcfe0617b33eb012524d7e25c4600012a81953db1e0f8892e25720` |
+| `DISCLOSURE_GUEST_ELF_SHA256` | `6cf241bf1e08b8f3e69b5b47182f3d858f7c0719e1a4c114539d35d05128dad4` |
+| `DISCLOSURE_VERIFIER_KEY_ID` | `32f9bdbe05b80e4f78039aff259f48684c6fd0d40c0ec2806e72a693cb362526` |
 
 The CI job "Verifier keys reproduce from public data" deletes the Dory cache,
 rebuilds both guests in an empty directory, and compares all four.
@@ -195,8 +195,9 @@ mechanism each:
 ### What makes them sound
 
 - **Balance.** The guest decodes the private bytes as a canonical
-  `arbor_policy::State` and recomputes
-  `SHA-256("arbor/state/v1" || salt || bytes)`. A prover can prove facts
+  `arbor_policy::State` (state v2) and recomputes its commitment
+  `SHA-256("arbor/state/v2" || salt || SHA-256(meta) || accounts_root)`,
+  where `accounts_root` is the sparse Merkle root over every account. A prover can prove facts
   about a state it made up, but then the claim names that state's
   commitment. Because every append statement's `state_after` is computed in
   the append guest from the state the ledger rule produced, no verified
@@ -302,13 +303,15 @@ manifests still supports absence claims.
 - **Timestamps are the signer's.** Window filters compare entry timestamps.
   They mean wall-clock time only as far as the policy's time rule and window
   enforce it.
-- **One proof's capacity.** Under the 2^24 trace cap, one balance disclosure
-  opens a state of at most about 26,000 accounts, and one range disclosure
-  covers about 750 ledger entries (`docs/benchmarks.md`). The balance cost is
-  linear in the number of accounts because the state commitment hashes the
-  whole encoding. A sparse-Merkle state commitment would make it
-  logarithmic, and the policy thread has agreed to that as the fix once
-  states grow. Ranges past 750 entries are split and concatenated.
+- **One proof's capacity.** Under the 2^24 trace cap, one range disclosure
+  covers about 750 ledger entries (`docs/benchmarks.md`); longer ranges are
+  split and concatenated. State v2 commits to accounts in a sparse Merkle
+  tree, but the balance guest still decodes the whole state and rebuilds
+  the root, so its cost is linear in the number of accounts and higher per
+  account than under state v1 (the 26,000-account figure in
+  `docs/benchmarks.md` was measured under v1). Opening one account with a
+  logarithmic multiproof (`PartialState`) is the next step and removes the
+  limit.
 - **Membership of a specific entry** an owner holds is cheaper as an
   `EntryReceipt` (no proof at all). Range membership is for a third party who
   asks "is there an entry with ID I" without being given the entry.
