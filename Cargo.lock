@@ -466,6 +466,8 @@ dependencies = [
 name = "arbor-core"
 version = "0.1.0"
 dependencies = [
+ "blake3",
+ "jolt-inlines-blake3",
  "jolt-inlines-sha2",
  "serde",
  "serde_bytes",

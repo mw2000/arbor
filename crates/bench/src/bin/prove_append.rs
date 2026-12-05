@@ -47,7 +47,13 @@ fn main() {
 
     // ARBOR_BENCH_TRACE_ONLY=1: report the trace length without proving.
     if std::env::var_os("ARBOR_BENCH_TRACE_ONLY").is_some() {
+        let native = guest::append_checked(&witness).expect("valid witness");
         let summary = guest::analyze_prove_append(PrivateInput::new(witness));
+        // The guest's committed output must be the native statement: this
+        // cross-checks the guest's hash inlines against the native code.
+        let traced: arbor_core::AppendStatement =
+            jolt_sdk::postcard::from_bytes(&summary.io_device.outputs).expect("statement output");
+        assert_eq!(traced, native, "guest and native statements differ");
         let top: Vec<String> = summary
             .analyze()
             .iter()

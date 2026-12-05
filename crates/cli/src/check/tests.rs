@@ -597,6 +597,13 @@ fn receipts_open_only_the_owners_entry_in_the_trusted_batch() {
     let mut outside = receipt.clone();
     outside.leaf_index = 1; // In batch 0, not this batch.
     assert_eq!(code(&outside, statement), "receipt_index_outside_batch");
+
+    // A leaf v1 receipt (statement version 6) is refused by version, even
+    // against a matching trusted statement.
+    let mut leaf_v1 = receipt.clone();
+    leaf_v1.statement.version = 6;
+    let trusted_v1 = leaf_v1.statement;
+    assert_eq!(code(&leaf_v1, &trusted_v1), "statement_version");
 }
 
 #[test]

@@ -655,6 +655,13 @@ pub fn check_live(
 
 /// An entry owner's receipt, against the statement of a proof they trust.
 pub fn check_receipt(receipt: &ReceiptFile, trusted: &AppendStatement) -> Result<(), CheckError> {
+    // Version 7 introduced leaf v2 commitments; an older receipt opens a
+    // leaf v1 commitment, which this release does not recompute.
+    if receipt.statement.version != APPEND_STATEMENT_VERSION {
+        return Err(CheckError::StatementVersion {
+            found: receipt.statement.version,
+        });
+    }
     if receipt.statement != *trusted {
         return Err(CheckError::ReceiptStatementMismatch);
     }

@@ -6,8 +6,9 @@ use serde::{Deserialize, Serialize};
 use arbor_core::{Hash, LeafMode};
 
 /// Version of [`DisclosureStatement`] and its proof bundle. Version 1 had no
-/// `query_policy_id`.
-pub const DISCLOSURE_STATEMENT_VERSION: u32 = 2;
+/// `query_policy_id`; version 3 opens leaf v2 commitments (BLAKE3 keyed,
+/// `arbor_core::commit_entry`) where version 2 opened leaf v1.
+pub const DISCLOSURE_STATEMENT_VERSION: u32 = 3;
 
 /// Longest field value a [`FieldMatch`] compares against, in bytes.
 pub const FILTER_VALUE_BYTES_MAX: usize = 64;

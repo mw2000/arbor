@@ -54,7 +54,7 @@ see [What a verifier checks](#what-a-verifier-checks).
   "format": "arbor-proof",
   "version": 2,
   "statement": {
-    "version": 6,
+    "version": 7,
     "tree_size_old": 0,
     "tree_size_new": 3,
     "root_old": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
@@ -90,12 +90,12 @@ see [What a verifier checks](#what-a-verifier-checks).
 | Field | Meaning |
 | --- | --- |
 | `statement` | The public `arbor_core::AppendStatement`, exactly what the Jolt guest committed to. The zero-knowledge proof attests to it and nothing else. |
-| `statement.version` | Statement format version. Version 3 hides the frontier and the entries and records `leaf_mode`. Version 4 adds `policy.entries_pending`. Version 5 adds `policy.manifest_count`. Version 6 (current) adds the policy transition fields `policy_id_after`, `transition_index`, `pending_policy_id`, and `pending_effective_time`. |
-| `statement.leaf_mode` | `"committed"`: each appended leaf is `SHA-256("arbor/leaf/v1" \|\| nonce \|\| entry)` for a random 32-byte nonce, and the policy ran over the entries. `"plain"`: each leaf is the entry itself, for logs whose leaves are public anyway. |
+| `statement.version` | Statement format version. Version 3 hides the frontier and the entries and records `leaf_mode`. Version 4 adds `policy.entries_pending`. Version 5 adds `policy.manifest_count`. Version 6 adds the policy transition fields `policy_id_after`, `transition_index`, `pending_policy_id`, and `pending_effective_time`. Version 7 (current) switches committed leaves to leaf v2 (BLAKE3 keyed, below); the fields are those of version 6. Verifiers, receipt checks, the CLI, and the Explorer reject every other version, so a leaf v1 proof or receipt fails with a version error instead of being checked against the wrong leaf formula. |
+| `statement.leaf_mode` | `"committed"`: each appended leaf is the leaf v2 commitment `BLAKE3-keyed_hash(BLAKE3("arbor/leaf/v2"), nonce \|\| entry)` for a random 32-byte nonce ([privacy.md](privacy.md#the-commitment-leaf-v2)), and the policy ran over the entries. `"plain"`: each leaf is the entry itself, for logs whose leaves are public anyway. |
 | `statement.tree_size_old`, `root_old` | The tree the batch starts from. A verifier must compare these with a root it already trusts: the previous batch's `root_new`, or the empty tree at size 0. |
 | `statement.tree_size_new`, `root_new` | The tree after appending `tree_size_new - tree_size_old` leaves. |
 | `statement.policy` | `null` when no policy was checked. Otherwise: the policy ID; salted commitments to the private policy state before and after the batch; the public timestamp window; the number of leaves checked (`entry_count`); how many of them are signed manifests rather than entries (`manifest_count`, so the batch logged `entry_count - manifest_count` entries); and `entries_pending`, the entries at the end of the batch covered by a signed manifest whose digest is not yet checked. Those entries are not yet proven signed: a later batch that completes the manifest proves them. Policy transitions: `policy_id_after` is the policy in force after the batch, equal to `policy_id` unless a signed transition switched it; `transition_index` is the batch-relative leaf at which it switched (at most one per batch, `null` without one); `pending_policy_id` and `pending_effective_time` announce a change that takes effect later (`null` and 0 when none), so auditors see it during its delay. |
-| `verifier_key_id` | SHA-256 of the verifier key (`arbor_verify::Verifier::key_id`) the prover used. For this release it must be `APPEND_VERIFIER_KEY_ID` (`f7a47071…`), which anyone regenerates from the source and the public Dory seed `arbor/dory/v1` ([privacy.md](privacy.md#no-trusted-setup)). Verifiers compare it with their own key's ID for a clear error. They still verify the proof under their own key, never under one the file names. |
+| `verifier_key_id` | SHA-256 of the verifier key (`arbor_verify::Verifier::key_id`) the prover used. For this release it must be `APPEND_VERIFIER_KEY_ID` (`8748064c…`), which anyone regenerates from the source and the public Dory seed `arbor/dory/v1` ([privacy.md](privacy.md#no-trusted-setup)). Verifiers compare it with their own key's ID for a clear error. They still verify the proof under their own key, never under one the file names. |
 | `proof` | The Jolt proof (`jolt_sdk::serialize_verifier_object`), base64. |
 | `policy` | The canonical policy encoding (`arbor_policy::Policy::encode`), hex, or `null`. Its policy ID (`SHA-256("arbor/policy-id/v1" ‖ bytes)`) must equal `statement.policy.policy_id`, so an auditor can read the exact rules that were proven. |
 | `anchor` | What ties `root_new` to a tree head the log committed to, or `null`. See below. |
@@ -145,7 +145,7 @@ receives it.
 {
   "format": "arbor-receipt",
   "version": 2,
-  "statement": { "version": 6, "leaf_mode": "committed", "...": "same as the proof file" },
+  "statement": { "version": 7, "leaf_mode": "committed", "...": "same as the proof file" },
   "leaf_index": 1,
   "inclusion": ["5d2c…", "ab31…"],
   "entry": "6172626f722f6531…",
@@ -159,7 +159,7 @@ receives it.
 | `leaf_index` | The entry's position in the log. |
 | `inclusion` | The RFC 6962 inclusion path from the entry to `statement.root_new`, for a tree of `statement.tree_size_new` leaves. |
 | `entry` | The entry bytes, hex. For a policed log, this is the signed `arbor/e1` envelope. |
-| `nonce` | 32 bytes, hex, when `statement.leaf_mode` is `"committed"`: the log leaf is `SHA-256("arbor/leaf/v1" \|\| nonce \|\| entry)`. `null` in plain mode, where the log leaf is `entry`. A receipt whose nonce presence does not match the mode is invalid. |
+| `nonce` | 32 bytes, hex, when `statement.leaf_mode` is `"committed"`: the log leaf is `BLAKE3-keyed_hash(BLAKE3("arbor/leaf/v2"), nonce \|\| entry)` (leaf v2). `null` in plain mode, where the log leaf is `entry`. A receipt whose nonce presence does not match the mode is invalid. |
 
 The nonce opens the owner's leaf, so a receipt goes only to that entry's
 owner. In committed mode the other hashes on the inclusion path cover other
@@ -212,7 +212,7 @@ the chain it is about.
 {
   "format": "arbor-disclosure",
   "version": 1,
-  "statement": { "version": 1, "claim": { "balance": { "state": [32 numbers], "account": 5500, "bound": { "at_least": 300000 } } } },
+  "statement": { "version": 3, "claim": { "balance": { "state": [32 numbers], "account": 5500, "bound": { "at_least": 300000 } } } },
   "disclosure_key_id": "<64 hex: SHA-256 of the disclosure verifier key>",
   "append_key_id": "<64 hex: SHA-256 of the append verifier key of the chain>",
   "proof": "<standard base64 of the Jolt proof>"
@@ -221,7 +221,7 @@ the chain it is about.
 
 | Field | Meaning |
 | --- | --- |
-| `statement` | `arbor_disclosure::DisclosureStatement`, in that crate's own serde encoding (hashes are arrays of 32 numbers), carried unchanged so the verifier checks exactly what the guest committed. `claim` is `balance` (`state`, `account`, `bound`: `exact` or `at_least`) or `range` (`root_old`, `root_new`, `tree_size_old`, `tree_size_new`, `leaf_mode`, `filter`, `totals`). Unknown fields are rejected. A later statement version adds `query_policy_id`; `arbor verify-disclosure` prints it when present. |
+| `statement` | `arbor_disclosure::DisclosureStatement`, in that crate's own serde encoding (hashes are arrays of 32 numbers), carried unchanged so the verifier checks exactly what the guest committed. `claim` is `balance` (`state`, `account`, `bound`: `exact` or `at_least`) or `range` (`root_old`, `root_new`, `tree_size_old`, `tree_size_new`, `leaf_mode`, `filter`, `totals`). Unknown fields are rejected. Statement version 2 added `query_policy_id` (`arbor verify-disclosure` prints it when present); version 3 (current) opens leaf v2 commitments and is the only version this release accepts. |
 | `disclosure_key_id` | The disclosure program's verifier key. It is a different program from the append guest, so it has its own key. |
 | `append_key_id` | The append verifier key the linked chain was proven under. A disclosure links only to proof files with this `verifier_key_id`. |
 | `proof` | The Jolt BlindFold proof, at most 16 MiB decoded. |

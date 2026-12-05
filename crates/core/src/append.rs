@@ -16,16 +16,19 @@ use alloc::vec::Vec;
 use core::fmt;
 use serde::{Deserialize, Serialize};
 
+use crate::commitment::{commit_entry, Nonce};
 use crate::compact_merkle::CompactRange;
-use crate::hash::{commit_entry, Nonce};
 use crate::Hash;
 
 /// Version of the public statement and proof format. Version 1 shipped the
 /// frontier and every new leaf in plain text; version 2 hid both from the
 /// verifier; version 3 adds [`LeafMode`] so the log itself stores only
 /// commitments; version 4 adds [`PolicyStatement::entries_pending`] for
-/// signed batch manifests.
-pub const APPEND_STATEMENT_VERSION: u32 = 6;
+/// signed batch manifests; version 5 adds `manifest_count`; version 6 adds
+/// the policy transition fields; version 7 switches committed leaves to
+/// leaf v2 (BLAKE3 keyed, see [`commit_entry`]), so a version-6 statement's
+/// leaves are leaf v1 and are never checked against the v2 formula.
+pub const APPEND_STATEMENT_VERSION: u32 = 7;
 
 /// What the log's leaves are. Public: auditors and receipt holders need it to
 /// interpret the tree.
@@ -263,7 +266,7 @@ mod packed {
     use serde_bytes::ByteBuf;
 
     use super::{CommittedEntry, APPEND_BATCH_LEAVES_MAX};
-    use crate::hash::Nonce;
+    use crate::commitment::Nonce;
 
     const COUNT_BYTES: usize = 4;
     const LENGTH_BYTES: usize = 4;
@@ -570,7 +573,7 @@ mod tests {
         let statement = apply_append(&witness).unwrap();
         assert_eq!(statement.leaf_mode, LeafMode::Committed);
 
-        // Leaves are SHA-256("arbor/leaf/v1" || nonce || entry), then RFC 6962.
+        // Leaves are leaf v2 commitments, then RFC 6962 leaf hashes.
         let leaf = |nonce: u8, entry: &[u8]| hash_rfc6962_leaf(&commit_entry(&[nonce; 32], entry));
         let left = hash_node(&hash_rfc6962_leaf(&[0]), &leaf(0x40, b"alpha"));
         assert_eq!(statement.root_new, hash_node(&left, &leaf(0x41, b"beta")));

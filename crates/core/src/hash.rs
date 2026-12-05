@@ -9,8 +9,8 @@ pub(crate) fn sha256_parts(parts: &[&[u8]]) -> Hash {
     hasher.finalize()
 }
 
-const BLOCK_BYTES: usize = 64;
-const BLOCK_WORDS: usize = BLOCK_BYTES / 8;
+pub(crate) const BLOCK_BYTES: usize = 64;
+pub(crate) const BLOCK_WORDS: usize = BLOCK_BYTES / 8;
 const LENGTH_WORD: usize = BLOCK_WORDS - 1;
 
 /// SHA-256 initial hash value (FIPS 180-4 section 5.3.3).
@@ -18,32 +18,40 @@ const SHA256_IV: [u32; 8] = [
     0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19,
 ];
 
-/// Streaming SHA-256 that assembles each block in eight little-endian `u64`
-/// words and feeds it to the compression function (the Jolt `SHA256_INLINE`
-/// instruction in the guest, `sha2::compress256` natively).
+/// A compression function over 64-byte blocks held as eight little-endian
+/// `u64` words (the byte layout both Jolt inlines read).
+pub(crate) trait Compress {
+    /// Absorbs one block that holds `block_len` input bytes: 64, except a
+    /// final partial block, zero-padded, in hashes that need its length.
+    fn compress(&mut self, block: &[u64; BLOCK_WORDS], block_len: usize);
+}
+
+/// Assembles a byte stream into 64-byte blocks of little-endian `u64`
+/// words and hands each full block to its compression function.
 ///
 /// Inside the guest every byte load or store is several instructions, and
-/// the SDK hasher copies input into its buffer one byte at a time. This one
-/// reads the 8-byte-aligned middle of each input as words and shifts them to
-/// the block's byte offset, so a 32-byte digest costs four word moves.
+/// the SDK hashers copy input into their buffers one byte at a time. This
+/// one reads the 8-byte-aligned middle of each input as words and shifts
+/// them to the block's byte offset, so a 32-byte digest costs four word
+/// moves.
 ///
 /// Invariant: in the partially filled word `block[block_len / 8]`, the bytes
 /// at and above `block_len % 8` are zero, so a later byte or word ORs in.
 #[repr(C, align(8))]
-pub(crate) struct Sha256 {
-    state: [u32; 8],
-    block: [u64; BLOCK_WORDS],
-    block_len: usize,
-    total_len: u64,
+pub(crate) struct Blocks<C> {
+    pub(crate) block: [u64; BLOCK_WORDS],
+    pub(crate) block_len: usize,
+    pub(crate) total_len: u64,
+    pub(crate) core: C,
 }
 
-impl Sha256 {
-    pub(crate) fn new() -> Self {
+impl<C: Compress> Blocks<C> {
+    pub(crate) fn with_core(core: C) -> Self {
         Self {
-            state: SHA256_IV,
             block: [0; BLOCK_WORDS],
             block_len: 0,
             total_len: 0,
+            core,
         }
     }
 
@@ -66,87 +74,7 @@ impl Sha256 {
         assert!(self.block_len < BLOCK_BYTES);
     }
 
-    pub(crate) fn finalize(mut self) -> Hash {
-        let bit_len = self.total_len.wrapping_mul(8);
-        self.push_byte(0x80);
-        let mut zero_from = self.block_len.div_ceil(8);
-        if self.block_len > LENGTH_WORD * 8 {
-            self.block[zero_from..].fill(0);
-            self.compress();
-            zero_from = 0;
-        }
-        assert!(self.block_len <= LENGTH_WORD * 8);
-        self.block[zero_from..LENGTH_WORD].fill(0);
-        // The block's last 8 bytes hold the bit length, big-endian.
-        self.block[LENGTH_WORD] = bit_len.swap_bytes();
-        self.compress();
-        self.digest()
-    }
-
-    fn digest(&self) -> Hash {
-        let mut out = [0u8; HASH_BYTES];
-        // Measured at the pinned Jolt rev: `as_chunks_mut` here compiles to
-        // about 590 more guest cycles per hash.
-        #[allow(clippy::chunks_exact_to_as_chunks)]
-        for (bytes, word) in out.chunks_exact_mut(4).zip(self.state) {
-            bytes.copy_from_slice(&word.to_be_bytes());
-        }
-        out
-    }
-
-    /// Starts an empty hasher with `prefix || digests`, each word shifted
-    /// one byte up, and returns the top byte of the last digest. The words
-    /// fill the block from the start: at most 64 bytes of digests.
-    fn fill_shifted(&mut self, prefix: u8, digests: &[&Hash]) -> u64 {
-        assert_eq!(self.total_len, 0);
-        assert!(digests.len() * HASH_BYTES <= BLOCK_BYTES);
-        let mut carry = u64::from(prefix);
-        let words = digests.iter().flat_map(|digest| digest.as_chunks::<8>().0);
-        for (slot, bytes) in self.block.iter_mut().zip(words) {
-            let word = u64::from_le_bytes(*bytes);
-            *slot = carry | (word << 8);
-            carry = word >> 56;
-        }
-        carry
-    }
-
-    /// Finishes a hash of `total_len` bytes whose last byte, `carry`, opens
-    /// a block that has room for the padding: words `total_len / 8 ..` of
-    /// the current block (a fresh one after [`Self::compress`]).
-    fn finish_carry(mut self, carry: u64, total_len: usize) -> Hash {
-        const PAD_BYTE: u64 = 0x80;
-        let index = (total_len % BLOCK_BYTES) / 8;
-        assert_eq!(total_len % 8, 1);
-        assert!(index < LENGTH_WORD);
-        self.block[index] = carry | (PAD_BYTE << 8);
-        self.block[index + 1..LENGTH_WORD].fill(0);
-        self.block[LENGTH_WORD] = (total_len as u64 * 8).swap_bytes();
-        self.compress();
-        self.digest()
-    }
-
-    /// Absorbs [`LEAF_COMMITMENT_DOMAIN`] into an empty hasher as two
-    /// constant words.
-    fn update_domain(&mut self) {
-        const DOMAIN_BYTES: usize = LEAF_COMMITMENT_DOMAIN.len();
-        const fn word(from: usize) -> u64 {
-            let mut bytes = [0u8; 8];
-            let mut i = 0;
-            while i < 8 && from + i < DOMAIN_BYTES {
-                bytes[i] = LEAF_COMMITMENT_DOMAIN[from + i];
-                i += 1;
-            }
-            u64::from_le_bytes(bytes)
-        }
-        const WORDS: [u64; 2] = [word(0), word(8)];
-        const _: () = assert!(DOMAIN_BYTES > 8 && DOMAIN_BYTES < 16);
-        assert_eq!(self.total_len, 0);
-        self.block[..2].copy_from_slice(&WORDS);
-        self.block_len = DOMAIN_BYTES;
-        self.total_len = DOMAIN_BYTES as u64;
-    }
-
-    fn push_byte(&mut self, byte: u8) {
+    pub(crate) fn push_byte(&mut self, byte: u8) {
         assert!(self.block_len < BLOCK_BYTES);
         let index = self.block_len / 8;
         let shift = (self.block_len % 8) * 8;
@@ -187,16 +115,98 @@ impl Sha256 {
         self.block_len = carried_len;
     }
 
-    fn compress(&mut self) {
-        compress_block(&mut self.state, &self.block);
+    /// Compresses the current block as a full one.
+    pub(crate) fn compress(&mut self) {
+        self.core.compress(&self.block, BLOCK_BYTES);
         self.block_len = 0;
+    }
+}
+
+/// SHA-256 chaining state, 8-byte aligned as the `SHA256_INLINE`
+/// instruction requires.
+#[repr(C, align(8))]
+pub(crate) struct Sha256State([u32; 8]);
+
+impl Compress for Sha256State {
+    fn compress(&mut self, block: &[u64; BLOCK_WORDS], block_len: usize) {
+        assert_eq!(block_len, BLOCK_BYTES);
+        compress_block(&mut self.0, block);
+    }
+}
+
+/// Streaming SHA-256 over [`Blocks`]: the Jolt `SHA256_INLINE` instruction
+/// in the guest, `sha2::compress256` natively, the same driver for both.
+pub(crate) type Sha256 = Blocks<Sha256State>;
+
+impl Blocks<Sha256State> {
+    pub(crate) fn new() -> Self {
+        Self::with_core(Sha256State(SHA256_IV))
+    }
+
+    pub(crate) fn finalize(mut self) -> Hash {
+        let bit_len = self.total_len.wrapping_mul(8);
+        self.push_byte(0x80);
+        let mut zero_from = self.block_len.div_ceil(8);
+        if self.block_len > LENGTH_WORD * 8 {
+            self.block[zero_from..].fill(0);
+            self.compress();
+            zero_from = 0;
+        }
+        assert!(self.block_len <= LENGTH_WORD * 8);
+        self.block[zero_from..LENGTH_WORD].fill(0);
+        // The block's last 8 bytes hold the bit length, big-endian.
+        self.block[LENGTH_WORD] = bit_len.swap_bytes();
+        self.compress();
+        self.digest()
+    }
+
+    fn digest(&self) -> Hash {
+        let mut out = [0u8; HASH_BYTES];
+        // Measured at the pinned Jolt rev: `as_chunks_mut` here compiles to
+        // about 590 more guest cycles per hash.
+        #[allow(clippy::chunks_exact_to_as_chunks)]
+        for (bytes, word) in out.chunks_exact_mut(4).zip(self.core.0) {
+            bytes.copy_from_slice(&word.to_be_bytes());
+        }
+        out
+    }
+
+    /// Starts an empty hasher with `prefix || digests`, each word shifted
+    /// one byte up, and returns the top byte of the last digest. The words
+    /// fill the block from the start: at most 64 bytes of digests.
+    fn fill_shifted(&mut self, prefix: u8, digests: &[&Hash]) -> u64 {
+        assert_eq!(self.total_len, 0);
+        assert!(digests.len() * HASH_BYTES <= BLOCK_BYTES);
+        let mut carry = u64::from(prefix);
+        let words = digests.iter().flat_map(|digest| digest.as_chunks::<8>().0);
+        for (slot, bytes) in self.block.iter_mut().zip(words) {
+            let word = u64::from_le_bytes(*bytes);
+            *slot = carry | (word << 8);
+            carry = word >> 56;
+        }
+        carry
+    }
+
+    /// Finishes a hash of `total_len` bytes whose last byte, `carry`, opens
+    /// a block that has room for the padding: words `total_len / 8 ..` of
+    /// the current block (a fresh one after [`Self::compress`]).
+    fn finish_carry(mut self, carry: u64, total_len: usize) -> Hash {
+        const PAD_BYTE: u64 = 0x80;
+        let index = (total_len % BLOCK_BYTES) / 8;
+        assert_eq!(total_len % 8, 1);
+        assert!(index < LENGTH_WORD);
+        self.block[index] = carry | (PAD_BYTE << 8);
+        self.block[index + 1..LENGTH_WORD].fill(0);
+        self.block[LENGTH_WORD] = (total_len as u64 * 8).swap_bytes();
+        self.compress();
+        self.digest()
     }
 }
 
 #[cfg(any(target_arch = "riscv32", target_arch = "riscv64"))]
 fn compress_block(state: &mut [u32; 8], block: &[u64; BLOCK_WORDS]) {
-    // SAFETY: `state` and `block` are fields of the 8-byte-aligned `Sha256`
-    // at offsets 0 and 32, valid for 32 and 64 bytes, and do not overlap, as
+    // SAFETY: `state` is an 8-byte-aligned `Sha256State` and `block` a
+    // `u64` array, valid for 32 and 64 bytes, and they do not overlap, as
     // the instruction requires. Little-endian words hold the block's bytes
     // in stream order, which is the layout the instruction reads.
     unsafe {
@@ -245,27 +255,6 @@ pub fn hash_rfc6962_leaf(data: &[u8]) -> Hash {
     hasher.finish_carry(carry, 1 + HASH_BYTES)
 }
 
-/// Domain separator for entry commitments. Fixed length, as is the nonce, so
-/// `domain || nonce || entry` parses one way.
-pub const LEAF_COMMITMENT_DOMAIN: &[u8; 13] = b"arbor/leaf/v1";
-
-/// Random bytes that hide an entry inside its commitment.
-pub type Nonce = [u8; 32];
-
-/// The leaf a committed-mode log stores for `entry`:
-/// SHA-256(`LEAF_COMMITMENT_DOMAIN` || nonce || entry).
-///
-/// Hiding: with a uniformly random nonce the leaf reveals nothing about the
-/// entry, even a guessable one. Binding: opening one leaf to two entries
-/// needs a SHA-256 collision.
-pub fn commit_entry(nonce: &Nonce, entry: &[u8]) -> Hash {
-    let mut hasher = Sha256::new();
-    hasher.update_domain();
-    hasher.update(nonce);
-    hasher.update(entry);
-    hasher.finalize()
-}
-
 /// Root of an empty tree (0 leaves): SHA-256("") per RFC 6962 section 2.1.
 pub fn empty_tree_root() -> Hash {
     sha256_parts(&[])
@@ -295,7 +284,7 @@ mod tests {
     }
 
     #[test]
-    fn tree_hashes_and_commitments_match_their_preimages() {
+    fn tree_hashes_match_their_preimages() {
         use sha2::Digest;
         let sha = |parts: &[&[u8]]| -> Hash { sha2::Sha256::digest(parts.concat()).into() };
         // Distinct bytes, so a word put back in the wrong byte order fails.
@@ -308,25 +297,8 @@ mod tests {
             for len in 0..120 {
                 let data = &source[offset..offset + len];
                 assert_eq!(hash_rfc6962_leaf(data), sha(&[&[0], data]), "{len}");
-                let nonce: Nonce = source[200 + offset..232 + offset].try_into().unwrap();
-                let expected = sha(&[LEAF_COMMITMENT_DOMAIN, &nonce, data]);
-                assert_eq!(commit_entry(&nonce, data), expected, "{len}");
             }
         }
-    }
-
-    #[test]
-    fn commitment_is_domain_separated_sha256() {
-        use sha2::{Digest, Sha256};
-        let nonce = [7u8; 32];
-        let mut preimage = b"arbor/leaf/v1".to_vec();
-        preimage.extend_from_slice(&nonce);
-        preimage.extend_from_slice(b"entry");
-        let expected: Hash = Sha256::digest(&preimage).into();
-        assert_eq!(commit_entry(&nonce, b"entry"), expected);
-        // Different nonce, different leaf; and never the plain leaf hash.
-        assert_ne!(commit_entry(&[8u8; 32], b"entry"), expected);
-        assert_ne!(commit_entry(&nonce, b"entry"), hash_rfc6962_leaf(b"entry"));
     }
 
     #[test]

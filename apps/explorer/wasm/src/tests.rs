@@ -251,6 +251,16 @@ fn receipt_verifies_against_cosigned_larger_checkpoint() {
     wrong[0] = crate::hex(&[0u8; 32]);
     let report = call(request(&entries[1].entry, &wrong));
     assert_eq!(report["checks"][2]["status"], "fail");
+
+    // A receipt from before leaf v2 (statement version 6) is refused by
+    // version, not reported as a failed path.
+    let mut request_v6 = request(&entries[1].entry, &consistency);
+    request_v6["entry_receipt"]["statement"]["version"] = json!(6);
+    let report = call(request_v6);
+    assert_eq!(report["ok"], false);
+    let error = report["error"].as_str().unwrap();
+    assert!(error.contains("version 6"), "{error}");
+    assert!(error.contains("leaf v2"), "{error}");
 }
 
 #[test]

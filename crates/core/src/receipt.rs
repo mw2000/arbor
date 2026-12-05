@@ -14,8 +14,11 @@
 use alloc::vec::Vec;
 use serde::{Deserialize, Serialize};
 
-use crate::append::{AppendStatement, AppendWitness, EntriesNew, LeafMode};
-use crate::hash::{commit_entry, hash_node, hash_rfc6962_leaf, Nonce};
+use crate::append::{
+    AppendStatement, AppendWitness, EntriesNew, LeafMode, APPEND_STATEMENT_VERSION,
+};
+use crate::commitment::{commit_entry, Nonce};
+use crate::hash::{hash_node, hash_rfc6962_leaf};
 use crate::proof::InclusionProof;
 use crate::Hash;
 
@@ -39,7 +42,15 @@ pub struct EntryReceipt {
 ///
 /// The caller must have verified an append proof for `receipt.statement`
 /// (or otherwise trust its `root_new`); this function checks only the path.
+///
+/// A receipt whose statement is not [`APPEND_STATEMENT_VERSION`] fails: older
+/// statements committed leaf v1 (`SHA-256("arbor/leaf/v1" || ...)`), and this
+/// release recomputes only leaf v2. Callers that report errors check the
+/// version first for a clear message.
 pub fn verify_receipt(receipt: &EntryReceipt, entry: &[u8]) -> bool {
+    if receipt.statement.version != APPEND_STATEMENT_VERSION {
+        return false;
+    }
     let inclusion = &receipt.inclusion;
     if inclusion.tree_size != receipt.statement.tree_size_new {
         return false;
@@ -292,6 +303,11 @@ mod tests {
         let mut wrong_nonce = receipt.clone();
         wrong_nonce.nonce = Some([7u8 ^ 0xA5; 32]);
         assert!(!verify_receipt(&wrong_nonce, &entry(6)));
+
+        // The same path under a leaf v1 statement version is refused.
+        let mut leaf_v1 = receipt.clone();
+        leaf_v1.statement.version = 6;
+        assert!(!verify_receipt(&leaf_v1, &entry(6)));
         let mut no_nonce = receipt.clone();
         no_nonce.nonce = None;
         assert!(!verify_receipt(&no_nonce, &entry(6)));

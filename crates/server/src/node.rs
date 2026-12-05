@@ -55,7 +55,7 @@ use crate::metrics;
 
 /// Hard bound on leaves in one proof job, whatever the configuration says.
 pub const PROOF_JOB_LEAVES_MAX: u64 = 4096;
-/// Default leaves per proof job. A 2^24-cycle proof holds about 1,120 committed 128-byte
+/// Default leaves per proof job. A 2^24-cycle proof holds about 1,490 committed 128-byte
 /// entries, or about 35 policy-signed ones; the service sets this per deployment.
 pub const PROOF_JOB_LEAVES_DEFAULT: u64 = 256;
 /// Default leaves per proof job under a policy: 35 P-256-signed committed entries fit a

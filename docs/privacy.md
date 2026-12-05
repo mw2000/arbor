@@ -15,23 +15,66 @@ Either alone hides nothing: private proofs over public leaves leak every entry
 to log readers, and committed leaves without a proof say nothing about what
 was committed.
 
-## The commitment
+## The commitment (leaf v2)
 
 ```text
-leaf  = SHA-256("arbor/leaf/v1" || nonce || entry)      // arbor_core::commit_entry
+key   = BLAKE3("arbor/leaf/v2")                         // LEAF_COMMITMENT_KEY, public
+leaf  = BLAKE3-keyed_hash(key, nonce || entry)          // arbor_core::commit_entry
 nonce = 32 bytes, uniformly random, fresh per entry (OS CSPRNG)
 tree leaf hash = SHA-256(0x00 || leaf)                  // RFC 6962, unchanged
 ```
 
-The domain string (13 bytes) and the nonce have fixed lengths, so the
-preimage parses one way. The log stores exactly the 32-byte `leaf`; Trillian,
-tile logs, witnesses, and monitors handle it like any other leaf.
+The log stores exactly the 32-byte `leaf`; Trillian, tile logs, witnesses,
+and monitors handle it like any other leaf, and the tree above it is
+ordinary RFC 6962 SHA-256. The nonce has a fixed length, so
+`nonce || entry` parses one way.
 
 - **Hiding:** with a random 32-byte nonce the leaf reveals nothing about the
   entry, even one an attacker can guess exactly (a yes/no audit flag, a small
   amount). A reused or predictable nonce breaks this for that entry.
-- **Binding:** opening a leaf to two different entries needs a SHA-256
+- **Binding:** opening a leaf to two different entries needs a BLAKE3
   collision, so the operator cannot later swap an entry.
+
+### Why keyed BLAKE3 is a sound commitment
+
+The key is public, so it gives no secrecy; it is a fixed domain separator.
+`keyed_hash` starts from the key instead of BLAKE3's IV and sets the
+`KEYED_HASH` flag on every compression, so no input to it yields the same
+compression chain as plain `hash`, `derive_key`, or a different key: leaf v2
+commitments cannot collide with the account tree's BLAKE3 hashes (state v3
+keys "arbor/state-key/v3", "arbor/state-leaf/v3", "arbor/state-node/v3") or
+any other use of BLAKE3. With a fixed public key, `keyed_hash` is a hash
+function with BLAKE3's claimed security: 128-bit collision resistance and
+256-bit preimage resistance for its 256-bit output.
+
+- **Binding** reduces to collision resistance: two openings
+  `(n, e) != (n', e')` of one leaf are two distinct inputs `n || e` and
+  `n' || e'` (distinct because the nonce has a fixed 32-byte length, so the
+  inputs determine the openings) with equal `keyed_hash` output.
+- **Hiding** holds with BLAKE3 modeled as a random oracle (as SHA-256 was
+  for leaf v1): an adversary who does not know the 256-bit nonce gains an
+  advantage only by querying the oracle on the right `nonce || entry`, which
+  needs about 2^256 guesses. Without the random-oracle idealization, hiding
+  rests on the PRF-like behavior of BLAKE3's compression with the nonce in
+  the first message block; BLAKE3's analysis (7 rounds, a reduced-round
+  ChaCha permutation) supports that the same way it supports its
+  `keyed_hash` MAC, whose secret is the key rather than the first block.
+  This is the one assumption leaf v2 adds over leaf v1; the account tree
+  already relies on BLAKE3.
+- A leaf v2 commitment is never a valid leaf v1 commitment by design:
+  statement version 7 introduced leaf v2, and every verifier (proofs,
+  receipts in `arbor-core`, the CLI, and the Explorer's wasm) rejects
+  older statement versions by version before recomputing a leaf, so a v1
+  receipt or proof is refused with a version error, never checked against
+  the wrong formula.
+
+Why change: inside the Jolt guest a 64-byte BLAKE3 compression costs about
+850 cycles, a SHA-256 compression about 2,100. A commitment to a 128-byte
+entry is three compressions either way, so it went from 7,108 to 3,110
+cycles, and one proof holds a third more entries (`docs/benchmarks.md`).
+Known-answer tests in `crates/core/src/commitment.rs` check
+`commit_entry` against an independent Python model (`blake3` and `hashlib`
+modules), including inputs that span several BLAKE3 chunks.
 
 The operator keeps `(entry, nonce)` for every leaf it may need to prove or
 issue a receipt for. Losing a nonce makes that entry unprovable, not exposed.
@@ -143,10 +186,10 @@ guest's `#[jolt::provable]` attributes and `--features guest`. The repo pins all
 
 | Pin | Value |
 | --- | --- |
-| `APPEND_GUEST_ELF_SHA256` | `8bd2d024ad78f118f5b3c47a07effecca94fdfbd497eb86da1f179631bd09e8d` |
-| `APPEND_VERIFIER_KEY_ID` | `f7a47071860fee3c63bb0a478a942cdafd616ebf4d63a00778c85493cda61349` |
-| `DISCLOSURE_GUEST_ELF_SHA256` | `a73b51067767e30b21f59b10a2c56b5d9a0f7d6a6995315847004d406458cedb` |
-| `DISCLOSURE_VERIFIER_KEY_ID` | `5a59c4c1c4582c97275f89b254b38e7f93a20c4dd767de8d811f2d205e8e9341` |
+| `APPEND_GUEST_ELF_SHA256` | `a03fc9f332352a86e665c09d5322f29bd1ff738df422f2c4310a97d49c9368df` |
+| `APPEND_VERIFIER_KEY_ID` | `8748064c68f3c4613b236270f77d762ca7b6b5f40e79aa9580ed85d02a9c424a` |
+| `DISCLOSURE_GUEST_ELF_SHA256` | `138c95fd07e01677a324c82634a9bcb46e9ba1e4dca7eb5f674015285be3ce70` |
+| `DISCLOSURE_VERIFIER_KEY_ID` | `efa3798264e1e4a47d706763930b3cac1ee8eff6ffd68125da0cb35219e5e30b` |
 
 The CI job "Verifier keys reproduce from public data" deletes the Dory cache,
 rebuilds both guests in an empty directory, and compares all four.
@@ -156,7 +199,8 @@ pins. An auditor therefore regenerates the key themselves (`arbor setup`, or
 given; they never need to trust a key file from the operator. Every change
 to guest code changes the pins, in the same commit.
 
-What is still trusted: SHA-256, the BN254 discrete-log assumption, Jolt's
+What is still trusted: SHA-256 and BLAKE3 (leaf commitments and the account
+tree), the BN254 discrete-log assumption, Jolt's
 soundness, and the toolchain that builds the guest. The draft upstream issue
 in [`docs/upstream-jolt-dory-setup.md`](upstream-jolt-dory-setup.md) asks
 Jolt for a seeded setup so this need not live in Arbor.
@@ -169,7 +213,7 @@ reveal the answer and nothing else. They come from a second guest program,
 `arbor-disclosure` (`prove_disclosure`), with its own verifier key
 (`DisclosureVerifier::key_id()`). The append guest and `append_checked` are
 unchanged. Every disclosure has a versioned public statement
-(`DisclosureStatement`, version 2) holding a `query_policy_id` and one claim, and that claim names a
+(`DisclosureStatement`, version 3) holding a `query_policy_id` and one claim, and that claim names a
 commitment or roots the append chain already proved, so an auditor can tie it
 to the audited history.
 
@@ -311,14 +355,14 @@ manifests still supports absence claims.
   They mean wall-clock time only as far as the policy's time rule and window
   enforce it.
 - **One proof's capacity.** Under the 2^24 trace cap, one range disclosure
-  covers about 840 ledger entries (`docs/benchmarks.md`); longer ranges are
+  covers about 1,170 ledger entries (`docs/benchmarks.md`); longer ranges are
   split and concatenated. A balance disclosure opens one account of the
   state with a multiproof (`PartialState`), so it costs about 56,000
   cycles even at the 65,536-account maximum. A policed append opens only
-  the accounts its batch touches. One proof holds about 409 ledger
-  transfers over 1,024 accounts or 200 over 65,536, and under the full
+  the accounts its batch touches. One proof holds about 504 ledger
+  transfers over 1,024 accounts or 217 over 65,536, and under the full
   signed-manifest policy (Ed25519 signers, strict time, manifests, ledger)
-  about 312 entries over 1,024 accounts or 180 over 65,536. Larger batches
+  about 369 entries over 1,024 accounts or 193 over 65,536. Larger batches
   are split into several proofs, which chain.
 - **Membership of a specific entry** an owner holds is cheaper as an
   `EntryReceipt` (no proof at all). Range membership is for a third party who

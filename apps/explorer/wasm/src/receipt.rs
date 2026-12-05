@@ -10,7 +10,9 @@
 //! The consistency hashes come from the explorer server, which is not
 //! trusted: they either reproduce the cosigned root or the check fails.
 
-use arbor_core::{verify_consistency, verify_receipt, EntryReceipt, Hash, LeafMode};
+use arbor_core::{
+    verify_consistency, verify_receipt, EntryReceipt, Hash, LeafMode, APPEND_STATEMENT_VERSION,
+};
 use arbor_proof_file::{ReceiptFile, CONSISTENCY_HASHES_MAX, ENTRY_BYTES_MAX};
 use serde::{Deserialize, Serialize};
 
@@ -68,6 +70,15 @@ pub fn check(request: &ReceiptRequest) -> ReceiptReport {
             return report;
         }
     };
+    // Statement version 7 introduced leaf v2 commitments. An older receipt
+    // opens a leaf v1 commitment, which this release does not recompute.
+    if receipt.statement.version != APPEND_STATEMENT_VERSION {
+        report.error = Some(format!(
+            "receipt statement version {} is not supported (expected {APPEND_STATEMENT_VERSION}, leaf v2 commitments)",
+            receipt.statement.version
+        ));
+        return report;
+    }
     report.leaf_index = receipt.inclusion.leaf_index;
     report.tree_size = receipt.statement.tree_size_new;
     report.root_new_hex = hex(&receipt.statement.root_new);

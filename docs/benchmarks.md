@@ -8,18 +8,20 @@ No policy.
 
 ## Committed leaves (default)
 
-The log stores `SHA-256("arbor/leaf/v1" || nonce || entry)`; the guest
+The log stores the leaf v2 commitment
+`BLAKE3-keyed_hash(BLAKE3("arbor/leaf/v2"), nonce || entry)`; the guest
 recomputes each commitment from the private `(nonce, entry)`.
 
 | Entries | Trace (cycles) | Prove | Verify | Proof size | Peak RSS |
 | ---: | ---: | ---: | ---: | ---: | ---: |
-| 1 | 94,856 | 5.4 s | 0.31 s | 82.4 KB | 299 MiB |
-| 16 | 319,668 | 9.1 s | 0.35 s | 85.8 KB | 365 MiB |
-| 256 | 3,885,184 | 41.6 s | 0.34 s | 89.7 KB | 1,189 MiB |
-| 1,123 (largest that fits) | 16,771,764 | 123.2 s | 0.36 s | 93.1 KB | 4,544 MiB |
+| 1 | 90,408 | 5.3 s | 0.32 s | 82.4 KB | 290 MiB |
+| 16 | 259,649 | 8.9 s | 0.32 s | 82.8 KB | 366 MiB |
+| 256 | 2,935,965 | 34.7 s | 0.36 s | 89.7 KB | 925 MiB |
+| 1,496 (largest that fits) | 16,772,591 | 121.5 s | 0.36 s | 93.1 KB | 4,546 MiB |
 
-Measured after the append-path profile below (statement v6). Before it, at
-71af93e, the largest batch was 950 entries.
+Measured with leaf v2 (statement v7, below). The largest batch was 950
+entries at 71af93e, 1,123 after the append-path profile (5f3b650), and
+1,496 with leaf v2.
 
 ## Append guest profile (statement v6)
 
@@ -35,6 +37,9 @@ average two for one internal node), a floor of 12,630 cycles.
 | RFC 6962 appends and both roots (about 3 compressions) | 8,167 | 6,961 |
 | Witness decoding and the rest | 1,990 | about 900 |
 | Whole trace at 950 entries | 16,804,678 | 14,200,405 |
+
+This section was measured with leaf v1 (statement v6, 5f3b650); leaf v2
+below replaced the commitment row.
 
 Three changes, each checked against the `sha2` crate natively (every
 length to 199 bytes, every source alignment, every block offset):
@@ -56,23 +61,45 @@ length to 199 bytes, every source alignment, every block offset):
   a `u32` length, and the bytes), which the guest copies once and splits by
   hand. The witness grows by about 3 bytes per entry.
 
-What remains is the six compressions. The log tree must stay SHA-256
-(RFC 6962). A cheaper commitment (BLAKE3 `keyed_hash` costs 675 cycles a
-block) would remove about 5,000 cycles per entry, but it changes every
-committed leaf and receipt, so it would be a new leaf format, not a tuning.
+What remained was the six compressions. The log tree must stay SHA-256
+(RFC 6962); the commitment is Arbor's own format.
 
-| Batch limit (2^24 trace cap) | 71af93e | Now |
+## Leaf v2: BLAKE3 keyed commitments (statement v7)
+
+The commitment moved from `SHA-256("arbor/leaf/v1" || nonce || entry)` to
+BLAKE3 `keyed_hash` of `nonce || entry` under the public key
+BLAKE3("arbor/leaf/v2") (security argument in docs/privacy.md). Each
+64-byte block is one Jolt `BLAKE3_INLINE` instruction, about 850 cycles
+against 2,105 for a SHA-256 compression; the same word-wise block buffer
+feeds both. Measured with cycle markers in the guest:
+
+| `commit_entry` | Leaf v1 (SHA-256) | Leaf v2 (BLAKE3) |
 | --- | ---: | ---: |
-| Committed 128-byte entries, no policy | 950 | 1,123 |
-| Plain 128-byte leaves, no policy | 1,293 | 1,437 |
-| Range disclosure (152-byte ledger entries) | 750 | 846 |
-| Ledger rule, 1,024 accounts | 380 | 409 |
-| Ledger rule, 65,536 accounts | 195 | 200 |
-| Full signed-manifest policy, 1,024 accounts | 295 | 312 |
-| Full signed-manifest policy, 65,536 accounts | 175 | 180 |
+| 0-byte entry (1 block) | 2,358 | 1,381 |
+| 128-byte entry (3 blocks) | 7,108 | 3,110 |
 
-Policed batches gain less because the policy's account-tree walks
-(BLAKE3, about 28,000 cycles per transfer at 1,024 accounts) dominate.
+The first leaf v2 version kept BLAKE3's chaining-value stack (for entries
+over one 1,024-byte chunk) as an inline array; initializing and moving it
+cost about 570 cycles per commitment, so it is a `Vec` that allocates only
+for multi-chunk entries.
+
+| Batch limit (2^24 trace cap) | 71af93e | 5f3b650 (profile) | Leaf v2 |
+| --- | ---: | ---: | ---: |
+| Committed 128-byte entries, no policy | 950 | 1,123 | 1,496 |
+| Plain 128-byte leaves, no policy | 1,293 | 1,437 | 1,438 |
+| Range disclosure (152-byte ledger entries) | 750 | 846 | 1,177 |
+| Ledger rule, 1,024 accounts | 380 | 409 | 504 |
+| Ledger rule, 65,536 accounts | 195 | 200 | 217 |
+| Full signed-manifest policy, 1,024 accounts | 295 | 312 | 369 |
+| Full signed-manifest policy, 65,536 accounts | 175 | 180 | 193 |
+
+Plain leaves do not use the commitment; their row checks that sharing the
+block buffer with BLAKE3 left SHA-256 unchanged. Policed batches gain less
+because the policy's account-tree walks (BLAKE3, about 28,000 cycles per
+transfer at 1,024 accounts) dominate. `prove_append` in trace-only mode
+also decodes the guest's statement and asserts it equals the native one,
+which cross-checks the guest's inlines against the native code (run at
+entry sizes of 9 to 3,000 bytes, up to three BLAKE3 chunks).
 
 ### Cost of commitments
 
@@ -147,7 +174,7 @@ inline itself. The wire format did not change.
 
 ## Batch limit
 
-`max_trace_length` is 2^24 cycles, so one proof covers about 1,120 committed
+`max_trace_length` is 2^24 cycles, so one proof covers about 1,490 committed
 entries of 128 bytes, or about 1,430 plain leaves (fewer for larger entries; for plain leaves the bound is roughly
 `(2^24 - 100,000) / (2,200 x (blocks per leaf + 2))`). The private input is
 also capped at 1 MiB.
@@ -162,7 +189,7 @@ chain into one proof (Jolt recursion) is future work.
 ## Reproduce
 
 ```sh
-scripts/bench-prove.sh 128 1 16 256 1123        # prove + verify, one JSON line per batch
+scripts/bench-prove.sh 128 1 16 256 1496        # prove + verify, one JSON line per batch
 ./target/release/prove_append 256 128 1000003 plain   # one batch, plain leaves
 ARBOR_BENCH_TRACE_ONLY=1 ./target/release/prove_append 256 128   # trace length and instruction mix
 ```
@@ -249,18 +276,19 @@ onto a log of 1,000,003 leaves. The filter selects one account's postings.
 | 750 (largest that fits) | 16,634,236 | 119.2 s | 0.35 s | 92.6 KB | 4,400 MiB |
 
 About 22,100 cycles per entry at the time (about 19,800 after the
-append-path profile, which raised the largest range to 846 entries). The leaf work is the same as a committed
+append-path profile and about 14,250 with leaf v2, which raised the
+largest range to 846 and then 1,177 entries). The leaf work is the same as a committed
 append: the commitment over `domain || nonce || entry` is 4 compressions for
 a 152-byte entry, and the RFC 6962 leaf hash is 1. Parsing the envelope and
 postings and applying the filter adds about 3,000 cycles. Larger windows split
-into ranges of at most 846 entries, proved independently (in parallel if
+into ranges of at most 1,177 entries, proved independently (in parallel if
 there is memory) and summed with `RangeClaim::concat`.
 
 ```sh
 cargo build --release -p arbor-bench --bin prove_disclosure
 ./target/release/prove_disclosure balance 16384
 ./target/release/prove_disclosure range 256
-ARBOR_BENCH_TRACE_ONLY=1 ./target/release/prove_disclosure range 846   # trace length only
+ARBOR_BENCH_TRACE_ONLY=1 ./target/release/prove_disclosure range 1177   # trace length only
 ```
 
 # Policed append benchmarks (state v3)
@@ -287,10 +315,10 @@ does (property-tested against it in `crates/policy`).
 
 | Policy | Accounts in state | State v2 (SHA-256) | State v3 (BLAKE3) |
 | --- | ---: | ---: | ---: |
-| Ledger rule | 1,024 | 112 | 380 (409 after the append-path profile) |
-| Ledger rule | 65,536 | 52 | 195 (200) |
-| Full signed-manifest policy | 1,024 | 105 entries + 1 manifest | 295 entries + 2 manifests (312 + 2) |
-| Full signed-manifest policy | 65,536 | 51 entries + 1 manifest | 175 entries + 1 manifest (180 + 1) |
+| Ledger rule | 1,024 | 112 | 380 (504 with leaf v2) |
+| Ledger rule | 65,536 | 52 | 195 (217) |
+| Full signed-manifest policy | 1,024 | 105 entries + 1 manifest | 295 entries + 2 manifests (369) |
+| Full signed-manifest policy | 65,536 | 51 entries + 1 manifest | 175 entries + 1 manifest (193) |
 
 Both columns were measured with the same benchmark (`prove_ledger`, trace
 only, binary search on the entry count); v2 is commit 6deb127.
