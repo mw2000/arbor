@@ -47,7 +47,7 @@ violation rejects the batch (the guest panics, so no valid proof exists):
     blocks the signer's later ones);
   - an entry a manifest covers carries 0.
   A signed entry is therefore accepted once. Counter records are never evicted, so at most
-  `STATE_SIGNERS_MAX` (1,024) signers ever sign under one log; the next is refused with
+  `STATE_SIGNERS_MAX` (65,535) signers ever sign under one log; the next is refused with
   `SignersTooMany`. See `docs/soundness.md`.
 - **Signer.** The entry's signer ID is on the allowlist and the signature over the envelope
   verifies.
@@ -177,11 +177,17 @@ Every key that signs keeps a record (sequence number, spend) in the state tree. 
 Ed25519 transfer with other signers' records already in the state, from the partial state the
 production guest takes (`tests/cycles.rs`, `cycles_per_signer_record`):
 
-| Signers in state | Trace length | Above one signer | `state_commit` | `state_decode` |
-| ---: | ---: | ---: | ---: | ---: |
-| 1 | 898,871 | 0 | 29,562 | 10,082 |
-| 256 | 988,212 | 89,341 | 61,750 | 50,995 |
-| 1,024 | 995,038 | 96,167 | 57,722 | 59,009 |
+| Signers in state | Trace length | Above one signer |
+| ---: | ---: | ---: |
+| 1 | 898,870 | 0 |
+| 256 | 969,033 | 70,163 |
+| 1,024 | 992,112 | 93,242 |
+| 16,384 | 1,036,598 | 137,728 |
+| 65,535 | 1,078,691 | 179,821 |
+
+The limit, 65,535, is the most the meta's `u16` `signer_count` encodes; at it a signed
+transfer costs 180k cycles above one signer, 1.1% of a 2^24 trace. Records are inserted in
+signer order here; the cost per touched signer grows with log2(n).
 
 State v3 kept these records in the meta and hashed every one into both commitments: 2.59M
 cycles above one signer at 256 and 10.56M at 1,024 (63% of a 2^24 trace), almost all in

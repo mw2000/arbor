@@ -87,8 +87,10 @@ pub const STATE_ACCOUNTS_MAX: u32 = 65_536;
 /// Most entries one signed manifest may cover.
 pub const MANIFEST_ENTRIES_MAX: u32 = 1024;
 /// Most signers with a manifest sequence number, and most with spending
-/// tracked by a limit rule, in the committed state.
-pub const STATE_SIGNERS_MAX: u32 = 1024;
+/// tracked by a limit rule, in the committed state. The meta's `u16`
+/// `signer_count` bounds it; at this limit a signed transfer costs 180k
+/// cycles above one signer, 1.1% of a 2^24 trace (`crates/policy/README.md`).
+pub const STATE_SIGNERS_MAX: u32 = 65_535;
 /// Most open manifests in the state: one per role (signer manifest, and the
 /// approval manifest reserved for later).
 pub const OPEN_MANIFESTS_MAX: u32 = 2;

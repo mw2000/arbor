@@ -401,11 +401,11 @@ fn a_full_state_refuses_new_signers_and_keeps_old_ones() {
         signer[..4].copy_from_slice(&i.to_le_bytes());
         state.set_seq(&signer, 1).unwrap();
     }
-    // Signer 1 is the 1,023rd record.
+    // Signer 1 is record STATE_SIGNERS_MAX - 1.
     let state = run(&policy, state, &[pay(LOG_A, 1, 1, ISSUER, 7, 5)]).unwrap();
-    // Signer 2 is the 1,024th, exactly STATE_SIGNERS_MAX.
+    // Signer 2 is exactly STATE_SIGNERS_MAX.
     let state = run(&policy, state, &[pay(LOG_A, 2, 1, ISSUER, 7, 5)]).unwrap();
-    // Signer 3 would be the 1,025th.
+    // Signer 3 would be one past STATE_SIGNERS_MAX.
     assert_eq!(
         run(&policy, state.clone(), &[pay(LOG_A, 3, 1, ISSUER, 7, 5)]),
         Err((0, Violation::SignersTooMany))

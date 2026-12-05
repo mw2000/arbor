@@ -210,7 +210,7 @@ entry was read, which a zero count needs to prove absence. See
 ```text
 Arbor audit report
 ==================
-Verifier key   3382cb249360badf3ae11767d200d2d28a2014940a2635b53c771a9d61046447
+Verifier key   3b032a24ff1faa2da0dd0079f770b63a0791f6355baf1d92a9707080eb63637f
 Policy         b119cf013ae3ed4468f66428ede3d884f4d43f42b5a3339d903f930ae1266bcb
 Trusted start  size 0, root e3b0c442…7852b855  [genesis (empty log, genesis policy state)]
 

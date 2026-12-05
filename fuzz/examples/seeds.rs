@@ -211,6 +211,31 @@ fn main() {
         &[[3].as_slice(), &PartialState::open(&state, &[3]).encode()].concat(),
     );
 
+    // F6 (docs/soundness.md), in the current partial-state encoding: one
+    // account in the state, onboarded per the counts, while the opened
+    // account is present but not onboarded. Decode must refuse it; before
+    // the fix, flipping the opened account's flag broke
+    // `counterparty_count <= account_count` and panicked. Its neighbor,
+    // with room for the unopened onboarded account, decodes, so the fuzzer
+    // reaches the flip from there.
+    let mut one = State::default();
+    one.set_balance(5, 10).unwrap();
+    let f6 = |account_count: u32| {
+        let mut bytes = PartialState::open(&one, &[5]).encode();
+        // "arbor/p4", then the meta: magic, has_timestamp, last_timestamp,
+        // account_count u32, counterparty_count u32.
+        let at = 8 + 8 + 1 + 8;
+        assert_eq!(bytes[at..at + 8], [1, 0, 0, 0, 0, 0, 0, 0]);
+        bytes[at..at + 4].copy_from_slice(&account_count.to_le_bytes());
+        bytes[at + 4..at + 8].copy_from_slice(&1u32.to_le_bytes());
+        [[1].as_slice(), &bytes].concat()
+    };
+    assert!(PartialState::decode(&f6(1)[1..]).is_err());
+    assert!(PartialState::decode(&f6(2)[1..]).is_ok());
+    let regression = dir.join("policy_state");
+    std::fs::write(regression.join("regression-partial-counts"), f6(1)).unwrap();
+    std::fs::write(regression.join("regression-partial-counts-room"), f6(2)).unwrap();
+
     for (i, policy) in [&ledger, &signed, &schema, &Policy::new(ORIGIN)]
         .into_iter()
         .enumerate()

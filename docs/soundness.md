@@ -147,12 +147,12 @@ A rejected leaf changes neither the counter nor anything else in the
 state (tested: an overdraft with a valid signature and number leaves the
 number free for the next entry). Counter records are never evicted, since
 dropping one would let its signer's old messages replay; a new signer
-beyond `STATE_SIGNERS_MAX` (1,024, counting signers with tracked spending)
+beyond `STATE_SIGNERS_MAX` (65,535, counting signers with tracked spending)
 is refused with `SignersTooMany`, not a panic. A message signed with
 `seq = u64::MAX` locks its own signer out of further signed messages; only
 the key holder can sign one, and `arbor sign` never does. A log that rotates keys
-often will eventually hit this limit and needs a state format with
-eviction by epoch.
+often will eventually hit this limit; "Retiring signer records" below
+designs how to free records without reopening replay.
 
 Counter records are leaves of the state tree (state v4), next to accounts,
 so a batch opens and hashes only the signers it touches. A partial state
@@ -161,11 +161,65 @@ never read as "no record": that would let a prover replay a transfer by
 hiding its signer's last number (tested in `tests/replay.rs`, with the
 mutation that reads it as absent caught). State v3 kept these records in
 the meta, hashed into both commitments on every batch: 10.6M cycles at
-1,024 signers, against 96k in state v4 (`crates/policy/README.md`).
+1,024 signers, against 93k in state v4, and 180k at 65,535
+(`crates/policy/README.md`).
 
 `arbor policy create` adds a strict time rule by default when the policy
 has a signer or ledger rule. It is defense in depth, not the fix: it would
 also reject an exact replay, but sequence numbers do so under any time rule.
+
+### Retiring signer records (design, not implemented)
+
+A log that rotates keys accumulates records for keys that will never sign
+again, and `STATE_SIGNERS_MAX` eventually refuses new signers. Freeing a
+record is safe only under one invariant:
+
+> Never remove a record while any message its key has signed, or could
+> sign, would pass the policy's signer check.
+
+A record that disappears reads as `last = 0`, so every message the key ever
+signed would be accepted again. Deleting it when the key leaves the
+allowlist is not enough: a later policy transition can add the same key
+back, and the operator holds all of its old signed messages. The design
+therefore ties each signature to a key epoch that can only move forward.
+
+1. **Epoch in the envelope.** Signed envelope v3 adds `key_epoch: u32`
+   inside the signed bytes. The policy's signer rule lists each key with its
+   current epoch, and the guest rejects an envelope whose epoch differs from
+   the listed one (`SignerEpochStale`). Signatures under an old epoch can
+   never verify again, whatever the state holds.
+2. **One monotone counter.** The policy carries `epoch_next: u32`. A
+   governance transition that adds a key, re-adds a removed one, or rotates
+   one gives it `epoch = epoch_next` and increments the counter; the
+   transition check refuses any policy whose `epoch_next` is lower than its
+   predecessor's or that lists a key at an epoch it did not assign this way.
+   So a re-added key always gets an epoch above every epoch it held before,
+   and nothing per retired key has to stay in the state.
+3. **Retirement.** The signer record gains the epoch it was created under.
+   A batch may delete a record whose key is absent from the policy or listed
+   at a different epoch. The guest opens the record first (the same rule as
+   `SignerNotOpened`), so a prover cannot delete a record it did not show,
+   and checks the epoch mismatch against the bound policy. Deletion
+   decrements `signer_count`.
+4. **Why replay stays impossible.** Every old message names the epoch it
+   was signed under. After retirement that epoch is never listed again, so
+   the signer check refuses the message before the sequence check reads the
+   (now absent) record. A key re-added at a new epoch starts a fresh record
+   at `last = 0`, and only messages signed under the new epoch can pass.
+   The record's tracked spend resets with it, so a rotation also resets
+   that signer's limit window; rotations need the governance quorum, which
+   is the same authority that can raise the limit.
+
+Tombstones alone (keep a leaf with `seq = u64::MAX`) also prevent replay,
+since no message is above that number, but they free nothing: the
+tombstone costs the same leaf as the record. Epochs are what let the record
+go, because they move replay protection from the state into the signed
+bytes and the policy.
+
+Tests the implementation needs: a retired key's old entry fails after
+re-adding it; a transition that lowers `epoch_next` or lists a key at an
+unassigned epoch is refused; a retirement that does not open the record fails; and a
+mutant that reads a missing record as `last = 0` for a listed key is caught.
 
 ## Decoders under fuzzing
 

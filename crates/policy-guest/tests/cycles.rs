@@ -344,7 +344,8 @@ fn cycles_per_rule() {
 /// the state, up to `STATE_SIGNERS_MAX` including the transfer's signer, from
 /// the partial state the production guest takes (`open_for_batch`). State v3
 /// kept these records in the meta and hashed all of them into both
-/// commitments: 10.56M cycles above one signer at 1,024.
+/// commitments: 10.56M cycles above one signer at 1,024. State v4 costs
+/// 180k at 65,535, the limit.
 #[test]
 #[ignore = "needs the jolt CLI; run with --release --ignored --nocapture"]
 fn cycles_per_signer_record() {
@@ -371,11 +372,12 @@ fn cycles_per_signer_record() {
     );
     println!("| ---: | ---: | ---: | ---: | ---: |");
     let mut base = None;
-    for others in [0, 255, others_max] {
+    for others in [0, 255, 1023, 16_383, others_max] {
         let mut state = State::default();
         for other in 0..others {
             let mut signer = [0xEE; 32];
-            signer[..8].copy_from_slice(&other.to_le_bytes());
+            // Big-endian, so each record is appended in signer order.
+            signer[..8].copy_from_slice(&other.to_be_bytes());
             state.set_seq(&signer, 1).expect("below STATE_SIGNERS_MAX");
         }
         let mut input = input(&policy, vec![keys.sign(Alg::Ed25519, &transfer(0))]);

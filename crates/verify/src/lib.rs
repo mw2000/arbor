@@ -45,16 +45,16 @@ use jolt_sdk::{JoltVerifierPreprocessing, RV64IMACProof};
 /// every change to guest code: update it in the same commit
 /// (`cargo test --release -p arbor-verify --test reproducible_keys -- --ignored` prints the new value).
 pub const APPEND_VERIFIER_KEY_ID: &str =
-    "3382cb249360badf3ae11767d200d2d28a2014940a2635b53c771a9d61046447";
+    "3b032a24ff1faa2da0dd0079f770b63a0791f6355baf1d92a9707080eb63637f";
 /// SHA-256 of the disclosure guest's verifier key.
 pub const DISCLOSURE_VERIFIER_KEY_ID: &str =
-    "84edb22f568b6a57113b44ecc6e61c34f6e35b4a140ddc9ed6cb5ce244b8cb27";
+    "473667c3652f9c53725d84eef134f2043b9931dcf2e9bb7263a7084b0ef8703e";
 /// SHA-256 of the append guest ELF (`arbor-guest`, function `prove_append`).
 pub const APPEND_GUEST_ELF_SHA256: &str =
-    "e1765acc5acc7799c094e30ec715a572d87a51dbb7d5388df0f31a9c71d10d30";
+    "19474d27617e9ca951f6d9af95d8d994dc82e76f2e5b7f62e39551bd592fc76f";
 /// SHA-256 of the disclosure guest ELF (`arbor-disclosure`, `prove_disclosure`).
 pub const DISCLOSURE_GUEST_ELF_SHA256: &str =
-    "62e3a335854b9d6235aaa694cf667e1a37f98c8a99882b3eaa39da6e9a7912af";
+    "9810ee9c31f66c83ed637858036bd4b72d2f62ca6e1ccdde6487c4da175aac4b";
 
 /// Largest serialized Jolt proof the verifier will decode. ZK append proofs
 /// are a few hundred KiB; this bounds allocation on untrusted input.

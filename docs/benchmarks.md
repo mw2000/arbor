@@ -297,8 +297,8 @@ State v4 moved signer records (sequence numbers and spend) from the meta
 into the same tree as the accounts. The ledger-only rows below have no
 signer and are unchanged; a signed batch now opens one tree path per
 signer it touches instead of hashing every signer's record into both
-commitments. At 1,024 signers that is 96k cycles above one signer, down
-from 10.56M in state v3 (`crates/policy/README.md`, "Signer records").
+commitments. At 1,024 signers that is 93k cycles above one signer, down
+from 10.56M in state v3, and 180k at the 65,535 limit (`crates/policy/README.md`, "Signer records").
 
 `prove_ledger <entries> <accounts> [partial|full] [manifest]`: committed
 two-posting transfers between pseudo-random distinct accounts (the worst
