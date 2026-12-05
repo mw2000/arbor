@@ -182,6 +182,7 @@ fn log_verifiers(
 type AppWitness = Arc<Witness<DirectoryStore>>;
 
 async fn run(serve: Serve) -> Result<(), Box<dyn std::error::Error>> {
+    arbor_witness::metrics::init();
     let keys = load_keys(&serve.key, &serve.name, serve.mldsa)?;
     for key in keys.verifier_keys() {
         info!(
@@ -243,6 +244,7 @@ async fn run(serve: Serve) -> Result<(), Box<dyn std::error::Error>> {
     let app = Router::new()
         .route("/add-checkpoint", post(add_checkpoint))
         .route("/arbor/attest-checkpoint", post(attest_checkpoint))
+        .route("/metrics", get(|| async { arbor_metrics::encode() }))
         .route("/:origin_hash/checkpoint", get(checkpoint))
         .route("/:origin_hash/attestation", get(attestation))
         .layer(DefaultBodyLimit::max(

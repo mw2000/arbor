@@ -12,6 +12,7 @@ jolt = ["dep:arbor-verify"]
 [dependencies]
 arbor-core = { path = "../core" }
 arbor-log = { path = "../log" }
+arbor-metrics = { path = "../metrics" }
 arbor-policy = { path = "../policy" }
 arbor-proof-file = { path = "../proof-file" }
 arbor-verify = { path = "../verify", optional = true }

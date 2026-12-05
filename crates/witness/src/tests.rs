@@ -144,6 +144,12 @@ fn spec_status_codes() {
         checkpoint: sign_checkpoint(&fork, &log.name, &log.signer),
     };
     assert_eq!(witness.add(&fork, NOW_S).unwrap_err().http_status(), 422);
+    let metrics = arbor_metrics::encode();
+    assert!(
+        metrics
+            .contains("arbor_witness_requests_total{operation=\"add\",outcome=\"unprocessable\"}"),
+        "{metrics}"
+    );
     // Nothing above changed the state.
     assert_eq!(witness.state(&log.origin).unwrap().unwrap().size, 8);
 }

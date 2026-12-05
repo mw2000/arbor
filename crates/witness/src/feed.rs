@@ -34,6 +34,24 @@ pub async fn feed_once<F: Fetcher, S: WitnessStore>(
     witness: &Witness<S>,
     now_s: u64,
 ) -> Result<FeedOutcome, FeedError> {
+    let result = feed_unrecorded(log, witness, now_s).await;
+    let outcome = match &result {
+        Ok(FeedOutcome::Cosigned { .. }) => "cosigned",
+        Ok(FeedOutcome::Behind { .. }) => "behind",
+        Err(FeedError::Log(_)) => "log_error",
+        Err(FeedError::Witness(_)) => "witness_error",
+    };
+    crate::metrics::WITNESS_FOLLOW_TOTAL
+        .with_label_values(&[outcome])
+        .inc();
+    result
+}
+
+async fn feed_unrecorded<F: Fetcher, S: WitnessStore>(
+    log: &TileLog<F>,
+    witness: &Witness<S>,
+    now_s: u64,
+) -> Result<FeedOutcome, FeedError> {
     let checkpoint = log.checkpoint().await?;
     let origin = &checkpoint.checkpoint.origin;
     let size_witnessed = witness

@@ -14,6 +14,7 @@
 
 pub mod attest;
 pub mod feed;
+pub mod metrics;
 pub mod store;
 
 use std::collections::BTreeMap;
@@ -72,6 +73,18 @@ pub enum AddError {
 }
 
 impl AddError {
+    /// A short fixed label for metrics.
+    pub fn outcome(&self) -> &'static str {
+        match self {
+            AddError::BadRequest(_) => "bad_request",
+            AddError::Forbidden(_) => "forbidden",
+            AddError::UnknownLog(_) => "unknown_log",
+            AddError::Conflict { .. } => "conflict",
+            AddError::Unprocessable(_) => "unprocessable",
+            AddError::Store(_) => "store_error",
+        }
+    }
+
     pub fn http_status(&self) -> u16 {
         match self {
             AddError::BadRequest(_) => 400,
@@ -343,6 +356,12 @@ impl<S: WitnessStore> Witness<S> {
 
     /// [`Witness::add_checkpoint`] for a parsed request.
     pub fn add(&self, request: &AddRequest, now_s: u64) -> Result<Vec<u8>, AddError> {
+        let result = self.add_unrecorded(request, now_s);
+        metrics::record("add", result.as_ref().err());
+        result
+    }
+
+    fn add_unrecorded(&self, request: &AddRequest, now_s: u64) -> Result<Vec<u8>, AddError> {
         let transition = self.check(request)?;
         let grows = request.size_old < transition.checkpoint.size;
         let baseline = transition.stored.is_none();
@@ -364,6 +383,17 @@ impl<S: WitnessStore> Witness<S> {
     /// files covering the growth. Returns the cosignature lines and the
     /// signed attestation note.
     pub fn attest(
+        &self,
+        request: &AddRequest,
+        proofs: &[ProofFile],
+        now_s: u64,
+    ) -> Result<(Vec<u8>, Vec<u8>), AddError> {
+        let result = self.attest_unrecorded(request, proofs, now_s);
+        metrics::record("attest", result.as_ref().err());
+        result
+    }
+
+    fn attest_unrecorded(
         &self,
         request: &AddRequest,
         proofs: &[ProofFile],

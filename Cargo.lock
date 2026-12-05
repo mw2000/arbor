@@ -602,6 +602,7 @@ version = "0.1.0"
 dependencies = [
  "arbor-core",
  "arbor-log",
+ "arbor-metrics",
  "arbor-policy",
  "arbor-proof-file",
  "arbor-tiles",
@@ -620,6 +621,7 @@ dependencies = [
 name = "arbor-witness-bin"
 version = "0.1.0"
 dependencies = [
+ "arbor-metrics",
  "arbor-proof-file",
  "arbor-tiles",
  "arbor-witness",

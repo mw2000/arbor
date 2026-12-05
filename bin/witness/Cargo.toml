@@ -10,6 +10,7 @@ path = "src/main.rs"
 
 [dependencies]
 arbor-tiles = { path = "../../crates/tiles" }
+arbor-metrics = { path = "../../crates/metrics" }
 arbor-proof-file = { path = "../../crates/proof-file" }
 arbor-witness = { path = "../../crates/witness", features = ["jolt"] }
 aws-lc-rs = "1.19"
