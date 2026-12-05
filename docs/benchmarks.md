@@ -438,6 +438,12 @@ keeps up with a couple of hundred workers at this job size. The limits before th
 hardware (2 or more cores per worker; a full 2^24 job needs about 4.5 GB) and
 `WORKERS_MAX` = 256.
 
+**Unmeasured: scaling across machines.** Every number here is from workers sharing one
+machine. Workers on separate machines (the Kubernetes kit in `etc/deploy`) add network
+transfer of each witness (up to 1 MiB) and proof (about 90 KiB) over mTLS and remove the
+contention for shared cores, but no multi-machine fleet has been run, so treat the
+"couple of hundred workers" figure above as an estimate from service CPU alone.
+
 Bigger jobs prove faster per entry: one 16-entry job (a 2^24 trace) took 344 s on one
 2-core worker, 0.046 entries/s against 0.031 for 4-entry jobs. Use the largest
 `--proof-job-leaves-max` the policy allows when the queue is deep.
