@@ -109,3 +109,57 @@ scripts/bench-prove.sh 128 1 16 256 992         # prove + verify, one JSON line 
 ./target/release/prove_append 256 128 1000003 plain   # one batch, plain leaves
 ARBOR_BENCH_TRACE_ONLY=1 ./target/release/prove_append 256 128   # trace length and instruction mix
 ```
+
+# Disclosure proof benchmarks (zero knowledge)
+
+The `arbor-disclosure` guest (`prove_disclosure`), with the same machine, Jolt
+rev, and BlindFold as above, one process per row
+(`./target/release/prove_disclosure <balance|range> <size>`). Setup (compile
+plus preprocessing) is 9 to 12 s per process and not included in Prove.
+
+## Balance: open a policy state, prove one account's balance is at least B
+
+The state has `<size>` non-zero balances (16 bytes each in the encoding).
+
+| Accounts in state | Trace (cycles) | Prove | Verify | Proof size | Peak RSS |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | 8,996 | 2.9 s | 0.26 s | 75.5 KB | 261 MiB |
+| 1,024 | 668,689 | 13.7 s | 0.30 s | 85.8 KB | 400 MiB |
+| 16,384 | 10,562,481 | 80.4 s | 0.33 s | 92.6 KB | 2,875 MiB |
+| 26,000 (largest that fits) | 16,756,395 | 115.3 s | 0.34 s | 92.6 KB | 4,424 MiB |
+
+About 645 cycles per account. Hashing the 16-byte record (a quarter of a
+SHA-256 compression) is most of that; canonical decoding is the rest. The
+first version also re-encoded the decoded state to commit to it. Hashing the
+private bytes as given (`StateCommitment::of_encoding`, which is sound because
+decoding accepts only canonical bytes) cut 16%, from 773 to 645 cycles per
+account. Cost is linear because the commitment hashes the whole state. A
+sparse-Merkle state commitment would make an opening cost about 64
+compressions (one per level of a tree keyed by 64-bit account) regardless of size, and is the planned fix if states outgrow
+26,000 accounts.
+
+## Range: open every entry between two checkpoints and total one account's flows
+
+Committed two-posting ledger transfers (152-byte signed envelopes), appended
+onto a log of 1,000,003 leaves. The filter selects one account's postings.
+
+| Entries in range | Trace (cycles) | Prove | Verify | Proof size | Peak RSS |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | 117,358 | 6.3 s | 0.40 s | 82.0 KB | 287 MiB |
+| 16 | 449,300 | 10.5 s | 0.34 s | 85.4 KB | 367 MiB |
+| 256 | 5,740,687 | 51.8 s | 0.33 s | 92.2 KB | 1,572 MiB |
+| 750 (largest that fits) | 16,634,236 | 119.2 s | 0.35 s | 92.6 KB | 4,400 MiB |
+
+About 22,100 cycles per entry. The leaf work is the same as a committed
+append: the commitment over `domain || nonce || entry` is 4 compressions for
+a 152-byte entry, and the RFC 6962 leaf hash is 1. Parsing the envelope and
+postings and applying the filter adds about 3,000 cycles. Larger windows split
+into ranges of at most 750 entries, proved independently (in parallel if
+there is memory) and summed with `RangeClaim::concat`.
+
+```sh
+cargo build --release -p arbor-bench --bin prove_disclosure
+./target/release/prove_disclosure balance 16384
+./target/release/prove_disclosure range 256
+ARBOR_BENCH_TRACE_ONLY=1 ./target/release/prove_disclosure range 750   # trace length only
+```

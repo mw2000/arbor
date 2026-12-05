@@ -1,0 +1,374 @@
+use super::*;
+use alloc::vec;
+use alloc::vec::Vec;
+use arbor_core::{CommittedEntry, CompactRange, LeafMode};
+use arbor_policy::rules::ledger::{encode_postings, Posting, Side};
+use arbor_policy::{EntryBuilder, LedgerRule, Policy, Window};
+
+const POSTINGS_TAG: u16 = 7;
+const KIND_TAG: u16 = 3;
+const ISSUER: u64 = 1;
+
+fn transfer(timestamp: u64, from: u64, to: u64, amount: u64, kind: &[u8]) -> Vec<u8> {
+    let postings = encode_postings(&[
+        Posting {
+            account: from,
+            side: Side::Debit,
+            amount,
+        },
+        Posting {
+            account: to,
+            side: Side::Credit,
+            amount,
+        },
+    ]);
+    EntryBuilder::new(timestamp)
+        .field(KIND_TAG, kind.to_vec())
+        .field(POSTINGS_TAG, postings)
+        .build(&[0xAB; 32], |_| [0; 64])
+}
+
+fn entries() -> Vec<Vec<u8>> {
+    vec![
+        transfer(100, ISSUER, 10, 500, b"mint"),
+        transfer(110, 10, 11, 120, b"pay"),
+        transfer(120, 10, 12, 30, b"pay"),
+        transfer(130, 11, 12, 20, b"pay"),
+    ]
+}
+
+fn committed(entries: &[Vec<u8>]) -> EntriesNew {
+    EntriesNew::Committed(
+        entries
+            .iter()
+            .enumerate()
+            .map(|(i, entry)| CommittedEntry {
+                nonce: [i as u8 + 1; 32],
+                entry: entry.clone(),
+            })
+            .collect(),
+    )
+}
+
+/// A range over `entries` appended to a log that already holds 3 leaves.
+fn range_witness(entries: &[Vec<u8>], filter: Filter) -> DisclosureWitness {
+    let mut compact = CompactRange::new();
+    for i in 0..3u8 {
+        compact.append(&[i; 32]);
+    }
+    DisclosureWitness::Range(RangeWitness {
+        range: AppendWitness {
+            frontier_old: compact.frontier().to_vec(),
+            tree_size_old: 3,
+            entries_new: committed(entries),
+            policy: None,
+        },
+        filter,
+    })
+}
+
+fn range_claim(witness: &DisclosureWitness) -> RangeClaim {
+    match disclose(witness).unwrap().claim {
+        Claim::Range(claim) => claim,
+        Claim::Balance(_) => panic!("range claim expected"),
+    }
+}
+
+fn ledger_filter(account: Option<u64>) -> Filter {
+    Filter {
+        ledger: Some(LedgerMatch {
+            postings_tag: POSTINGS_TAG,
+            account,
+        }),
+        ..Filter::ANY
+    }
+}
+
+/// The policy state after the ledger rule ran over `entries()`.
+fn ledger_state() -> (State, Hash, arbor_policy::StateCommitment) {
+    let policy = Policy {
+        ledger: Some(LedgerRule {
+            postings_tag: POSTINGS_TAG,
+            issuers: vec![ISSUER],
+        }),
+        ..Policy::default()
+    };
+    let salt_after = [0x5A; 32];
+    let (statement, state) = arbor_policy::check_batch(
+        &policy.encode(),
+        State::default(),
+        &[0; 32],
+        &salt_after,
+        Window::ANY,
+        &entries(),
+    )
+    .unwrap();
+    (state, salt_after, statement.state_after)
+}
+
+fn balance_witness(account: u64, bound: BalanceBound) -> DisclosureWitness {
+    let (state, salt, _) = ledger_state();
+    DisclosureWitness::Balance(BalanceWitness {
+        state: state.encode(),
+        salt,
+        account,
+        bound,
+    })
+}
+
+#[test]
+fn balance_claim_names_the_state_the_append_chain_proved() {
+    let (_, _, state_after) = ledger_state();
+    // Account 10: +500 - 120 - 30 = 350.
+    let statement = disclose(&balance_witness(10, BalanceBound::Exact(350))).unwrap();
+    assert_eq!(statement.version, DISCLOSURE_STATEMENT_VERSION);
+    let Claim::Balance(claim) = statement.claim else {
+        panic!("balance claim expected")
+    };
+    assert_eq!(claim.state, state_after.0);
+    assert_eq!(claim.account, 10);
+
+    assert!(disclose(&balance_witness(10, BalanceBound::AtLeast(350))).is_ok());
+    assert!(disclose(&balance_witness(10, BalanceBound::AtLeast(-5))).is_ok());
+    // An account never touched has balance 0.
+    assert!(disclose(&balance_witness(99, BalanceBound::Exact(0))).is_ok());
+}
+
+#[test]
+fn balance_claim_refuses_a_false_bound() {
+    for bound in [
+        BalanceBound::Exact(349),
+        BalanceBound::Exact(351),
+        BalanceBound::AtLeast(351),
+    ] {
+        assert_eq!(
+            disclose(&balance_witness(10, bound)),
+            Err(DisclosureError::BoundNotMet)
+        );
+    }
+}
+
+#[test]
+fn forged_state_opens_a_different_commitment() {
+    let (state, salt, state_after) = ledger_state();
+    let mut forged = state.clone();
+    forged.set_balance(10, 1_000_000).unwrap();
+    let witness = DisclosureWitness::Balance(BalanceWitness {
+        state: forged.encode(),
+        salt,
+        account: 10,
+        bound: BalanceBound::AtLeast(1_000_000),
+    });
+    let Claim::Balance(claim) = disclose(&witness).unwrap().claim else {
+        panic!("balance claim expected")
+    };
+    // The prover can prove facts about a state it made up, but the claim then
+    // names that state's commitment, which no append statement contains.
+    assert_ne!(claim.state, state_after.0);
+
+    // Same for the real state under another salt.
+    let resalted = DisclosureWitness::Balance(BalanceWitness {
+        state: state.encode(),
+        salt: [0; 32],
+        account: 10,
+        bound: BalanceBound::Exact(350),
+    });
+    let Claim::Balance(claim) = disclose(&resalted).unwrap().claim else {
+        panic!("balance claim expected")
+    };
+    assert_ne!(claim.state, state_after.0);
+}
+
+#[test]
+fn non_canonical_state_is_rejected() {
+    let (state, salt, _) = ledger_state();
+    let mut bytes = state.encode();
+    bytes.push(0);
+    let witness = DisclosureWitness::Balance(BalanceWitness {
+        state: bytes,
+        salt,
+        account: 10,
+        bound: BalanceBound::AtLeast(0),
+    });
+    assert!(matches!(
+        disclose(&witness),
+        Err(DisclosureError::StateMalformed(_))
+    ));
+}
+
+#[test]
+fn range_roots_match_the_append_of_the_same_entries() {
+    let witness = range_witness(&entries(), Filter::ANY);
+    let claim = range_claim(&witness);
+    let DisclosureWitness::Range(inner) = &witness else {
+        unreachable!()
+    };
+    let append = apply_append(&inner.range).unwrap();
+    assert_eq!(claim.root_old, append.root_old);
+    assert_eq!(claim.root_new, append.root_new);
+    assert_eq!((claim.tree_size_old, claim.tree_size_new), (3, 7));
+    assert_eq!(claim.leaf_mode, LeafMode::Committed);
+    assert_eq!(claim.totals.entries_matched, 4);
+    assert_eq!(claim.totals.entries_unreadable, 0);
+}
+
+#[test]
+fn volume_and_count_totals_follow_the_filter() {
+    // Every posting: 500 + 120 + 30 + 20 on each side.
+    let all = range_claim(&range_witness(&entries(), ledger_filter(None))).totals;
+    assert_eq!(all.entries_matched, 4);
+    assert_eq!((all.debits, all.credits), (670, 670));
+
+    // Account 10's flows: credited 500, debited 120 + 30; not in entry 3.
+    let account = range_claim(&range_witness(&entries(), ledger_filter(Some(10)))).totals;
+    assert_eq!(account.entries_matched, 3);
+    assert_eq!((account.debits, account.credits), (150, 500));
+
+    // Time window [110, 120] and kind "pay".
+    let filter = Filter {
+        time_not_before: 110,
+        time_not_after: 120,
+        field: Some(FieldMatch {
+            tag: KIND_TAG,
+            value: b"pay".to_vec(),
+        }),
+        ..ledger_filter(None)
+    };
+    let windowed = range_claim(&range_witness(&entries(), filter)).totals;
+    assert_eq!(windowed.entries_matched, 2);
+    assert_eq!((windowed.debits, windowed.credits), (150, 150));
+}
+
+#[test]
+fn membership_and_non_membership_of_an_entry_id() {
+    let mut log = entries();
+    log.push(
+        EntryBuilder::new(140)
+            .field(KIND_TAG, b"id-42".to_vec())
+            .build(&[0xAB; 32], |_| [0; 64]),
+    );
+    let by_id = |id: &[u8]| Filter {
+        field: Some(FieldMatch {
+            tag: KIND_TAG,
+            value: id.to_vec(),
+        }),
+        ..Filter::ANY
+    };
+    let present = range_claim(&range_witness(&log, by_id(b"id-42"))).totals;
+    assert_eq!(present.entries_matched, 1);
+    let absent = range_claim(&range_witness(&log, by_id(b"id-43"))).totals;
+    assert_eq!(absent.entries_matched, 0);
+    // Non-membership is sound only with nothing unreadable in the range.
+    assert_eq!(absent.entries_unreadable, 0);
+}
+
+#[test]
+fn unreadable_entries_are_counted_not_skipped() {
+    let mut log = entries();
+    log.push(b"not an envelope".to_vec());
+    let totals = range_claim(&range_witness(&log, Filter::ANY)).totals;
+    assert_eq!(totals.entries_matched, 4);
+    assert_eq!(totals.entries_unreadable, 1);
+}
+
+#[test]
+fn hiding_an_entry_changes_root_new() {
+    let full = range_claim(&range_witness(&entries(), ledger_filter(None)));
+    let mut fewer = entries();
+    fewer.remove(1);
+    let partial = range_claim(&range_witness(&fewer, ledger_filter(None)));
+    assert_eq!(partial.root_old, full.root_old);
+    // The smaller total is only claimable against a root the log never had.
+    assert_ne!(partial.root_new, full.root_new);
+    assert_ne!(partial.totals, full.totals);
+}
+
+#[test]
+fn adjacent_ranges_concatenate() {
+    let log = entries();
+    let whole = range_claim(&range_witness(&log, ledger_filter(None)));
+    let first = range_claim(&range_witness(&log[..2], ledger_filter(None)));
+    let DisclosureWitness::Range(first_witness) = range_witness(&log[..2], ledger_filter(None))
+    else {
+        unreachable!()
+    };
+    let mut compact = CompactRange::from_parts(first_witness.range.frontier_old.clone(), 3);
+    for entry in committed(&log[..2]).log_leaves() {
+        compact.append(&entry);
+    }
+    let EntriesNew::Committed(rest) = committed(&log) else {
+        unreachable!()
+    };
+    let second = range_claim(&DisclosureWitness::Range(RangeWitness {
+        range: AppendWitness {
+            frontier_old: compact.frontier().to_vec(),
+            tree_size_old: 5,
+            entries_new: EntriesNew::Committed(rest[2..].to_vec()),
+            policy: None,
+        },
+        filter: ledger_filter(None),
+    }));
+    assert_eq!(first.concat(&second), Some(whole.clone()));
+    // Not adjacent, or a different filter: refused.
+    assert_eq!(second.concat(&first), None);
+    let mut other_filter = second.clone();
+    other_filter.filter = Filter::ANY;
+    assert_eq!(first.concat(&other_filter), None);
+}
+
+#[test]
+fn invalid_range_inputs_are_rejected() {
+    let filter = Filter {
+        time_not_before: 5,
+        time_not_after: 4,
+        ..Filter::ANY
+    };
+    assert_eq!(
+        disclose(&range_witness(&entries(), filter)),
+        Err(DisclosureError::FilterInvalid)
+    );
+    let long = Filter {
+        field: Some(FieldMatch {
+            tag: 1,
+            value: vec![0; FILTER_VALUE_BYTES_MAX + 1],
+        }),
+        ..Filter::ANY
+    };
+    assert_eq!(
+        disclose(&range_witness(&entries(), long)),
+        Err(DisclosureError::FilterInvalid)
+    );
+    let DisclosureWitness::Range(mut bad) = range_witness(&entries(), Filter::ANY) else {
+        unreachable!()
+    };
+    bad.range.tree_size_old = 4;
+    assert_eq!(
+        disclose(&DisclosureWitness::Range(bad)),
+        Err(DisclosureError::Range(AppendError::FrontierShape))
+    );
+}
+
+#[test]
+fn statement_carries_no_entry_bytes() {
+    let log = entries();
+    let statement = disclose(&range_witness(&log, ledger_filter(None))).unwrap();
+    let encoded = jolt::postcard::to_stdvec(&statement).unwrap();
+    for entry in &log {
+        // Signature-free prefix is unique per entry: magic, timestamp, signer.
+        let needle = &entry[..48];
+        assert!(!encoded.windows(needle.len()).any(|w| w == needle));
+    }
+    for nonce in 1..=4u8 {
+        let needle = [nonce; 32];
+        assert!(!encoded.windows(32).any(|w| w == needle));
+    }
+}
+
+#[test]
+#[should_panic(expected = "invalid disclosure witness")]
+fn false_claim_panics_in_guest_function() {
+    prove_disclosure(jolt::PrivateInput::new(balance_witness(
+        10,
+        BalanceBound::AtLeast(351),
+    )));
+}

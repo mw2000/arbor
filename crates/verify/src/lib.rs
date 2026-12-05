@@ -6,6 +6,10 @@
 //!   frontier and the new leaves stay with the prover.
 //! - **Entry receipts**: an entry owner's inclusion proof against the
 //!   `root_new` of a verified statement.
+//! - **Disclosure proofs**: zero-knowledge proofs of one fact about the
+//!   committed log or policy state (a balance, or totals over a range), which
+//!   [`DisclosureVerifier`] checks and [`link_balance`] and [`link_range`] tie to
+//!   verified append statements.
 //! - **Inclusion and consistency proofs**: plain RFC 6962 Merkle proofs.
 //!
 //! # Example
@@ -27,6 +31,9 @@ pub use arbor_core::proof::{ConsistencyProof, InclusionProof};
 pub use arbor_core::receipt::{verify_receipt, EntryReceipt};
 pub use arbor_core::Hash;
 pub use arbor_core::{AppendProof, AppendStatement, APPEND_STATEMENT_VERSION};
+pub use disclosure::{link_balance, link_range, DisclosureVerifier, LinkError};
+
+mod disclosure;
 
 use jolt_sdk::{JoltVerifierPreprocessing, RV64IMACProof};
 
@@ -38,6 +45,9 @@ pub const PROOF_BYTES_MAX: usize = 16 << 20;
 pub enum VerifyError {
     #[error("unsupported append statement version {0} (expected {APPEND_STATEMENT_VERSION})")]
     UnsupportedVersion(u32),
+
+    #[error("unsupported disclosure statement version {0}")]
+    UnsupportedDisclosureVersion(u32),
 
     #[error("statement shrinks the log: tree_size_new < tree_size_old")]
     StatementShrinks,
@@ -61,6 +71,25 @@ pub enum VerifyError {
 type VerifyFn = dyn Fn(AppendStatement, bool, RV64IMACProof) -> Result<(), jolt_sdk::jolt_verifier::VerifierError>
     + Send
     + Sync;
+
+/// Decodes a serialized Jolt proof from untrusted bytes and refuses any
+/// proof made without zero knowledge.
+pub(crate) fn decode_zk_proof(proof_bytes: &[u8]) -> Result<RV64IMACProof, VerifyError> {
+    if proof_bytes.len() > PROOF_BYTES_MAX {
+        return Err(VerifyError::ProofTooLarge(proof_bytes.len()));
+    }
+    let jolt_proof: RV64IMACProof = jolt_sdk::deserialize_verifier_object(proof_bytes)
+        .map_err(|e| VerifyError::DeserializeProof(e.to_string()))?;
+    // Jolt verifies clear and ZK proofs alike; only ZK hides the witness.
+    let blind_fold = jolt_sdk::jolt_verifier::ZkConfig::BlindFold;
+    if !jolt_proof.claims.is_zk() {
+        return Err(VerifyError::NotZeroKnowledge);
+    }
+    if jolt_proof.protocol.zk != blind_fold {
+        return Err(VerifyError::NotZeroKnowledge);
+    }
+    Ok(jolt_proof)
+}
 
 /// Verifier for Arbor append proofs.
 ///
@@ -130,17 +159,7 @@ impl Verifier {
         if statement.tree_size_new < statement.tree_size_old {
             return Err(VerifyError::StatementShrinks);
         }
-        if proof.proof_bytes.len() > PROOF_BYTES_MAX {
-            return Err(VerifyError::ProofTooLarge(proof.proof_bytes.len()));
-        }
-        let jolt_proof: RV64IMACProof =
-            jolt_sdk::deserialize_verifier_object(&proof.proof_bytes)
-                .map_err(|e| VerifyError::DeserializeProof(e.to_string()))?;
-        // Jolt verifies clear and ZK proofs alike; only ZK hides the witness.
-        let blind_fold = jolt_sdk::jolt_verifier::ZkConfig::BlindFold;
-        if !jolt_proof.claims.is_zk() || jolt_proof.protocol.zk != blind_fold {
-            return Err(VerifyError::NotZeroKnowledge);
-        }
+        let jolt_proof = decode_zk_proof(&proof.proof_bytes)?;
 
         // The panic flag is public and must be false: a guest run that
         // rejected its witness proves nothing.

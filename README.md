@@ -22,6 +22,11 @@ auditors a small zero-knowledge proof that the log **only grew** and that
   files, a verifier key, and the log's public key.
 - **Entry owners**, who get a receipt proving their own entry is in the log.
   The receipt shows them nothing about anyone else's entries.
+- **Regulators and counterparties with a question**, who get a disclosure
+  proof that answers exactly that question and nothing more: an account's
+  balance at a proven checkpoint, or is at least some amount; the volume or
+  event count over a range of the log; whether an entry ID is in the log
+  ([private disclosures](docs/privacy.md#private-disclosures)).
 
 Arbor works with [Trillian](https://github.com/google/trillian) and with C2SP
 tile logs ([Tessera](https://github.com/transparency-dev/tessera), Sunlight,

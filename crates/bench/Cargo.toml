@@ -8,6 +8,8 @@ publish = false
 arbor-core = { path = "../core" }
 arbor-verify = { path = "../verify" }
 guest = { package = "arbor-guest", path = "../guest" }
+arbor-disclosure = { path = "../disclosure" }
+arbor-policy = { path = "../policy" }
 arbor-store = { path = "../store" }
 jolt-sdk = { workspace = true, features = ["host", "zk"] }
 jolt-inlines-sha2 = { workspace = true, features = ["host"] }

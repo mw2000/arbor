@@ -35,6 +35,16 @@ pub type Salt = [u8; 32];
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct StateCommitment(pub Hash);
 
+impl StateCommitment {
+    /// The commitment to the state whose canonical encoding is `encoding`,
+    /// without decoding it. Equals `State::decode(encoding)?.commit(salt)`
+    /// for every canonical encoding; callers that need the state as well
+    /// decode it themselves.
+    pub fn of_encoding(encoding: &[u8], salt: &Salt) -> StateCommitment {
+        StateCommitment(sha256(&[STATE_COMMITMENT_DOMAIN, salt, encoding]))
+    }
+}
+
 /// The last accepted timestamp and every non-zero ledger balance.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct State {
@@ -131,7 +141,7 @@ impl State {
     }
 
     pub fn commit(&self, salt: &Salt) -> StateCommitment {
-        StateCommitment(sha256(&[STATE_COMMITMENT_DOMAIN, salt, &self.encode()]))
+        StateCommitment::of_encoding(&self.encode(), salt)
     }
 }
 

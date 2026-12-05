@@ -382,7 +382,9 @@ name = "arbor-bench"
 version = "0.1.0"
 dependencies = [
  "arbor-core",
+ "arbor-disclosure",
  "arbor-guest",
+ "arbor-policy",
  "arbor-store",
  "arbor-verify",
  "criterion",
@@ -444,6 +446,18 @@ dependencies = [
  "serde_bytes",
  "serde_json",
  "sha2",
+]
+
+[[package]]
+name = "arbor-disclosure"
+version = "0.1.0"
+dependencies = [
+ "arbor-core",
+ "arbor-policy",
+ "jolt-inlines-p256",
+ "jolt-sdk",
+ "serde",
+ "serde_bytes",
 ]
 
 [[package]]
@@ -640,6 +654,7 @@ name = "arbor-verify"
 version = "0.1.0"
 dependencies = [
  "arbor-core",
+ "arbor-disclosure",
  "arbor-guest",
  "arbor-policy",
  "jolt-inlines-sha2",

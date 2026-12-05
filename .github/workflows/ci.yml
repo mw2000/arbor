@@ -64,6 +64,8 @@ jobs:
           fi
       # Proves real BlindFold proofs and verifies them from the public statement.
       - run: cargo test --release -p arbor-verify --test prove_verify -- --ignored --test-threads 1
+      # Disclosure proofs: balance and range claims, tampering, linking, leaks.
+      - run: cargo test --release -p arbor-verify --test disclosure -- --ignored --test-threads 1
 
   dst:
     name: DST seed sweep

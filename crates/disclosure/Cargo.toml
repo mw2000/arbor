@@ -1,0 +1,25 @@
+[package]
+name = "arbor-disclosure"
+version = "0.1.0"
+edition = "2021"
+description = "Jolt guest that proves facts about a committed Arbor log without revealing it."
+
+[features]
+guest = []
+field-inline = ["jolt/field-inline"]
+
+[dependencies]
+jolt = { workspace = true }
+arbor-core = { path = "../core", default-features = false }
+arbor-policy = { path = "../policy", default-features = false }
+serde = { version = "1", default-features = false, features = ["derive", "alloc"] }
+serde_bytes = { version = "0.11", default-features = false, features = ["alloc"] }
+
+# arbor-policy's P-256 signer rule emits Jolt P-256 inlines; hosts register
+# them to preprocess, prove, or verify any guest that links the policy engine.
+[target.'cfg(not(any(target_arch = "riscv32", target_arch = "riscv64")))'.dependencies]
+jolt-inlines-p256 = { git = "https://github.com/a16z/jolt", rev = "00df7b6712cb5a79ecbdb4fb4c52ae9f4b050b8d", features = ["host"] }
+
+[dev-dependencies]
+arbor-policy = { path = "../policy" }
+jolt = { workspace = true, features = ["host", "zk"] }

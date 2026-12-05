@@ -95,3 +95,118 @@ leaf: give it only to that entry's owner.
   Publish `Verifier::key_id()` so auditors check the right program.
 - Older formats do not parse: statement version 1 carried entries in plain
   text, and version 2 had no `leaf_mode`.
+
+## Private disclosures
+
+Append proofs answer "did the log grow honestly?". Disclosure proofs answer a
+regulator's or counterparty's question about the same private data, and
+reveal the answer and nothing else. They come from a second guest program,
+`arbor-disclosure` (`prove_disclosure`), with its own verifier key
+(`DisclosureVerifier::key_id()`). The append guest and `append_checked` are
+unchanged. Every disclosure has a versioned public statement
+(`DisclosureStatement`, version 1) holding one claim, and that claim names a
+commitment or roots the append chain already proved, so an auditor can tie it
+to the audited history.
+
+| Disclosure | Public claim | Private witness | Ties to the log via |
+| --- | --- | --- | --- |
+| **Balance** | `state`, `account`, and `Exact(b)` or `AtLeast(b)` | The policy state's canonical encoding and its salt | `link_balance`: `state` equals a verified append statement's `policy.state_after` |
+| **Range** | `root_old`, `tree_size_old`, `root_new`, `tree_size_new`, `leaf_mode`, `filter`, `totals` | The old frontier and every `(nonce, entry)` in the range | `link_range`: the roots and sizes are the first statement's old checkpoint and the last statement's new one |
+
+We chose these two because they cover the most buyer questions with one
+mechanism each:
+
+- **Balance** is proof of solvency or reserves ("customer A holds at least
+  1,000,000"), a per-customer statement, or a covenant check, at an exact
+  checkpoint. `AtLeast` reveals only the threshold.
+- **Range** covers volume in a time window, event counts by kind, an
+  account's debits and credits, and membership or non-membership of an entry
+  ID, depending on the filter. A filter combines an inclusive timestamp
+  window, an optional signer, an optional exact field match
+  (`tag == value`, value at most 64 bytes), and optional ledger postings
+  (all postings, or only one account's). `RangeClaim::concat` adds up
+  adjacent proven ranges, so a window can span many proofs.
+
+### What makes them sound
+
+- **Balance.** The guest decodes the private bytes as a canonical
+  `arbor_policy::State` and recomputes
+  `SHA-256("arbor/state/v1" || salt || bytes)`. A prover can prove facts
+  about a state it made up, but then the claim names that state's
+  commitment. Because every append statement's `state_after` is computed in
+  the append guest from the state the ledger rule produced, no verified
+  statement contains the made-up commitment, and `link_balance` rejects the
+  claim. Opening a different salt fails the same way. The balance is the one
+  after the batch whose `state_after` it links to, so its checkpoint is that
+  statement's `(root_new, tree_size_new)`.
+- **Range.** The guest rebuilds the tree from the private frontier and opens
+  every leaf in the range: in committed mode it recomputes each
+  `commit_entry(nonce, entry)` and appends it, exactly as the append guest
+  does. Both roots therefore bind the whole range. Leaving an entry out,
+  adding one, or changing one yields a `root_new` that no verified append
+  statement has (tested in `hiding_an_entry_changes_root_new`). The totals
+  are complete, not just correct for the entries shown. Ledger postings are
+  parsed by `arbor_policy::rules::ledger::parse_postings`, the same function
+  the ledger rule uses, so a disclosure cannot read a transaction differently
+  from the policy that admitted it. Sums are exact (`u128`).
+- **Unreadable entries are counted, not skipped.** An entry that is not a
+  canonical envelope, or whose postings are missing or malformed when a ledger
+  filter asks for them, goes to `totals.entries_unreadable`. A zero count is
+  proof of absence (non-membership, "no events of kind K", "no volume") only
+  when `entries_unreadable` is also zero. For a log whose policy enforces the
+  schema and ledger rules it always is.
+- **Non-membership over the whole log** needs a range from `tree_size_old =
+  0` to the checkpoint in question. That means proofs covering every entry,
+  concatenated with `concat`.
+- **Leaf mode is checked.** `link_range` requires the claim's `leaf_mode` to
+  match the log's. Otherwise a prover could read a committed log as plain,
+  where every leaf is unreadable and every count is zero.
+- **Zero knowledge.** Same as append proofs: `jolt-sdk` with `zk`
+  (BlindFold). `DisclosureVerifier::verify` rejects non-ZK proofs, and the
+  guest panics on any witness that does not support its claim. That includes
+  a bound the balance does not meet. Verifiers require the panic flag to be
+  false.
+
+Tests that fail if this breaks: `crates/disclosure/src/tests.rs` (forged
+state, false bound, hidden entry, unreadable entries, non-membership, concat),
+and `crates/verify/tests/disclosure.rs` (real ZK proofs: tampered balance,
+account, state, totals, filter, and root all fail to verify; no 16-byte
+window of an entry, nonce, state encoding, or salt appears in the proof or
+the JSON bundle).
+
+### What a disclosure reveals, and to whom
+
+| Party | Learns |
+| --- | --- |
+| **Recipient** of a balance disclosure | That `account`'s balance at one checkpoint is exactly `b`, or at least `b`. The account ID is public in the claim. Nothing about other accounts, the number of accounts, or any entry. |
+| **Recipient** of a range disclosure | The filter (chosen by the recipient), the number of matching entries, the number of unreadable ones, and the debit and credit totals of the selected postings. Nothing about any single entry beyond what those aggregates imply. |
+| **Log readers, witnesses** | Nothing; disclosures are not written to the log. |
+| **Operator** | Everything, as before. Only the operator, which holds the witnesses, can produce disclosures. |
+
+### Threat model and limits
+
+- **Who is trusted for what.** The operator is trusted to keep data
+  confidential, but not to be honest. It cannot make a false claim that links
+  to the audited history, barring a SHA-256 collision or a Jolt soundness
+  bug. It can refuse to answer. Recipients learn only what claims say.
+- **Aggregates can identify individuals.** A range that matches one entry
+  reveals that entry's amount, and so does the difference of two overlapping
+  ranges. Repeated `AtLeast` queries with different thresholds binary-search
+  an exact balance. The proof system does not stop this. The operator's
+  disclosure policy must: answer only ranges with a minimum match count, and
+  limit or log bound queries per account and recipient. This is the same
+  query-auditing problem statistical databases have, and it is out of scope
+  for the proofs.
+- **Timestamps are the signer's.** Window filters compare entry timestamps.
+  They mean wall-clock time only as far as the policy's time rule and window
+  enforce it.
+- **One proof's capacity.** Under the 2^24 trace cap, one balance disclosure
+  opens a state of at most about 26,000 accounts, and one range disclosure
+  covers about 750 ledger entries (`docs/benchmarks.md`). The balance cost is
+  linear in the number of accounts because the state commitment hashes the
+  whole encoding. A sparse-Merkle state commitment would make it
+  logarithmic, and the policy thread has agreed to that as the fix once
+  states grow. Ranges past 750 entries are split and concatenated.
+- **Membership of a specific entry** an owner holds is cheaper as an
+  `EntryReceipt` (no proof at all). Range membership is for a third party who
+  asks "is there an entry with ID I" without being given the entry.

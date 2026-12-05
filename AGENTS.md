@@ -12,6 +12,7 @@ Order of priorities: safety, performance, developer experience.
 | `crates/core` | `no_std` Merkle tree, proofs, append types (shared with the guest) |
 | `crates/guest` | Jolt guest program |
 | `crates/verify` | Proof verification |
+| `crates/disclosure` | Jolt guest for private disclosures (balances, range totals, membership) |
 | `crates/log` | `LogBackend` (read) and `LogWriter` (submit) traits: what Arbor needs from any log |
 | `crates/trillian` | Trillian `LogBackend` |
 | `crates/tiles` | C2SP tlog-tiles `LogBackend` (Tessera, Sunlight, Static CT, Rekor v2): checkpoints, witnesses, tiles, proofs |

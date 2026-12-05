@@ -6,6 +6,7 @@ edition = "2021"
 [dependencies]
 arbor-core = { path = "../core" }
 guest = { package = "arbor-guest", path = "../guest" }
+arbor-disclosure = { path = "../disclosure" }
 # `zk`: the guest takes a `PrivateInput`, and BlindFold proofs hide it.
 jolt-sdk = { workspace = true, features = ["host", "zk"] }
 jolt-inlines-sha2 = { workspace = true, features = ["host"] }

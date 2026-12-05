@@ -60,9 +60,12 @@ pub fn encode_postings(postings: &[Posting]) -> Vec<u8> {
     out
 }
 
-type Postings = [Posting; LEDGER_POSTINGS_MAX as usize];
+/// Room for the most postings one transaction can hold; see [`parse_postings`].
+pub type Postings = [Posting; LEDGER_POSTINGS_MAX as usize];
 
-fn parse_postings(value: &[u8]) -> Result<(Postings, usize), Violation> {
+/// Parses a postings field into fixed storage and the count used. Shared with
+/// `arbor-disclosure`, which must read transactions exactly as this rule does.
+pub fn parse_postings(value: &[u8]) -> Result<(Postings, usize), Violation> {
     let (&count, body) = value.split_first().ok_or(Violation::PostingsMalformed)?;
     let count = usize::from(count);
     if count == 0 || count > LEDGER_POSTINGS_MAX as usize || body.len() != count * POSTING_BYTES {
