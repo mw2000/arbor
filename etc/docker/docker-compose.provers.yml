@@ -1,0 +1,19 @@
+# A pool of stateless prover workers (arbor-prover), layered on the examples stack.
+#
+#   docker compose -f etc/docker/docker-compose.examples.yml \
+#                  -f etc/docker/docker-compose.provers.yml up -d --scale prover=3
+#
+# Each worker proves one witness at a time and keeps no state, so scale freely; a proof of a
+# full 2^24-cycle chunk needs about 4.5 GB and all cores of its host, so one worker per machine
+# is the useful unit. RemoteProver resolves each address once, so list every replica by its
+# container name (for example docker-prover-1:7400, docker-prover-2:7400).
+
+services:
+  prover:
+    image: arbor:local
+    entrypoint: ["tini", "--", "arbor-prover"]
+    command:
+      - --listen=0.0.0.0:7400
+      - --precompiled-elf=/opt/arbor/guest-elf
+    expose:
+      - "7400"

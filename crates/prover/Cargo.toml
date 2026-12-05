@@ -1,0 +1,16 @@
+[package]
+name = "arbor-prover"
+version = "0.1.0"
+edition = "2021"
+description = "Distributed proving: stateless prover workers and a RemoteProver that leases jobs to them."
+
+[dependencies]
+arbor-core = { path = "../core" }
+arbor-server = { path = "../server" }
+guest = { package = "arbor-guest", path = "../guest" }
+postcard = { version = "1", default-features = false, features = ["alloc"] }
+tracing = "0.1"
+
+[dev-dependencies]
+arbor-policy = { path = "../policy" }
+jolt-inlines-sha2 = { workspace = true, features = ["host"] }

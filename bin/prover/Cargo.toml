@@ -1,0 +1,20 @@
+[package]
+name = "arbor-prover-worker"
+version = "0.1.0"
+edition = "2021"
+description = "The stateless arbor-prover worker: proves append witnesses sent over HTTP."
+
+[[bin]]
+name = "arbor-prover"
+path = "src/main.rs"
+
+[dependencies]
+arbor-prover = { path = "../../crates/prover" }
+arbor-server = { path = "../../crates/server" }
+arbor-verify = { path = "../../crates/verify" }
+guest = { package = "arbor-guest", path = "../../crates/guest" }
+jolt-sdk = { workspace = true, features = ["host", "zk"] }
+jolt-inlines-sha2 = { workspace = true, features = ["host"] }
+clap = { version = "4", features = ["derive"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }

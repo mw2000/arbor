@@ -559,6 +559,34 @@ dependencies = [
 ]
 
 [[package]]
+name = "arbor-prover"
+version = "0.1.0"
+dependencies = [
+ "arbor-core",
+ "arbor-guest",
+ "arbor-policy",
+ "arbor-server",
+ "jolt-inlines-sha2",
+ "postcard",
+ "tracing",
+]
+
+[[package]]
+name = "arbor-prover-worker"
+version = "0.1.0"
+dependencies = [
+ "arbor-guest",
+ "arbor-prover",
+ "arbor-server",
+ "arbor-verify",
+ "clap",
+ "jolt-inlines-sha2",
+ "jolt-sdk",
+ "tracing",
+ "tracing-subscriber",
+]
+
+[[package]]
 name = "arbor-server"
 version = "0.1.0"
 dependencies = [

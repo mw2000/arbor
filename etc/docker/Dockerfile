@@ -71,8 +71,8 @@ RUN cargo chef cook --release --recipe-path recipe.json
 # --- Build the actual project ----------------------------------------------
 COPY . .
 
-RUN cargo build --release -p arbor-service -p arbor-witness-bin && \
-    strip target/release/arbor-service-bin target/release/arbor-witness
+RUN cargo build --release -p arbor-service -p arbor-witness-bin -p arbor-prover-worker && \
+    strip target/release/arbor-service-bin target/release/arbor-witness target/release/arbor-prover
 
 # --- Pre-compile the Jolt guest ELF ---------------------------------------
 # This produces the RISC-V ELF that the server loads at startup via
@@ -111,6 +111,8 @@ RUN groupadd --system arbor && \
 COPY --from=builder /app/target/release/arbor-service-bin /usr/local/bin/arbor-service-bin
 # The tlog-witness server, for the compose `witness` service (run with --entrypoint).
 COPY --from=builder /app/target/release/arbor-witness /usr/local/bin/arbor-witness
+# The stateless prover worker, for docker-compose.provers.yml (run with --entrypoint).
+COPY --from=builder /app/target/release/arbor-prover /usr/local/bin/arbor-prover
 
 # Copy the pre-compiled guest ELF.
 COPY --from=builder /app/guest-elf /opt/arbor/guest-elf
