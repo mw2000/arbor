@@ -8,7 +8,7 @@
 use std::time::Duration;
 
 use arbor_core::hash_rfc6962_leaf;
-use arbor_log::{LogBackend, LogWriter};
+use arbor_log::LogBackend;
 use arbor_tiles::{
     CheckpointVerifier, EntryFormat, HttpFetcher, TesseraWriter, TileLog, VerifierKey,
     WitnessPolicy,
@@ -39,7 +39,16 @@ async fn write_sync_and_prove_against_tessera() {
     let leaves: Vec<Vec<u8>> = (0..300u32)
         .map(|i| format!("{}-{i}", start.size()).into_bytes())
         .collect();
-    writer.queue_leaves(&leaves).await.unwrap();
+    // Raw concurrent adds: this test is about reading. Exactly-once writes are
+    // ExactWriter's, tested in tests/exact.rs.
+    let mut adds = tokio::task::JoinSet::new();
+    for leaf in leaves.clone() {
+        let writer = writer.clone();
+        adds.spawn(async move { writer.add(&leaf).await.unwrap() });
+    }
+    while let Some(index) = adds.join_next().await {
+        index.unwrap();
+    }
     let target = start.size() + leaves.len() as u64;
 
     for _ in 0..CHECKPOINT_POLLS_MAX {

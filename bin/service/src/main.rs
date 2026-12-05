@@ -32,8 +32,8 @@ use arbor_server::proto::arbor_server::ArborServer;
 use arbor_server::{metrics, now_ms, run_worker, ArborService, Health, JoltProver};
 use arbor_store::SqliteStore;
 use arbor_tiles::{
-    CheckpointVerifier, EntryFormat, HttpFetcher, TesseraWriter, TileLog, VerifierKey,
-    WitnessPolicy,
+    CheckpointVerifier, EntryFormat, ExactWriter, HttpFetcher, SystemClock, TesseraWriter, TileLog,
+    VerifierKey, WitnessPolicy,
 };
 use arbor_trillian::TrillianBackend;
 use arbor_verify::Verifier;
@@ -85,6 +85,12 @@ struct Args {
     /// Submit leaves with Tessera's `POST <url>/add`. Without it the tile log is read-only.
     #[arg(long, requires = "tiles_url")]
     tiles_add_url: Option<String>,
+
+    /// After an /add whose outcome is unknown (a timeout), wait this long for the write to
+    /// land before proving it absent and resending. Must exceed the log's worst-case
+    /// sequencing delay; Tessera POSIX batches every second.
+    #[arg(long, default_value_t = arbor_tiles::exact::AMBIGUITY_WINDOW_MS_DEFAULT, requires = "tiles_add_url")]
+    tiles_add_ambiguity_ms: u64,
 
     /// A witness cosigner vkey (Ed25519 or ML-DSA-44) whose cosignatures count toward
     /// --witness-quorum. Repeatable.
@@ -155,7 +161,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let args = Args::parse();
     let (backend, writer) = match &args.tiles_url {
-        Some(url) => connect_tiles(&args, url)?,
+        Some(url) => connect_tiles(&args, url).await?,
         None => connect_trillian(&args).await?,
     };
 
@@ -266,7 +272,10 @@ async fn connect_trillian(args: &Args) -> Result<(Backend, Writer), Box<dyn std:
     ))
 }
 
-fn connect_tiles(args: &Args, url: &str) -> Result<(Backend, Writer), Box<dyn std::error::Error>> {
+async fn connect_tiles(
+    args: &Args,
+    url: &str,
+) -> Result<(Backend, Writer), Box<dyn std::error::Error>> {
     let vkey = args
         .tiles_vkey
         .as_deref()
@@ -288,9 +297,23 @@ fn connect_tiles(args: &Args, url: &str) -> Result<(Backend, Writer), Box<dyn st
     let origin = log_key.name.clone();
     let verifier = CheckpointVerifier::new(&origin, vec![log_key], policy)
         .map_err(|e| format!("checkpoint verifier: {e}"))?;
-    let log = TileLog::new(HttpFetcher::new(url)?, verifier, EntryFormat::TlogTiles);
+    let log = Arc::new(TileLog::new(
+        HttpFetcher::new(url)?,
+        verifier,
+        EntryFormat::TlogTiles,
+    ));
+    // Started before the node syncs: its baseline checkpoint bounds where a write left in
+    // flight by a previous process can land (see arbor_tiles::exact).
     let writer = match &args.tiles_add_url {
-        Some(add_url) => Writer::Tessera(TesseraWriter::new(add_url)?),
+        Some(add_url) => Writer::Tessera(
+            ExactWriter::start(
+                TesseraWriter::new(add_url)?,
+                Arc::clone(&log),
+                SystemClock,
+                args.tiles_add_ambiguity_ms,
+            )
+            .await?,
+        ),
         None => Writer::ReadOnly,
     };
     info!(
@@ -301,7 +324,7 @@ fn connect_tiles(args: &Args, url: &str) -> Result<(Backend, Writer), Box<dyn st
         quorum,
         "following tile log"
     );
-    Ok((Backend::Tiles(std::sync::Arc::new(log)), writer))
+    Ok((Backend::Tiles(log), writer))
 }
 
 /// Largest policy file the service reads.

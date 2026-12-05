@@ -7,7 +7,7 @@ description = "C2SP tlog-tiles client: signed notes, checkpoints, witness cosign
 [features]
 default = ["http", "ml-dsa"]
 # HTTP fetcher (reqwest + rustls). Disable for simulation-only or embedded use.
-http = ["dep:reqwest", "dep:futures-util"]
+http = ["dep:reqwest"]
 # ML-DSA-44 cosignatures (signature type 0x06) via aws-lc-rs, whose ML-DSA is
 # part of the FIPS 140-3 validated AWS-LC module. Needs a C compiler and cmake.
 ml-dsa = ["dep:aws-lc-rs"]
@@ -21,7 +21,6 @@ ed25519-dalek = "2"
 p256 = { version = "0.13", default-features = false, features = ["ecdsa", "pkcs8", "std"] }
 sha2 = "0.10"
 thiserror = "2"
-futures-util = { version = "0.3", default-features = false, features = ["alloc"], optional = true }
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "gzip"], optional = true }
 
 [dev-dependencies]

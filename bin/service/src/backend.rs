@@ -2,13 +2,13 @@
 //!
 //! [`Node`](arbor_server::node::Node) is generic over one log type, so these enums dispatch to
 //! Trillian or a C2SP tile log at runtime. This module is the only place the service hands the
-//! tile client the wall clock.
+//! tile client the wall clock (`set_now` and the writer's `SystemClock`).
 
 use std::sync::Arc;
 
 use arbor_log::{ConsistencyProof, InclusionProof, LogBackend, LogError, LogWriter, SignedRoot};
 use arbor_server::now_ms;
-use arbor_tiles::{HttpFetcher, TesseraWriter, TileLog};
+use arbor_tiles::{ExactWriter, HttpFetcher, SystemClock, TesseraWriter, TileLog};
 use arbor_trillian::TrillianBackend;
 
 /// The read path: where the engine syncs leaves and proofs from.
@@ -20,8 +20,8 @@ pub enum Backend {
 /// The write path: where `submit` sends leaves.
 pub enum Writer {
     Trillian(TrillianBackend),
-    /// Tessera's `POST /add`.
-    Tessera(TesseraWriter),
+    /// Tessera's `POST /add`, resending only after proving an ambiguous write absent.
+    Tessera(ExactWriter<TesseraWriter, HttpFetcher, SystemClock>),
     /// A log Arbor audits but cannot write to, such as a public CT or Rekor v2 log.
     ReadOnly,
 }

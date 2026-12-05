@@ -643,7 +643,6 @@ dependencies = [
  "aws-lc-rs",
  "base64",
  "ed25519-dalek",
- "futures-util",
  "p256",
  "reqwest",
  "sha2",

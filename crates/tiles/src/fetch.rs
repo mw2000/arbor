@@ -155,6 +155,7 @@ pub use http::{HttpFetcher, USER_AGENT_DEFAULT};
 #[cfg(feature = "http")]
 mod http {
     use super::{check_path, FetchError, Fetcher};
+    use crate::exact::AddError;
 
     /// Per-request timeout. The only clock the tiles crate uses, and only here.
     const REQUEST_TIMEOUT_MS: u64 = 30_000;
@@ -208,8 +209,10 @@ mod http {
         }
 
         /// Submit an entry with Tessera's `POST <prefix>/add` (the conformance
-        /// personality's write API). Returns the index the log assigned.
-        pub async fn add(&self, entry: &[u8]) -> Result<u64, FetchError> {
+        /// personality's write API). Returns the index the log assigned. Only a
+        /// connect failure is [`AddError::NotSent`]; any other failure may have
+        /// been sequenced.
+        pub async fn add(&self, entry: &[u8]) -> Result<u64, AddError> {
             let url = format!("{}add", self.prefix);
             let response = self
                 .client
@@ -217,13 +220,22 @@ mod http {
                 .body(entry.to_vec())
                 .send()
                 .await
-                .map_err(|error| FetchError::Unavailable(format!("POST {url}: {error}")))?;
-            let body = read_body(response, "add", ADD_RESPONSE_BYTES_MAX).await?;
+                .map_err(|error| {
+                    let why = format!("POST {url}: {error}");
+                    if error.is_connect() {
+                        AddError::NotSent(why)
+                    } else {
+                        AddError::Ambiguous(why)
+                    }
+                })?;
+            let body = read_body(response, "add", ADD_RESPONSE_BYTES_MAX)
+                .await
+                .map_err(|error| AddError::Ambiguous(error.to_string()))?;
             let text = std::str::from_utf8(&body)
-                .map_err(|_| FetchError::Invalid("add response is not UTF-8".into()))?;
+                .map_err(|_| AddError::Ambiguous("add response is not UTF-8".into()))?;
             text.trim()
                 .parse::<u64>()
-                .map_err(|_| FetchError::Invalid(format!("add response {text:?} is not an index")))
+                .map_err(|_| AddError::Ambiguous(format!("add response {text:?} is not an index")))
         }
     }
 

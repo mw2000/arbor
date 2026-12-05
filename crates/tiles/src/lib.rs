@@ -8,6 +8,7 @@
 //! - [`tree`]: sans-IO proof planning over tiles.
 //! - [`fetch`]: the only I/O, behind the [`Fetcher`] trait.
 //! - [`client`]: [`TileLog`], an [`arbor_log::LogBackend`] over a fetcher.
+//! - [`exact`]: [`ExactWriter`], an [`arbor_log::LogWriter`] that lands each leaf once.
 //!
 //! Everything fetched is untrusted: sizes and counts are bounded before
 //! allocation and malformed input is rejected. Nothing reads a clock or uses
@@ -16,6 +17,7 @@
 
 pub mod checkpoint;
 pub mod client;
+pub mod exact;
 pub mod fetch;
 pub mod note;
 pub mod testing;
@@ -27,6 +29,7 @@ pub use checkpoint::{
     WitnessPolicy,
 };
 pub use client::{SyncOutcome, TileLog, SYNC_LEAVES_MAX};
+pub use exact::{AddError, Adder, Clock, ExactWriter};
 pub use fetch::{DirectoryFetcher, FetchError, Fetcher, MemoryFetcher};
 pub use note::{KeyError, Note, NoteError, VerifierKey};
 pub use tile::{BundleId, EntryFormat, TileId};
@@ -34,20 +37,21 @@ pub use tile::{BundleId, EntryFormat, TileId};
 #[cfg(feature = "http")]
 pub use fetch::HttpFetcher;
 #[cfg(feature = "http")]
-pub use writer::TesseraWriter;
+pub use writer::{SystemClock, TesseraWriter};
 
 #[cfg(feature = "http")]
 mod writer {
-    use arbor_log::{LogError, LogWriter, LEAF_BYTES_MAX, LEAVES_PER_QUEUE_MAX};
+    use crate::exact::{AddError, Adder, Clock};
+    use crate::fetch::HttpFetcher;
+    use arbor_log::{LogError, LEAF_BYTES_MAX};
 
-    use crate::fetch::{FetchError, HttpFetcher};
-
-    /// Submits leaves to a Tessera log with `POST <prefix>/add`, the write
-    /// API of Tessera's conformance personalities. There is no standard tile
-    /// log write API; other logs (Rekor v2, Static CT) need their own writer.
+    /// One `POST <prefix>/add` per call, the write API of Tessera's
+    /// conformance personalities. There is no standard tile log write API;
+    /// other logs (Rekor v2, Static CT) need their own writer.
     ///
-    /// Tessera deduplicates only when its antispam option is on, so a retry
-    /// after a crash may append a leaf twice.
+    /// Not a `LogWriter`: a retry after an ambiguous failure can land a second
+    /// copy (Tessera's dedup is best effort). Wrap it in
+    /// [`crate::ExactWriter`], which resends only after proving absence.
     #[derive(Debug, Clone)]
     pub struct TesseraWriter {
         http: HttpFetcher,
@@ -61,33 +65,33 @@ mod writer {
 
         /// Submit one entry and return the index the log assigned.
         pub async fn add(&self, entry: &[u8]) -> Result<u64, LogError> {
-            assert!(entry.len() <= LEAF_BYTES_MAX);
-            self.http.add(entry).await.map_err(|error| match error {
-                FetchError::Unavailable(_) | FetchError::NotFound(_) => {
-                    LogError::Unavailable(error.to_string())
-                }
-                FetchError::TooLarge { .. } | FetchError::Invalid(_) => {
-                    LogError::Invalid(error.to_string())
-                }
+            self.try_add(entry).await.map_err(|error| match error {
+                AddError::NotSent(why) | AddError::Ambiguous(why) => LogError::Unavailable(why),
             })
+        }
+
+        /// Like [`TesseraWriter::add`], saying whether a failure may have landed.
+        pub async fn try_add(&self, entry: &[u8]) -> Result<u64, AddError> {
+            assert!(entry.len() <= LEAF_BYTES_MAX);
+            self.http.add(entry).await
         }
     }
 
-    /// Most `POST /add` requests in flight at once.
-    const ADDS_IN_FLIGHT_MAX: usize = 64;
+    impl Adder for TesseraWriter {
+        async fn add(&self, entry: &[u8]) -> Result<u64, AddError> {
+            self.try_add(entry).await
+        }
+    }
 
-    impl LogWriter for TesseraWriter {
-        async fn queue_leaves(&self, leaves: &[Vec<u8>]) -> Result<(), LogError> {
-            assert!(leaves.len() <= LEAVES_PER_QUEUE_MAX);
-            // Tessera's /add returns once the entry is sequenced, which takes
-            // about one batching interval, so submit a window concurrently.
-            // Tessera may sequence entries of one window in any order.
-            for window in leaves.chunks(ADDS_IN_FLIGHT_MAX) {
-                let adds = window.iter().map(|leaf| self.add(leaf));
-                let indexes = futures_util::future::try_join_all(adds).await?;
-                assert_eq!(indexes.len(), window.len());
-            }
-            Ok(())
+    /// The wall clock, for binaries. Libraries and the simulator pass their own.
+    #[derive(Debug, Clone, Copy, Default)]
+    pub struct SystemClock;
+
+    impl Clock for SystemClock {
+        fn now_ms(&self) -> u64 {
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_millis() as u64)
         }
     }
 }

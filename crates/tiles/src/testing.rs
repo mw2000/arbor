@@ -87,6 +87,11 @@ impl MemoryLog {
         }
     }
 
+    /// Every entry appended, in log order.
+    pub fn entries(&self) -> &[Vec<u8>] {
+        &self.entries
+    }
+
     pub fn size(&self) -> u64 {
         self.entries.len() as u64
     }
