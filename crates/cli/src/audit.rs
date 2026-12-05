@@ -233,6 +233,7 @@ pub fn audit_chain(
         policy_state: config.start.state,
         // Bound by the trusted state commitment; the first proof sets it.
         entries_pending: 0,
+        policy_id: None,
     };
     for path in &ordered {
         let (batch, file, head_new) = match check_batch(path, checker, config, &expect, &head) {

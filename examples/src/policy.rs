@@ -12,10 +12,14 @@
 
 use std::time::Instant;
 
-use arbor_chain::{verify_chain, ChainErrorKind, ChainHead, ChainRules, PolicyRequirement};
+use arbor_chain::{
+    policy_changes, verify_chain, ChainErrorKind, ChainHead, ChainRules, PolicyChange,
+    PolicyRequirement,
+};
 use arbor_core::{
     AppendProof, AppendWitness, CommittedEntry, CompactRange, EntriesNew, LeafMode, PolicyWitness,
 };
+use arbor_policy::transition::Transition;
 use arbor_policy::{check_batch, Policy, Salt, State, Window};
 use arbor_verify::Verifier;
 use jolt_sdk::PrivateInput;
@@ -163,6 +167,12 @@ impl Operator {
         assert_eq!(statement.root_new, self.tree.root());
         self.state = state_after;
         self.salt = salt_after;
+        // A proven transition switched the policy: check what follows under it.
+        if let Some(index) = statement.policy.and_then(|p| p.transition_index) {
+            let leaf = &entries[index as usize].entry;
+            let transition = Transition::parse(leaf).expect("the guest accepted it");
+            self.policy_bytes = transition.policy.to_vec();
+        }
         AppendProof::new(statement, proof_bytes)
     }
 }
@@ -173,6 +183,7 @@ pub struct Auditor {
     verifier: Verifier,
     head: ChainHead,
     rules: ChainRules,
+    history: Vec<PolicyChange>,
 }
 
 impl Auditor {
@@ -188,6 +199,7 @@ impl Auditor {
                     window: window_max,
                 }),
             },
+            history: Vec::new(),
         }
     }
 
@@ -196,7 +208,19 @@ impl Auditor {
         let proofs = std::slice::from_ref(proof);
         self.head = verify_chain(&self.verifier, &self.head, &self.rules, proofs)
             .map_err(|error| explain(error.kind).to_string())?;
+        self.history.extend(policy_changes(
+            proofs
+                .iter()
+                .map(|p| p.statement)
+                .collect::<Vec<_>>()
+                .as_slice(),
+        ));
         Ok(())
+    }
+
+    /// Every proven policy switch so far, with the leaf it took effect at.
+    pub fn history(&self) -> &[PolicyChange] {
+        &self.history
     }
 }
 
@@ -206,6 +230,7 @@ fn explain(kind: ChainErrorKind) -> &'static str {
         ChainErrorKind::PolicyMissing => "the proof checked no policy",
         ChainErrorKind::LeafModeMismatch => "the log stores plain entries, not commitments",
         ChainErrorKind::PolicyMismatch => "the batch was checked against a different policy",
+        ChainErrorKind::PolicyTransition => "the policy changed without a signed transition",
         ChainErrorKind::StateNotLinked => "the policy state does not continue from the last batch",
         ChainErrorKind::WindowOutside => "the timestamp window is outside what I accept",
         ChainErrorKind::ProofInvalid => "the zero-knowledge proof does not verify",
@@ -258,6 +283,20 @@ pub fn print_statement(proof: &AppendProof) {
             policy.manifest_count,
             policy.entries_pending
         );
+        if let Some(index) = policy.transition_index {
+            println!(
+                "    policy switched at leaf {} to {}",
+                statement.tree_size_old + u64::from(index),
+                crate::hex(&policy.policy_id_after)
+            );
+        }
+        if let Some(pending) = policy.pending_policy_id {
+            println!(
+                "    announced    policy {} takes effect at {}",
+                crate::hex(&pending),
+                policy.pending_effective_time
+            );
+        }
     }
 }
 
@@ -324,6 +363,11 @@ impl EntrySigner {
         let mut leaves = open(vec![manifest]);
         leaves.extend(covered);
         leaves
+    }
+
+    /// Signs a governance message, such as a policy transition, as one admin.
+    pub fn sign_admin(&self, message: &[u8]) -> arbor_policy::transition::AdminSignature {
+        (self.public_key().id(), self.sign_bytes(message))
     }
 
     fn sign_bytes(&self, message: &[u8]) -> [u8; 64] {

@@ -95,4 +95,29 @@ pub enum Violation {
     OnboardingNotAdmin,
     /// An onboarding entry also carries postings.
     OnboardingWithPostings,
+    /// A policy transition, but the policy in force has no governance rule.
+    TransitionNotAllowed,
+    /// A transition leaf is malformed.
+    TransitionMalformed(DecodeError),
+    /// The transition starts from a policy other than the one in force.
+    TransitionPolicyMismatch,
+    /// The new policy is not canonical, or does not hash to `policy_id_new`.
+    TransitionPolicyInvalid,
+    /// The transition's time is outside the batch window.
+    TransitionTimeOutsideWindow,
+    /// The transition's time is not after the last timestamp (a replay).
+    TransitionNotAfterLast,
+    /// A transition while a signed manifest is open.
+    TransitionManifestOpen,
+    /// Fewer distinct admin signatures than the quorum.
+    TransitionQuorum,
+    /// A signature is from a key that is not a governance admin.
+    TransitionSignerNotAdmin,
+    /// An admin's signature does not verify.
+    TransitionSignatureInvalid,
+    /// The change loosens the policy and comes sooner than the delay allows,
+    /// or an activation comes before its effective time.
+    TransitionTooEarly,
+    /// An activation names no pending transition, or a different one.
+    TransitionNotPending,
 }

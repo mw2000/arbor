@@ -23,6 +23,13 @@
 //! breach of a teller's limits, and a payment to an account nobody onboarded;
 //! none can be proven.
 //!
+//! Then the policy evolves without a new chain. The teller's key leaks, and
+//! two of three board members revoke it at once, at a leaf of the log. They
+//! announce a new teller key and a $30,000 limit, which can take effect only
+//! an hour later, so the auditor sees it coming. After the hour the change is
+//! activated and the new teller moves $25,000. The auditor follows every
+//! switch and prints the policy history.
+//!
 //! # Run
 //!
 //! ```sh
@@ -35,9 +42,10 @@
 use arbor_examples::policy::{open, print_statement, setup, Auditor, EntrySigner, Operator};
 use arbor_policy::rules::controls::encode_onboarding;
 use arbor_policy::rules::ledger::{encode_postings, Posting, Side};
+use arbor_policy::transition::build_transition;
 use arbor_policy::{
-    ApprovalRule, CounterpartyRule, EntryBuilder, FieldKind, FieldRule, LedgerRule, LimitRule,
-    ManifestRule, Policy, SchemaRule, SignerRule, TimeRule, Window,
+    ApprovalRule, CounterpartyRule, EntryBuilder, FieldKind, FieldRule, GovernanceRule, LedgerRule,
+    LimitRule, ManifestRule, Policy, SchemaRule, SignerKey, SignerRule, TimeRule, Window,
 };
 
 const TAG_MEMO: u16 = 1;
@@ -65,7 +73,20 @@ const MALLORY: u64 = 6666;
 const DAY_START: u64 = 1_796_083_200;
 
 /// The treasury manager approves; compliance onboards accounts.
-fn policy(signers: &[&EntrySigner], treasury: &EntrySigner, compliance: &EntrySigner) -> Policy {
+/// Least time between the board announcing a loosening and its taking effect.
+const BOARD_DELAY: u64 = 3_600;
+
+struct Roles<'a> {
+    treasury: &'a EntrySigner,
+    compliance: &'a EntrySigner,
+    /// Two of three sign every policy change.
+    board: [&'a EntrySigner; 3],
+}
+
+fn bank_policy(signers: &[&EntrySigner], roles: &Roles, signer_limit: u64) -> Policy {
+    let (treasury, compliance) = (roles.treasury, roles.compliance);
+    let mut board: Vec<SignerKey> = roles.board.iter().map(|b| b.public_key()).collect();
+    board.sort_by_key(SignerKey::id);
     let ascii = |tag, max_len| FieldRule {
         tag,
         required: true,
@@ -113,13 +134,18 @@ fn policy(signers: &[&EntrySigner], treasury: &EntrySigner, compliance: &EntrySi
             approvers: vec![treasury.public_key().id()],
         }),
         limit: Some(LimitRule {
-            entry_max: SIGNER_LIMIT,
+            entry_max: signer_limit,
             period: 86_400,
-            period_max: SIGNER_LIMIT,
+            period_max: signer_limit,
         }),
         counterparty: Some(CounterpartyRule {
             onboarding_tag: TAG_ONBOARDING,
             admins: vec![compliance.public_key().id()],
+        }),
+        governance: Some(GovernanceRule {
+            admins: board,
+            quorum: 2,
+            delay: BOARD_DELAY,
         }),
     }
 }
@@ -167,7 +193,13 @@ fn main() {
     let teller = EntrySigner::ed25519_from_seed(2);
     let treasury = EntrySigner::ed25519_from_seed(3);
     let compliance = EntrySigner::ed25519_from_seed(4);
-    let policy = policy(&[&hsm, &teller], &treasury, &compliance);
+    let board = [20, 21, 22].map(EntrySigner::ed25519_from_seed);
+    let roles = Roles {
+        treasury: &treasury,
+        compliance: &compliance,
+        board: [&board[0], &board[1], &board[2]],
+    };
+    let policy = bank_policy(&[&hsm, &teller], &roles, SIGNER_LIMIT);
     let window = Window {
         not_before: DAY_START,
         not_after: DAY_START + 86_400 - 1,
@@ -362,8 +394,141 @@ fn main() {
         auditor.accept(&proof_one).unwrap_err()
     );
     println!();
-    println!("The auditor now knows every transaction in all three batches was signed by");
-    println!("an allowed key, balanced, left no customer account negative, had a second");
-    println!("approver above $10,000, stayed within each signer's limits, and paid only");
-    println!("onboarded accounts. It has seen no transaction, amount, or balance.");
+
+    println!("Batch 4: the teller's key leaks; two board members revoke it at once");
+    let revoked = bank_policy(&[&hsm], &roles, SIGNER_LIMIT);
+    let transition =
+        |seconds: u64, from: &Policy, to: &Policy, effective: u64, signers: &[&EntrySigner]| {
+            build_transition(
+                DAY_START + seconds,
+                &from.id(),
+                &to.encode(),
+                DAY_START + effective,
+                |message| signers.iter().map(|s| s.sign_admin(message)).collect(),
+            )
+        };
+    let revoke = transition(42_000, &policy, &revoked, 42_000, &[&board[0], &board[1]]);
+    let after_revoke = hsm.sign(&transfer(
+        42_100,
+        "TXN-00011",
+        "Supplies",
+        BOB,
+        VENDOR,
+        10_000,
+    ));
+    let proof_four = bank.prove_batch(&prove, vec![revoke, after_revoke], window);
+    print_statement(&proof_four);
+    auditor
+        .accept(&proof_four)
+        .expect("auditor accepts batch 4");
+    println!("  Auditor: accepted\n");
+
+    println!("Batch 5: the board announces a new teller key and a $30,000 limit, in one hour");
+    let teller_new = EntrySigner::ed25519_from_seed(5);
+    let rotated = bank_policy(&[&hsm, &teller_new], &roles, 3_000_000);
+    let announce = transition(
+        42_600,
+        &revoked,
+        &rotated,
+        42_600 + BOARD_DELAY,
+        &[&board[1], &board[2]],
+    );
+    let proof_five = bank.prove_batch(&prove, vec![announce], window);
+    print_statement(&proof_five);
+    auditor
+        .accept(&proof_five)
+        .expect("auditor accepts batch 5");
+    println!("  Auditor: accepted; the change is public before it takes effect\n");
+
+    println!("What the board cannot do:");
+    let wire = |seconds| {
+        let deposit = transfer(
+            seconds,
+            "TXN-00012",
+            "Wire deposit",
+            EXTERNAL,
+            ALICE,
+            2_500_000,
+        );
+        teller.sign(&treasury.approve(deposit, TAG_APPROVAL, &teller))
+    };
+    println!(
+        "  The leaked teller key, revoked:    {}",
+        bank.check(&[wire(42_700)], window).unwrap_err()
+    );
+    let rushed = bank_policy(&[&hsm, &teller_new], &roles, 3_100_000);
+    println!(
+        "  Raise a limit without the delay:   {}",
+        bank.check(
+            &[transition(
+                42_800,
+                &revoked,
+                &rushed,
+                42_800,
+                &[&board[0], &board[1]]
+            )],
+            window
+        )
+        .unwrap_err()
+    );
+    println!(
+        "  Change policy with one signature:  {}",
+        bank.check(
+            &[transition(
+                42_900,
+                &revoked,
+                &rushed,
+                42_900 + BOARD_DELAY,
+                &[&board[0]]
+            )],
+            window
+        )
+        .unwrap_err()
+    );
+    let activate = |seconds| transition(seconds, &revoked, &rotated, 42_600 + BOARD_DELAY, &[]);
+    println!(
+        "  Activate a second early:           {}",
+        bank.check(&[activate(42_600 + BOARD_DELAY - 1)], window)
+            .unwrap_err()
+    );
+    println!();
+
+    println!(
+        "Batch 6: the change takes effect; the new teller moves $25,000, approved by treasury"
+    );
+    let new_wire = {
+        let deposit = transfer(
+            46_300,
+            "TXN-00013",
+            "Wire deposit",
+            EXTERNAL,
+            ALICE,
+            2_500_000,
+        );
+        teller_new.sign(&treasury.approve(deposit, TAG_APPROVAL, &teller_new))
+    };
+    let proof_six = bank.prove_batch(
+        &prove,
+        vec![activate(42_600 + BOARD_DELAY), new_wire],
+        window,
+    );
+    print_statement(&proof_six);
+    auditor.accept(&proof_six).expect("auditor accepts batch 6");
+    println!("  Auditor: accepted\n");
+
+    println!("Policy history the auditor proved:");
+    println!("  leaf    0: {}", arbor_examples::hex(&policy.id().0));
+    for change in auditor.history() {
+        println!(
+            "  leaf {:>4}: {}",
+            change.leaf_index,
+            arbor_examples::hex(&change.to)
+        );
+    }
+    println!();
+    println!("The auditor now knows every transaction in all six batches was signed by a");
+    println!("key allowed at that leaf, balanced, left no customer account negative, had a");
+    println!("second approver above $10,000, stayed within each signer's limits, and paid");
+    println!("only onboarded accounts, and that every policy change was signed by the");
+    println!("board. It has seen no transaction, amount, or balance.");
 }

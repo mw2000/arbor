@@ -41,6 +41,7 @@ mod partial;
 mod policy;
 pub mod rules;
 mod state;
+pub mod transition;
 
 pub use balances::{Halt, PolicyState, StateError};
 pub use batch::{
@@ -53,13 +54,13 @@ pub use hash::{sha256, Hash};
 pub use manifest::{build_manifest, Manifest, MANIFEST_MAGIC};
 pub use partial::{open_for_batch, PartialState, TreeItem, PARTIAL_MAGIC};
 pub use policy::{
-    ApprovalRule, CounterpartyRule, FieldKind, FieldRule, LedgerRule, LimitRule, ManifestRule,
-    Policy, PolicyId, SchemaRule, SignerKey, SignerRule, TimeRule,
+    ApprovalRule, CounterpartyRule, FieldKind, FieldRule, GovernanceRule, LedgerRule, LimitRule,
+    ManifestRule, Policy, PolicyId, SchemaRule, SignerKey, SignerRule, TimeRule,
 };
 pub use rules::Violation;
 pub use state::{
-    OpenManifest, Salt, Spend, State, StateCommitment, ACCOUNT_FLAG_ONBOARDED, OPEN_ROLE_APPROVER,
-    OPEN_ROLE_SIGNER, STATE_MAGIC,
+    OpenManifest, PendingPolicy, Salt, Spend, State, StateCommitment, ACCOUNT_FLAG_ONBOARDED,
+    OPEN_ROLE_APPROVER, OPEN_ROLE_SIGNER, STATE_MAGIC,
 };
 
 /// Largest entry envelope, in bytes. Bounds guest memory per entry.
@@ -87,5 +88,12 @@ pub const STATE_SIGNERS_MAX: u32 = 1024;
 /// Most open manifests in the state: one per role (signer manifest, and the
 /// approval manifest reserved for later).
 pub const OPEN_MANIFESTS_MAX: u32 = 2;
+/// Most governance admins, and so most signatures on one policy transition.
+pub const GOVERNANCE_ADMINS_MAX: u32 = 16;
+/// Largest policy encoding a transition may carry.
+pub const POLICY_BYTES_MAX: u32 = 64 * 1024;
+/// Most policy transitions that take effect in one batch: the statement names
+/// the leaf of the switch, so the prover cuts a batch after each one.
+pub const BATCH_TRANSITIONS_MAX: u32 = 1;
 /// Most accounts one onboarding entry changes.
 pub const ONBOARDING_ACCOUNTS_MAX: u32 = 16;

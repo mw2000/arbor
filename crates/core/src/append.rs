@@ -25,7 +25,7 @@ use crate::Hash;
 /// verifier; version 3 adds [`LeafMode`] so the log itself stores only
 /// commitments; version 4 adds [`PolicyStatement::entries_pending`] for
 /// signed batch manifests.
-pub const APPEND_STATEMENT_VERSION: u32 = 5;
+pub const APPEND_STATEMENT_VERSION: u32 = 6;
 
 /// What the log's leaves are. Public: auditors and receipt holders need it to
 /// interpret the tree.
@@ -150,6 +150,17 @@ pub struct PolicyStatement {
     /// Manifest leaves among the `entry_count` leaves, at most `entry_count`.
     /// The batch logged `entry_count - manifest_count` entries.
     pub manifest_count: u32,
+    /// The policy in force after the batch. Equals `policy_id` unless a
+    /// signed policy transition in the batch switched it.
+    pub policy_id_after: Hash,
+    /// The leaf, counted from the batch's first, where the policy switched.
+    /// `None` when it did not; always `Some` when `policy_id_after` differs.
+    pub transition_index: Option<u32>,
+    /// A policy change governance announced but not yet in force, public so
+    /// auditors see it during its delay; `pending_effective_time` is 0 when
+    /// there is none.
+    pub pending_policy_id: Option<Hash>,
+    pub pending_effective_time: u64,
     /// Entries accepted under a signed manifest that is still open after the
     /// batch: their signer signed a digest the guest has not yet checked, so
     /// they are not yet proven signed. Verifiers must not treat a head with
@@ -505,6 +516,10 @@ mod tests {
             window_not_after: _,
             entry_count: _,
             manifest_count: _,
+            policy_id_after: _,
+            transition_index: _,
+            pending_policy_id: _,
+            pending_effective_time: _,
             entries_pending: _,
         } = PolicyStatement {
             policy_id: [0; 32],
@@ -514,6 +529,10 @@ mod tests {
             window_not_after: 0,
             entry_count: 0,
             manifest_count: 0,
+            policy_id_after: [0; 32],
+            transition_index: None,
+            pending_policy_id: None,
+            pending_effective_time: 0,
             entries_pending: 0,
         };
 

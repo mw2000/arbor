@@ -23,6 +23,10 @@
 //!   opens               open_count x { role u8, policy_id 32, signer 32, time u64,
 //!                       count u16, covered u16, digest 32, link 32 }, roles strictly
 //!                       increasing, 1 <= count <= MANIFEST_ENTRIES_MAX, covered < count
+//!   has_pending         bool
+//!   pending             { policy_id 32, effective_time u64 }, all zeros when
+//!                       has_pending is false: a policy transition the
+//!                       governance admins announced, not yet in force
 //! accounts (full encoding only, after the meta):
 //!   account_count x { account u64, balance i64, flags u8 }, accounts strictly
 //!   increasing, balance != 0 || flags != 0, flags only bit 0 (onboarded)
@@ -116,6 +120,14 @@ pub struct OpenManifest {
     pub link: Hash,
 }
 
+/// A policy transition the governance admins signed with a delay: it takes
+/// effect at a transition leaf timestamped at or after `effective_time`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PendingPolicy {
+    pub policy_id: Hash,
+    pub effective_time: u64,
+}
+
 /// A signer's spending in its current limit window. The default means none.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Spend {
@@ -140,6 +152,8 @@ pub struct State {
     /// The signer manifest whose entries are still arriving: the
     /// [`OPEN_ROLE_SIGNER`] slot.
     pub open: Option<OpenManifest>,
+    /// The announced policy transition, if any.
+    pub pending: Option<PendingPolicy>,
 }
 
 impl State {
@@ -361,6 +375,7 @@ impl State {
             seqs: self.seqs.clone(),
             spends: self.spends.clone(),
             open: self.open,
+            pending: self.pending,
         }
     }
 
@@ -380,7 +395,7 @@ impl State {
         assert!(account_count <= STATE_ACCOUNTS_MAX as usize);
         let signers = self.signer_records();
         let mut out = Vec::with_capacity(
-            8 + 9 + 8 + 2 + signers.len() * SIGNER_RECORD_BYTES + 1 + OPEN_RECORD_BYTES,
+            8 + 9 + 8 + 2 + signers.len() * SIGNER_RECORD_BYTES + 1 + OPEN_RECORD_BYTES + 41,
         );
         out.extend_from_slice(&STATE_MAGIC);
         put_u8(&mut out, u8::from(self.last_timestamp.is_some()));
@@ -410,6 +425,13 @@ impl State {
             out.extend_from_slice(&open.digest);
             out.extend_from_slice(&open.link);
         }
+        put_u8(&mut out, u8::from(self.pending.is_some()));
+        let pending = self.pending.unwrap_or(PendingPolicy {
+            policy_id: [0; 32],
+            effective_time: 0,
+        });
+        out.extend_from_slice(&pending.policy_id);
+        put_u64(&mut out, pending.effective_time);
         out
     }
 
@@ -485,6 +507,16 @@ pub(crate) fn decode_meta(reader: &mut Reader<'_>) -> Result<(State, u32, u32), 
     };
     decode_signers(reader, &mut state)?;
     state.open = decode_open(reader)?;
+    let has_pending = reader.bool()?;
+    let pending = PendingPolicy {
+        policy_id: reader.array()?,
+        effective_time: reader.u64()?,
+    };
+    let zero = pending.policy_id == [0; 32] && pending.effective_time == 0;
+    if !has_pending && !zero {
+        return Err(DecodeError::NotCanonical);
+    }
+    state.pending = has_pending.then_some(pending);
     Ok((state, account_count, counterparty_count))
 }
 
@@ -602,7 +634,8 @@ mod tests {
     const SIGNER_BYTES: usize = 32 + 8 + 8 + 8 + 8;
     const OPEN_COUNT_AT: usize = SIGNERS_AT + 2 * SIGNER_BYTES;
     const MANIFEST_COUNT_AT: usize = OPEN_COUNT_AT + 1 + 1 + 32 + 32 + 8;
-    const ACCOUNTS_AT: usize = OPEN_COUNT_AT + 1 + 1 + 32 + 32 + 8 + 2 + 2 + 32 + 32;
+    const PENDING_AT: usize = OPEN_COUNT_AT + 1 + 1 + 32 + 32 + 8 + 2 + 2 + 32 + 32;
+    const ACCOUNTS_AT: usize = PENDING_AT + 1 + 32 + 8;
 
     /// Accounts 3 (balance -2, onboarded), 9 (balance 5), 12 (onboarded
     /// only); signers [3; 32] (spending only) and [9; 32] (seq only); an
@@ -710,6 +743,25 @@ mod tests {
         assert_eq!(mutated(ACCOUNTS_AT + 16, &[3]), Err(NotCanonical));
         assert_eq!(mutated(ACCOUNTS_AT + 2 * 17 + 16, &[0]), Err(NotCanonical));
         assert_eq!(mutated(ACCOUNTS_AT, &[10]), Err(NotCanonical));
+        // A pending policy hidden behind has_pending = false, in either field.
+        assert_eq!(mutated(PENDING_AT + 1, &[1]), Err(NotCanonical));
+        assert_eq!(mutated(PENDING_AT + 1 + 32, &[1]), Err(NotCanonical));
+        assert_eq!(mutated(PENDING_AT, &[2]), Err(BadTag));
+    }
+
+    #[test]
+    fn pending_policy_round_trips_and_changes_the_commitment() {
+        let mut state = sample();
+        let before = state.commit(&[1; 32]);
+        state.pending = Some(PendingPolicy {
+            policy_id: [7; 32],
+            effective_time: 1_000,
+        });
+        assert_eq!(State::decode(&state.encode()).unwrap(), state);
+        assert_ne!(state.commit(&[1; 32]), before);
+        let mut later = state.clone();
+        later.pending.as_mut().unwrap().effective_time += 1;
+        assert_ne!(later.commit(&[1; 32]), state.commit(&[1; 32]));
     }
 
     #[test]
@@ -769,7 +821,7 @@ mod tests {
     #[test]
     fn genesis_is_recomputable_from_the_layout() {
         let mut meta = b"arbor/v2".to_vec();
-        meta.extend_from_slice(&[0; 1 + 8 + 4 + 4 + 2 + 1]);
+        meta.extend_from_slice(&[0; 1 + 8 + 4 + 4 + 2 + 1 + 1 + 32 + 8]);
         assert_eq!(State::default().encode_meta(), meta);
         assert_eq!(State::default().accounts_root(), ACCOUNTS_ROOT_EMPTY);
         let expected = sha256(&[b"arbor/state/v2", &[0; 32], &sha256(&[&meta]), &[0; 32]]);

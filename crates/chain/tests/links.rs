@@ -369,3 +369,109 @@ fn plan_reports_violations_by_batch_index_across_chunk_boundaries() {
         Err(PlanError::ChunkSize)
     ));
 }
+
+#[test]
+fn policy_switches_only_at_a_proven_transition() {
+    // Catches: a chain accepting a new policy_id without a transition leaf,
+    // a planner that keeps checking under the old policy after a switch, and
+    // a history that reports the switch at the wrong leaf.
+    use arbor_chain::policy_changes;
+    use arbor_policy::transition::build_transition;
+    use arbor_policy::GovernanceRule;
+
+    let keys = [1u8, 2].map(|s| SigningKey::from_bytes(&[s; 32]));
+    let admin = SigningKey::from_bytes(&[9; 32]);
+    let governed = |signers: &[&SigningKey]| Policy {
+        signer: Some(SignerRule::new(
+            signers
+                .iter()
+                .map(|k| SignerKey::Ed25519(k.verifying_key().to_bytes()))
+                .collect(),
+        )),
+        governance: Some(GovernanceRule {
+            admins: vec![SignerKey::Ed25519(admin.verifying_key().to_bytes())],
+            quorum: 1,
+            delay: 1_000,
+        }),
+        ..policy(&keys[0])
+    };
+    let old = governed(&[&keys[0], &keys[1]]);
+    let new = governed(&[&keys[0]]);
+
+    // Entries 100..=102 by key 1, the revocation at 103, then 104..=105 by key 0.
+    let mut raw = raw_entries(&keys[1], 3);
+    raw.push(build_transition(103, &old.id(), &new.encode(), 103, |m| {
+        vec![(admin.verifying_key().to_bytes(), admin.sign(m).to_bytes())]
+    }));
+    raw.extend(raw_entries(&keys[0], 6).into_iter().skip(4));
+    let plan = plan_chunks(
+        &CompactRange::new(),
+        Some(carry(&old)),
+        &committed(raw.clone()),
+        5,
+        salts(),
+    )
+    .unwrap();
+    // Cut after the transition: 4 leaves, then 2.
+    let sizes: Vec<usize> = plan.witnesses.iter().map(|w| w.entries_new.len()).collect();
+    assert_eq!(sizes, [4, 2]);
+    assert_eq!(
+        plan.policy_after.as_ref().unwrap().policy_bytes,
+        new.encode()
+    );
+    let chain = statements(&plan);
+    let first = chain[0].policy.unwrap();
+    assert_eq!(
+        (first.policy_id, first.policy_id_after),
+        (old.id().0, new.id().0)
+    );
+    assert_eq!(first.transition_index, Some(3));
+    assert_eq!(chain[1].policy.unwrap().policy_id, new.id().0);
+
+    let required = rules(Some(requirement(&old)));
+    let head = check_links(&ChainHead::genesis(), &required, &chain).unwrap();
+    assert_eq!(head.policy_id, Some(new.id().0));
+    let changes = policy_changes(&chain);
+    assert_eq!(changes.len(), 1);
+    assert_eq!(changes[0].leaf_index, 3);
+    assert_eq!((changes[0].from, changes[0].to), (old.id().0, new.id().0));
+
+    // Key 1 is refused after the revocation, at its batch-wide index.
+    let mut late = raw.clone();
+    late[4] = raw_entries(&keys[1], 5).remove(4);
+    let error = plan_chunks(
+        &CompactRange::new(),
+        Some(carry(&old)),
+        &committed(late),
+        5,
+        salts(),
+    )
+    .err()
+    .unwrap();
+    assert_eq!(
+        error,
+        PlanError::Policy {
+            index: 4,
+            rejection: Rejection::Entry {
+                index: 0,
+                violation: Violation::SignerNotAllowed
+            }
+        }
+    );
+
+    // A switch claimed without a transition leaf.
+    let mut forged = chain.clone();
+    forged[0].policy.as_mut().unwrap().transition_index = None;
+    let e = check_links(&ChainHead::genesis(), &required, &forged).unwrap_err();
+    assert_eq!((e.index, e.kind), (0, ChainErrorKind::PolicyTransition));
+    // A transition index outside the batch.
+    let mut outside = chain.clone();
+    outside[0].policy.as_mut().unwrap().transition_index = Some(4);
+    let e = check_links(&ChainHead::genesis(), &required, &outside).unwrap_err();
+    assert_eq!(e.kind, ChainErrorKind::PolicyTransition);
+    // The next proof still claiming the old policy.
+    let mut stale = chain.clone();
+    stale[1].policy.as_mut().unwrap().policy_id = old.id().0;
+    let e = check_links(&ChainHead::genesis(), &required, &stale).unwrap_err();
+    assert_eq!((e.index, e.kind), (1, ChainErrorKind::PolicyMismatch));
+}
