@@ -79,10 +79,31 @@ scheme. At Jolt `18bfa50`, P-256 measured 286,364 cycles. Jolt later fixed a sou
 fake-GLV check (one combined 4-scalar check let a prover cancel terms across the two scalar
 multiplications), and the sound version costs about 57% more. Only the sound number counts.
 
+### Signature schemes compared
+
+Cycles for one verification of a 190-byte message, inside the guest at Jolt `00df7b6`
+(`crates/policy-guest/tests/signatures.rs`). The guest accepts and rejects exactly what
+`ed25519-dalek`, `p256`, and `k256` do on the same valid and tampered signatures.
+
+| Scheme | Cycles | Entries per 2^24 proof under a full policy (estimated) |
+| --- | ---: | ---: |
+| secp256k1 ECDSA (Jolt `ecdsa_verify`, GLV) | 183,397 | about 80 |
+| BIP-340 Schnorr on secp256k1 (prototype on Jolt's inlines) | 188,318 | about 79 |
+| ECDSA P-256 (the signer rule) | 453,227 | 35 (measured) |
+| Ed25519 (the signer rule, software) | 787,904 | 21 (measured) |
+
+secp256k1 is 2.5 times cheaper than P-256 because its endomorphism (GLV) halves the scalar
+multiplications, where P-256 relies on prover-supplied fake-GLV advice that the guest must
+check. P-256 stays the default because HSMs, cloud KMSs, and passkeys sign with it. A
+secp256k1 signer rule would suit wallets and Bitcoin or Ethereum signers. The BIP-340 code is
+a measurement prototype in `policy-guest`, not a rule: it takes the key's full point (x and
+even y) so the guest needs no square root.
+
 Reproduce the measurements (needs the `jolt` CLI):
 
 ```sh
 cargo test --release -p arbor-policy-guest --test cycles -- --ignored --nocapture --test-threads 1
+cargo test --release -p arbor-policy-guest --test signatures -- --ignored --nocapture
 ```
 
 The same command also runs a differential check: the guest must accept and reject the same

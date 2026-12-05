@@ -14,12 +14,18 @@ jolt = { workspace = true }
 arbor-core = { path = "../core", default-features = false }
 arbor-policy = { path = "../policy", default-features = false }
 serde = { version = "1", default-features = false, features = ["derive", "alloc"] }
+ed25519-dalek = { version = "2.1", default-features = false }
+
+[target.'cfg(any(target_arch = "riscv32", target_arch = "riscv64"))'.dependencies]
+jolt-inlines-secp256k1 = { git = "https://github.com/a16z/jolt", rev = "00df7b6712cb5a79ecbdb4fb4c52ae9f4b050b8d" }
 
 [dev-dependencies]
 jolt = { workspace = true, features = ["host"] }
 jolt-inlines-sha2 = { workspace = true, features = ["host"] }
 jolt-inlines-p256 = { git = "https://github.com/a16z/jolt", rev = "00df7b6712cb5a79ecbdb4fb4c52ae9f4b050b8d", features = ["host"] }
 ed25519-dalek = { version = "2.1", default-features = false, features = ["fast"] }
+jolt-inlines-secp256k1 = { git = "https://github.com/a16z/jolt", rev = "00df7b6712cb5a79ecbdb4fb4c52ae9f4b050b8d", features = ["host"] }
+k256 = { version = "0.13", default-features = false, features = ["ecdsa", "schnorr"] }
 p256 = { version = "0.13", default-features = false, features = ["ecdsa"] }
 tracing = "0.1"
 tracing-subscriber = "0.3"

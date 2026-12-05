@@ -10,6 +10,8 @@
 
 extern crate alloc;
 
+pub mod signatures;
+
 use alloc::vec::Vec;
 use arbor_core::{CompactRange, Hash};
 use arbor_policy::{check_batch_metered, Meter, Salt, State, Statement, Window};
@@ -90,4 +92,24 @@ fn append_with_policy(input: PolicyAppendInput) -> PolicyAppendOutput {
         new_size: compact.size(),
         policy,
     }
+}
+
+/// Verifies each signature with a cycle marker around it, for comparing schemes.
+#[jolt::provable(
+    max_input_size = 65536,
+    max_output_size = 4096,
+    stack_size = 262144,
+    heap_size = 1048576,
+    max_trace_length = 16777216
+)]
+fn verify_signatures(cases: Vec<signatures::SignatureCase>) -> Vec<bool> {
+    let mut results = Vec::with_capacity(cases.len());
+    for case in &cases {
+        let label = case.scheme.label();
+        jolt::start_cycle_tracking(label);
+        let valid = signatures::verify(case);
+        jolt::end_cycle_tracking(label);
+        results.push(valid);
+    }
+    results
 }

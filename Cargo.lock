@@ -501,8 +501,10 @@ dependencies = [
  "arbor-policy",
  "ed25519-dalek",
  "jolt-inlines-p256",
+ "jolt-inlines-secp256k1",
  "jolt-inlines-sha2",
  "jolt-sdk",
+ "k256",
  "p256",
  "serde",
  "tracing",
@@ -754,6 +756,16 @@ dependencies = [
  "educe",
  "fnv",
  "hashbrown 0.15.5",
+]
+
+[[package]]
+name = "ark-secp256k1"
+version = "0.5.0"
+source = "git+https://github.com/a16z/arkworks-algebra?branch=dev%2Ftwist-shout#b8f0f5129501c42c8a934f4832746d335c8f8ca1"
+dependencies = [
+ "ark-ec",
+ "ark-ff",
+ "ark-std",
 ]
 
 [[package]]
@@ -2463,6 +2475,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "jolt-inlines-secp256k1"
+version = "0.1.0"
+source = "git+https://github.com/a16z/jolt?rev=00df7b6712cb5a79ecbdb4fb4c52ae9f4b050b8d#00df7b6712cb5a79ecbdb4fb4c52ae9f4b050b8d"
+dependencies = [
+ "ark-ff",
+ "ark-secp256k1",
+ "jolt-inlines-sdk",
+ "num-bigint",
+ "num-integer",
+ "serde",
+]
+
+[[package]]
 name = "jolt-inlines-sha2"
 version = "0.1.0"
 source = "git+https://github.com/a16z/jolt?rev=00df7b6712cb5a79ecbdb4fb4c52ae9f4b050b8d#00df7b6712cb5a79ecbdb4fb4c52ae9f4b050b8d"
@@ -2849,6 +2874,19 @@ dependencies = [
  "futures-util",
  "once_cell",
  "wasm-bindgen",
+]
+
+[[package]]
+name = "k256"
+version = "0.13.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f6e3919bbaa2945715f0bb6d3934a173d1e9a59ac23767fbaaef277265a7411b"
+dependencies = [
+ "cfg-if",
+ "ecdsa",
+ "elliptic-curve",
+ "sha2",
+ "signature",
 ]
 
 [[package]]

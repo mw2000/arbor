@@ -16,8 +16,9 @@ extern crate jolt_inlines_p256;
 extern crate jolt_inlines_sha2;
 
 use std::collections::BTreeMap;
-use std::io::Write;
-use std::sync::{Arc, Mutex};
+
+mod common;
+use common::{marker_totals, Captured};
 
 use arbor_core::CompactRange;
 use arbor_policy::rules::ledger::{encode_postings, Posting, Side};
@@ -35,41 +36,6 @@ const ISSUER: u64 = 0;
 const TAG_MEMO: u16 = 1;
 const TAG_REFERENCE: u16 = 2;
 const TAG_POSTINGS: u16 = 3;
-
-#[derive(Clone, Default)]
-struct Captured(Arc<Mutex<Vec<u8>>>);
-
-impl Write for Captured {
-    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-        self.0.lock().unwrap().extend_from_slice(bytes);
-        Ok(bytes.len())
-    }
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
-    }
-}
-
-/// Sums "<label>: ... = N total cycles" tracer lines by label.
-fn marker_totals(log: &str) -> BTreeMap<String, u64> {
-    let mut totals = BTreeMap::new();
-    for line in log.lines() {
-        let Some(start) = line.find('"') else {
-            continue;
-        };
-        let rest = &line[start + 1..];
-        let Some(end) = rest.find('"') else { continue };
-        // Newer tracers append structured fields after the message.
-        let Some(total) = rest
-            .split_once(" total cycles")
-            .and_then(|(head, _)| head.rsplit_once(" = "))
-            .map(|(_, total)| total)
-        else {
-            continue;
-        };
-        *totals.entry(rest[..end].to_string()).or_insert(0) += total.trim().parse::<u64>().unwrap();
-    }
-    totals
-}
 
 struct Keys {
     ed25519: ed25519_dalek::SigningKey,
