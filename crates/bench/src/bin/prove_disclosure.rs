@@ -52,6 +52,7 @@ fn main() {
 
     let started = Instant::now();
     let mut program = arbor_disclosure::compile_prove_disclosure(TARGET_DIR);
+    arbor_verify::dory_setup::install_pinned().unwrap();
     let shared = arbor_disclosure::preprocess_shared_prove_disclosure(&mut program).unwrap();
     let prover_preprocessing = arbor_disclosure::preprocess_prover_prove_disclosure(shared);
     let verifier = DisclosureVerifier::from_preprocessing(

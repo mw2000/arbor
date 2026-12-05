@@ -118,6 +118,8 @@ fn build_prover<S>(mut program: S) -> Result<(ProveFn, Verifier), String>
 where
     S: jolt_sdk::host::JoltProgramSource + Send + Sync + 'static,
 {
+    // Deterministic, public Dory setup; never a random per-machine one.
+    arbor_verify::dory_setup::install_pinned().map_err(|e| e.to_string())?;
     let shared = guest::preprocess_shared_prove_append(&mut program)
         .map_err(|e| format!("guest preprocessing failed: {e}"))?;
     let prover = guest::preprocess_prover_prove_append(shared);

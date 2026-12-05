@@ -34,8 +34,27 @@ pub use arbor_core::{AppendProof, AppendStatement, APPEND_STATEMENT_VERSION};
 pub use disclosure::{link_balance, link_range, DisclosureVerifier, LinkError};
 
 mod disclosure;
+pub mod dory_setup;
 
 use jolt_sdk::{JoltVerifierPreprocessing, RV64IMACProof};
+
+/// SHA-256 of the append guest's verifier key (`Verifier::key_id`), derived
+/// from the guest ELF and the deterministic Dory setup ([`dory_setup`]).
+/// Anyone with this source tree, the pinned toolchain, and the jolt CLI
+/// regenerates it; nobody needs a key file from the operator. Changes with
+/// every change to guest code: update it in the same commit
+/// (`cargo test --release -p arbor-verify --test reproducible_keys -- --ignored` prints the new value).
+pub const APPEND_VERIFIER_KEY_ID: &str =
+    "11a25257249ed3f45ec21081965e714d709d84aaa50ce34cd1904c339aa76c6e";
+/// SHA-256 of the disclosure guest's verifier key.
+pub const DISCLOSURE_VERIFIER_KEY_ID: &str =
+    "bc4b6763f97e97d41e906a4abacf8af883d5bcf2665b74c6c32cf52a1b525f8d";
+/// SHA-256 of the append guest ELF (`arbor-guest`, function `prove_append`).
+pub const APPEND_GUEST_ELF_SHA256: &str =
+    "6d4792fb99e34ec7c4fbe84fb092840ff5f88317184653a736de0776a2612984";
+/// SHA-256 of the disclosure guest ELF (`arbor-disclosure`, `prove_disclosure`).
+pub const DISCLOSURE_GUEST_ELF_SHA256: &str =
+    "4ba87c34cff678c2b09c9abdf0b1f4143d9ebce31d0983bdef78ea7a97531608";
 
 /// Largest serialized Jolt proof the verifier will decode. ZK append proofs
 /// are a few hundred KiB; this bounds allocation on untrusted input.
@@ -66,11 +85,27 @@ pub enum VerifyError {
 
     #[error("Jolt verifier setup failed: {0}")]
     Setup(String),
+
+    #[error("Dory setup: {0}")]
+    DorySetup(#[from] dory_setup::SetupError),
+
+    #[error("verifier key {actual} is not the pinned {expected}")]
+    KeyNotPinned { actual: String, expected: String },
 }
 
 type VerifyFn = dyn Fn(AppendStatement, bool, RV64IMACProof) -> Result<(), jolt_sdk::jolt_verifier::VerifierError>
     + Send
     + Sync;
+
+pub(crate) fn check_key_id(actual: String, expected: &str) -> Result<(), VerifyError> {
+    if actual != expected {
+        return Err(VerifyError::KeyNotPinned {
+            actual,
+            expected: expected.to_string(),
+        });
+    }
+    Ok(())
+}
 
 /// Decodes a serialized Jolt proof from untrusted bytes and refuses any
 /// proof made without zero knowledge.
@@ -104,6 +139,7 @@ impl Verifier {
     /// Compile the guest and derive the verifier key. Needs the `jolt` CLI
     /// and is slow; auditors should use [`Verifier::from_key_bytes`].
     pub fn new(target_dir: &str) -> Result<Self, VerifyError> {
+        dory_setup::install_pinned()?;
         tracing::info!("compiling guest program...");
         let mut program = guest::compile_prove_append(target_dir);
         let shared = guest::preprocess_shared_prove_append(&mut program)
@@ -142,8 +178,13 @@ impl Verifier {
     /// SHA-256 of [`Verifier::key_bytes`], hex encoded.
     pub fn key_id(&self) -> Result<String, VerifyError> {
         use sha2::{Digest, Sha256};
-        let digest = Sha256::digest(self.key_bytes()?);
-        Ok(digest.iter().map(|b| format!("{b:02x}")).collect())
+        Ok(dory_setup::hex(&Sha256::digest(self.key_bytes()?)))
+    }
+
+    /// Fails unless this key is [`APPEND_VERIFIER_KEY_ID`]: the key anyone
+    /// regenerates from this source tree and the public Dory seed.
+    pub fn check_pinned(&self) -> Result<(), VerifyError> {
+        check_key_id(self.key_id()?, APPEND_VERIFIER_KEY_ID)
     }
 
     /// Verify an append proof against its public statement only.

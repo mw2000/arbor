@@ -98,8 +98,9 @@ that breaks the policy never gets a proof:
 error: the batch breaks the policy: Entry { index: 0, violation: Overdraft { account: 1001 } }
 ```
 
-**3. Audit.** The auditor needs the verifier key, which the operator
-publishes once, and the proof files:
+**3. Audit.** The auditor regenerates the verifier key from this source
+tree; `arbor setup` fails unless it matches the key ID pinned in the repo
+(no trusted setup: [details](docs/privacy.md#no-trusted-setup)). Then:
 
 ```sh
 arbor setup --verifier-key-out arbor-verifier.key
@@ -195,7 +196,7 @@ entry was read, which a zero count needs to prove absence. See
 ```text
 Arbor audit report
 ==================
-Verifier key   36621f64d83b75837df5309033a5ddf9a97beba8a2205cdf012e2899b8aeb000
+Verifier key   11a25257249ed3f45ec21081965e714d709d84aaa50ce34cd1904c339aa76c6e
 Policy         b119cf013ae3ed4468f66428ede3d884f4d43f42b5a3339d903f930ae1266bcb
 Trusted start  size 0, root e3b0c442…7852b855  [genesis (empty log, genesis policy state)]
 

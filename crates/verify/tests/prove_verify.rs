@@ -117,6 +117,7 @@ fn fixture() -> &'static Fixture {
     static FIXTURE: OnceLock<Fixture> = OnceLock::new();
     FIXTURE.get_or_init(|| {
         let mut program = guest::compile_prove_append(TARGET_DIR);
+        arbor_verify::dory_setup::install_pinned().unwrap();
         let shared = guest::preprocess_shared_prove_append(&mut program).unwrap();
         let prover_preprocessing = guest::preprocess_prover_prove_append(shared);
         let verifier = Verifier::from_preprocessing(

@@ -91,10 +91,72 @@ leaf: give it only to that entry's owner.
 - Batch size and timing are public.
 - The prover is not constant-time (Jolt's own caveat); run it on hardware the
   operator controls.
-- The verifier key commits to the guest program, including its policy code.
-  Publish `Verifier::key_id()` so auditors check the right program.
+- The verifier key commits to the guest program, including its policy code,
+  and to the Dory setup. Both are reproducible from public data; see
+  [No trusted setup](#no-trusted-setup).
 - Older formats do not parse: statement version 1 carried entries in plain
   text, and version 2 had no `leaf_mode`.
+
+## No trusted setup
+
+Jolt commits to polynomials with Dory, whose public parameters are lists of
+elliptic-curve generators. Dory is sound only if nobody knows a discrete-log
+relation between them. At the pinned Jolt rev (`dory-pcs` 0.5.0) the
+generators come from the OS RNG on each machine's first run and are cached in
+`~/.cache/dory/dory_N.urs`. An honest run learns no relations, but nobody can
+check how a cached file or a verifier key was made, and an operator that wrote
+generators with known logs could forge append and disclosure proofs. Before
+this fix, auditors had to take the verifier key from the operator.
+
+Arbor now derives every generator from a public seed
+(`arbor_verify::dory_setup`):
+
+- Each generator is the first hashed x-coordinate on the curve:
+  `x = SHA-256(…seed…) ‖ SHA-256(…) mod q` with seed
+  `"arbor/dory/v1" ‖ max_log_n ‖ label ‖ index ‖ attempt ‖ coordinate`, the
+  y sign from another hash, then cofactor clearing. Nobody knows a discrete
+  log between two such points.
+- RFC 9380 hash-to-curve would be preferable, but `ark-bn254` at our arkworks
+  rev implements neither its SWU nor its WB map configuration for BN254, so
+  we use try-and-increment over SHA-256, which needs only field reduction and
+  square roots. It is not constant time, which does not matter for public
+  generators.
+- No RNG stream is involved, so the derivation does not depend on `rand` or
+  ChaCha versions. A known-answer test pins the first generators byte for
+  byte (its G1 values were checked against an independent Python
+  derivation), `DORY_URS_PINS` pins the SHA-256 of each whole `dory_N.urs`
+  (sizes 28 and 34, the two the guests use), and Cargo.lock pins every crate.
+  A dependency change that moves any generator fails CI. Changing the
+  derivation means a new domain (`arbor/dory/v2`) and new pins, on purpose.
+- `dory_setup::install_pinned()` writes the files before any preprocessing
+  and replaces any other file there (tested with a planted random setup).
+  Every prover and verifier path calls it: the service, the CLI, examples,
+  tests, and benchmarks.
+
+The guest ELFs also rebuild byte for byte (checked from a fresh target
+directory and from a copy of the checkout at another path) with the pinned
+Rust toolchain and jolt CLI, so the verifier keys are reproducible end to
+end. The repo pins all four values in `arbor-verify`:
+
+| Pin | Value |
+| --- | --- |
+| `APPEND_GUEST_ELF_SHA256` | `6d4792fb99e34ec7c4fbe84fb092840ff5f88317184653a736de0776a2612984` |
+| `APPEND_VERIFIER_KEY_ID` | `11a25257249ed3f45ec21081965e714d709d84aaa50ce34cd1904c339aa76c6e` |
+| `DISCLOSURE_GUEST_ELF_SHA256` | `4ba87c34cff678c2b09c9abdf0b1f4143d9ebce31d0983bdef78ea7a97531608` |
+| `DISCLOSURE_VERIFIER_KEY_ID` | `bc4b6763f97e97d41e906a4abacf8af883d5bcf2665b74c6c32cf52a1b525f8d` |
+
+The CI job "Verifier keys reproduce from public data" deletes the Dory cache,
+rebuilds both guests in an empty directory, and compares all four.
+`arbor setup` refuses to write a key unless the ELF and the key match the
+pins. An auditor therefore regenerates the key themselves (`arbor setup`, or
+`Verifier::new`) or checks `Verifier::check_pinned` on a key they were
+given; they never need to trust a key file from the operator. Every change
+to guest code changes the pins, in the same commit.
+
+What is still trusted: SHA-256, the BN254 discrete-log assumption, Jolt's
+soundness, and the toolchain that builds the guest. The draft upstream issue
+in [`docs/upstream-jolt-dory-setup.md`](upstream-jolt-dory-setup.md) asks
+Jolt for a seeded setup so this need not live in Arbor.
 
 ## Private disclosures
 

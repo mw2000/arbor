@@ -541,7 +541,18 @@ fn setup(args: &SetupArgs) -> Result<(), String> {
             std::fs::write(dir.join("guest-advice.elf"), advice).map_err(|e| e.to_string())?;
         }
     }
+    let elf_sha256 =
+        arbor_verify::dory_setup::hex(&<sha2::Sha256 as sha2::Digest>::digest(&guest.elf));
+    if elf_sha256 != arbor_verify::APPEND_GUEST_ELF_SHA256 {
+        return Err(format!(
+            "guest ELF {elf_sha256} is not the pinned {}; build it from this release with the pinned toolchain and jolt CLI",
+            arbor_verify::APPEND_GUEST_ELF_SHA256
+        ));
+    }
     let (_, verifier) = prove::setup_prover(guest)?;
+    // The key must be the one anyone regenerates from this source and the
+    // public Dory seed; never ship a key that only this machine produces.
+    verifier.check_pinned().map_err(|e| e.to_string())?;
     let bytes = verifier.key_bytes().map_err(|e| e.to_string())?;
     std::fs::write(&args.verifier_key_out, bytes).map_err(|e| e.to_string())?;
     println!("{}", verifier.key_id().map_err(|e| e.to_string())?);

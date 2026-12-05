@@ -55,6 +55,7 @@ pub fn load_program(dir: Option<&Path>) -> Result<GuestElf, String> {
 /// Preprocess the disclosure program into a prover and its verifier.
 pub fn setup_prover(mut program: GuestElf) -> Result<(ProveFn, DisclosureVerifier), String> {
     let started = Instant::now();
+    arbor_verify::dory_setup::install_pinned().map_err(|e| e.to_string())?;
     let shared = arbor_disclosure::preprocess_shared_prove_disclosure(&mut program)
         .map_err(|e| format!("disclosure preprocessing failed: {e}"))?;
     let prover = arbor_disclosure::preprocess_prover_prove_disclosure(shared);

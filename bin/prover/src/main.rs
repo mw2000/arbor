@@ -52,6 +52,8 @@ fn build<S>(mut program: S) -> Result<JoltProver, Box<dyn std::error::Error>>
 where
     S: jolt_sdk::host::JoltProgramSource + Send + Sync + 'static,
 {
+    // Deterministic, public Dory setup; never a random per-machine one.
+    arbor_verify::dory_setup::install_pinned()?;
     let shared = guest::preprocess_shared_prove_append(&mut program)
         .map_err(|e| format!("shared preprocessing failed: {e}"))?;
     let prover_pp = guest::preprocess_prover_prove_append(shared);

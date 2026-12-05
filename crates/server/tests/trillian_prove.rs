@@ -45,6 +45,7 @@ async fn trillian_prove_and_verify() {
     let mut program = guest::compile_prove_append(target_dir);
 
     println!("preprocessing...");
+    arbor_verify::dory_setup::install_pinned().unwrap();
     let shared = guest::preprocess_shared_prove_append(&mut program).unwrap();
     let prover_pp = guest::preprocess_prover_prove_append(shared);
     let verifier = arbor_verify::Verifier::from_preprocessing(

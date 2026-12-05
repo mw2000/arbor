@@ -11,6 +11,13 @@ arbor-disclosure = { path = "../disclosure" }
 jolt-sdk = { workspace = true, features = ["host", "zk"] }
 jolt-inlines-sha2 = { workspace = true, features = ["host"] }
 serde = { version = "1", features = ["derive"] }
+# Deterministic Dory setup (see src/dory_setup.rs). Versions match Jolt's;
+# Cargo.lock pins them exactly and known-answer tests catch drift.
+dory = { package = "dory-pcs", version = "=0.5.0", features = ["backends"] }
+ark-bn254 = "0.5"
+ark-ec = "0.5"
+ark-ff = "0.5"
+rayon = "1"
 sha2 = "0.10"
 thiserror = "2"
 tracing = "0.1"

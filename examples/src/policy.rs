@@ -38,6 +38,7 @@ pub fn setup() -> (ProveFn, Verifier) {
     let started = Instant::now();
     println!("Compiling the guest and preprocessing (once; cached in {GUEST_TARGET_DIR})...");
     let mut program = guest::compile_prove_append(GUEST_TARGET_DIR);
+    arbor_verify::dory_setup::install_pinned().expect("Dory setup");
     let shared = guest::preprocess_shared_prove_append(&mut program).expect("preprocess");
     let prover_preprocessing = guest::preprocess_prover_prove_append(shared);
     let verifier = Verifier::from_preprocessing(

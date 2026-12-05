@@ -32,6 +32,7 @@ impl DisclosureVerifier {
     /// Compile the disclosure guest and derive its verifier key. Needs the
     /// `jolt` CLI; auditors should use [`DisclosureVerifier::from_key_bytes`].
     pub fn new(target_dir: &str) -> Result<Self, VerifyError> {
+        crate::dory_setup::install_pinned()?;
         let mut program = arbor_disclosure::compile_prove_disclosure(target_dir);
         let shared = arbor_disclosure::preprocess_shared_prove_disclosure(&mut program)
             .map_err(|e| VerifyError::Setup(format!("shared preprocessing failed: {e}")))?;
@@ -65,8 +66,12 @@ impl DisclosureVerifier {
     /// SHA-256 of [`DisclosureVerifier::key_bytes`], hex encoded.
     pub fn key_id(&self) -> Result<String, VerifyError> {
         use sha2::{Digest, Sha256};
-        let digest = Sha256::digest(self.key_bytes()?);
-        Ok(digest.iter().map(|b| format!("{b:02x}")).collect())
+        Ok(crate::dory_setup::hex(&Sha256::digest(self.key_bytes()?)))
+    }
+
+    /// Fails unless this key is [`crate::DISCLOSURE_VERIFIER_KEY_ID`].
+    pub fn check_pinned(&self) -> Result<(), VerifyError> {
+        crate::check_key_id(self.key_id()?, crate::DISCLOSURE_VERIFIER_KEY_ID)
     }
 
     /// Verify a disclosure proof against its statement only. `Ok(true)` means
