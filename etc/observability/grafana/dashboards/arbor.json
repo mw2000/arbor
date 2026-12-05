@@ -633,7 +633,7 @@
     },
     {
       "id": 17,
-      "title": "Witness follow steps",
+      "title": "Auth denials by reason",
       "type": "timeseries",
       "datasource": {
         "type": "prometheus",
@@ -642,6 +642,38 @@
       "gridPos": {
         "x": 0,
         "y": 52,
+        "w": 24,
+        "h": 8
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "ops"
+        },
+        "overrides": []
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "expr": "sum by (surface, reason) (rate(arbor_auth_denied_total[5m]))",
+          "legendFormat": "{{surface}} {{reason}}"
+        }
+      ]
+    },
+    {
+      "id": 18,
+      "title": "Witness follow steps",
+      "type": "timeseries",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "gridPos": {
+        "x": 0,
+        "y": 60,
         "w": 12,
         "h": 8
       },
@@ -664,7 +696,7 @@
       ]
     },
     {
-      "id": 18,
+      "id": 19,
       "title": "Witness requests",
       "type": "timeseries",
       "datasource": {
@@ -673,7 +705,7 @@
       },
       "gridPos": {
         "x": 12,
-        "y": 52,
+        "y": 60,
         "w": 12,
         "h": 8
       },

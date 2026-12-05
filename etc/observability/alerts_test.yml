@@ -13,7 +13,18 @@ tests:
         values: "50x40"
       - series: 'arbor_policy_pending_oldest_seconds{instance="a"}'
         values: "3000+60x20"
+      # 60 bad tokens a minute (1/s) on a; 60 ownership denials a minute on b, which is normal.
+      - series: 'arbor_auth_denied_total{instance="a",surface="grpc",reason="bad_credentials"}'
+        values: "0+60x30"
+      - series: 'arbor_auth_denied_total{instance="b",surface="grpc",reason="not_owner"}'
+        values: "0+60x30"
     alert_rule_test:
+      - eval_time: 25m
+        alertname: ArborAuthFailuresHigh
+        exp_alerts:
+          - exp_labels: {severity: warn, instance: a, surface: grpc}
+            exp_annotations:
+              summary: "grpc auth failures on a (1/s)"
       - eval_time: 1m
         alertname: ArborPolicedLogHalted
         exp_alerts: []

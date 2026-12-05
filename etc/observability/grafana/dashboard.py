@@ -55,6 +55,8 @@ panel("Errors", [('(sum(rate(arbor_log_errors_total[5m])) or vector(0)) + (sum(r
                  ('sum by (step) (rate(arbor_step_errors_total[5m]))', "step {{step}}"),
                  ('sum(rate(arbor_admission_rejections_total[5m]))', "admission rejections")], unit="ops")
 next_row()
+panel("Auth denials by reason", [('sum by (surface, reason) (rate(arbor_auth_denied_total[5m]))', "{{surface}} {{reason}}")], unit="ops", w=24)
+next_row()
 panel("Witness follow steps", [('sum by (outcome) (rate(arbor_witness_follow_total[5m]))', "{{outcome}}")], unit="ops")
 panel("Witness requests", [('sum by (operation, outcome) (rate(arbor_witness_requests_total[5m]))', "{{operation}} {{outcome}}")], unit="ops")
 

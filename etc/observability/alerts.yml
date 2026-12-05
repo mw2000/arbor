@@ -87,6 +87,21 @@ groups:
         annotations:
           summary: "Signed manifest open {{ $value | humanizeDuration }} on {{ $labels.instance }}"
 
+  - name: arbor-auth
+    rules:
+      # Bad or missing credentials at a sustained rate: a misconfigured client, or probing.
+      # Ownership and role denials are excluded; those are normal authorization outcomes.
+      - alert: ArborAuthFailuresHigh
+        expr: |
+          sum by (instance, surface) (
+            rate(arbor_auth_denied_total{reason=~"bad_credentials|unauthenticated|malformed"}[10m])
+          ) > 0.5
+        for: 10m
+        labels:
+          severity: warn
+        annotations:
+          summary: "{{ $labels.surface }} auth failures on {{ $labels.instance }} ({{ $value }}/s)"
+
   - name: arbor-witness
     rules:
       - alert: ArborWitnessFollowFailing
