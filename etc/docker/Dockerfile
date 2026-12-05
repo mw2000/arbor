@@ -79,39 +79,18 @@ RUN cargo build --release -p arbor-service -p arbor-witness-bin -p arbor-prover-
 # --- Arbor Explorer's WebAssembly checkers (browser-side verification) ----
 RUN apps/explorer/build-wasm.sh
 
-# --- Pre-compile the Jolt guest ELF ---------------------------------------
-# This produces the RISC-V ELF that the server loads at startup via
-# --precompiled-elf, removing the need for the jolt CLI at runtime.
+# --- Pre-compile the Jolt guest ELFs --------------------------------------
+# The append and disclosure guests that the server, prover, and CLI load with
+# --precompiled-elf / --guest-elf, so the runtime needs no jolt CLI.
 #
-# These flags must be exactly the ones jolt-sdk's compile_prove_append passes
-# (including --backtrace off), so the ELF is byte-identical to the one pinned in
-# arbor_verify::APPEND_GUEST_ELF_SHA256 and `arbor setup --guest-elf` accepts it.
-# stack_size and heap_size match #[jolt::provable] in crates/guest/src/lib.rs.
+# `arbor setup` builds both guests the way the prover and verifier do and
+# refuses any ELF or verifier key that differs from the pins in arbor-verify,
+# so pin drift fails this build instead of every service at startup. The
+# verifier keys it writes ship in the image too.
 RUN mkdir -p /app/guest-elf && \
-    JOLT_FUNC_NAME=prove_append \
-    jolt build -p arbor-guest \
-        --backtrace off \
-        --stack-size 65536 \
-        --heap-size 4194304 \
-        -- --release \
-           --target-dir /tmp/jolt-guest/arbor-guest-prove_append \
-           --features guest && \
-    cp /tmp/jolt-guest/arbor-guest-prove_append/riscv64imac-unknown-none-elf/release/arbor-guest \
-       /app/guest-elf/guest.elf
-
-# The disclosure guest, so `arbor setup --disclosure-elf /opt/arbor/guest-elf` and
-# `arbor disclose --guest-elf` work without the jolt CLI. Sizes match the
-# #[jolt::provable] annotation in crates/disclosure/src/lib.rs.
-RUN JOLT_FUNC_NAME=prove_disclosure \
-    jolt build -p arbor-disclosure \
-        --backtrace off \
-        --stack-size 65536 \
-        --heap-size 8388608 \
-        -- --release \
-           --target-dir /tmp/jolt-guest/arbor-disclosure-prove_disclosure \
-           --features guest && \
-    cp /tmp/jolt-guest/arbor-disclosure-prove_disclosure/riscv64imac-unknown-none-elf/release/arbor-disclosure \
-       /app/guest-elf/disclosure.elf
+    target/release/arbor setup --guest-elf-out /app/guest-elf \
+        --verifier-key-out /app/guest-elf/arbor-verifier.key \
+        --disclosure-key-out /app/guest-elf/disclosure.key
 
 
 # ---- Stage 2: runtime (minimal image) ------------------------------------
