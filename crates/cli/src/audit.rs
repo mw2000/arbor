@@ -26,7 +26,9 @@ pub const AUDIT_FILES_MAX: usize = 1 << 20;
 const DIRECTORY_ENTRIES_MAX: usize = AUDIT_FILES_MAX;
 
 pub const REPORT_FORMAT: &str = "arbor-audit-report";
-pub const REPORT_VERSION: u32 = 1;
+/// 2: `batches[].leaves` and `leaves_total` replace `entries` and
+/// `entries_total`; they count manifest leaves too.
+pub const REPORT_VERSION: u32 = 2;
 
 #[derive(Clone, Debug, Serialize)]
 pub struct AuditReport {
@@ -38,7 +40,8 @@ pub struct AuditReport {
     pub policy_id: Option<String>,
     pub trusted_start: StartReport,
     pub batches: Vec<BatchReport>,
-    pub entries_total: u64,
+    /// Leaves appended across the chain: entries plus manifest leaves.
+    pub leaves_total: u64,
     pub head: Option<HeadReport>,
     pub live_log: Option<LiveReport>,
     /// What each `--witness-url` showed.
@@ -71,7 +74,8 @@ pub struct BatchReport {
     pub statement: AppendStatement,
     pub tree_size_old: u64,
     pub tree_size_new: u64,
-    pub entries: u64,
+    /// Leaves this batch appended: entries plus manifest leaves.
+    pub leaves: u64,
     pub root_new: String,
     pub window: Option<[u64; 2]>,
     pub state_after: Option<String>,
@@ -192,7 +196,7 @@ pub fn audit_chain(
             source: config.start.source.clone(),
         },
         batches: Vec::new(),
-        entries_total: 0,
+        leaves_total: 0,
         head: None,
         live_log: None,
         witnesses: Vec::new(),
@@ -236,7 +240,7 @@ pub fn audit_chain(
         }
         assert_eq!(head_new.root, file.statement.root_new);
         head = head_new;
-        report.entries_total += batch.entries;
+        report.leaves_total += batch.leaves;
         report.batches.push(batch);
     }
     assert!(!report.batches.is_empty());
@@ -312,7 +316,7 @@ fn check_batch(
         statement: *statement,
         tree_size_old: statement.tree_size_old,
         tree_size_new: statement.tree_size_new,
-        entries: statement.leaves_appended_count(),
+        leaves: statement.leaves_appended_count(),
         root_new: hex(&statement.root_new),
         window: statement
             .policy
@@ -558,8 +562,8 @@ pub fn render(report: &AuditReport) -> String {
     line(String::new());
     line(match report.verdict {
         "pass" => format!(
-            "PASS: {} entries in {} batch{} were appended under the policy, from the trusted start to the head.",
-            report.entries_total,
+            "PASS: {} leaves in {} batch{} were appended under the policy, from the trusted start to the head.",
+            report.leaves_total,
             report.batches.len(),
             if report.batches.len() == 1 { "" } else { "es" }
         ),
@@ -568,7 +572,7 @@ pub fn render(report: &AuditReport) -> String {
     let pending = report.head.as_ref().map_or(0, |h| h.entries_pending);
     if report.verdict == "pass" && pending > 0 {
         line(format!(
-            "      The last {pending} of them are under a signed manifest that the next batch checks: \
+            "      The last {pending} entries are under a signed manifest that the next batch checks: \
              not yet proven signed."
         ));
     }
@@ -580,11 +584,11 @@ fn render_batch(line: &mut impl FnMut(String), index: usize, batch: &BatchReport
         format!("window [{a}, {b}]")
     });
     line(format!(
-        "  #{:<3} {} -> {} (+{} entries), {window}, zk proof ok",
+        "  #{:<3} {} -> {} (+{} leaves), {window}, zk proof ok",
         index + 1,
         batch.tree_size_old,
         batch.tree_size_new,
-        batch.entries
+        batch.leaves
     ));
     line(format!("        file {}", batch.file));
     line(format!("        root_new {}", short(&batch.root_new)));

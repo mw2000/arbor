@@ -197,14 +197,12 @@ pub async fn range_witness(
 pub const QUERY_LOG_BYTES_MAX: u64 = 64 << 20;
 
 /// A JSON-lines file of every query decision the guard makes: the evidence
-/// that the declared budgets were respected. Holds only public data. Every
-/// line names its query policy, and one file holds one policy's decisions.
+/// that the declared budgets were respected. Holds only public data. Each
+/// line is `{"query_policy_id": HEX, "record": QueryRecord}`, and one file
+/// holds one policy's decisions.
 pub struct FileQueryLog {
     path: PathBuf,
     query_policy_id: Hash,
-    /// Set while `replay` feeds old decisions back through the guard, so
-    /// they are not written twice.
-    replaying: std::cell::Cell<bool>,
     error: Option<String>,
 }
 
@@ -213,26 +211,26 @@ impl FileQueryLog {
         FileQueryLog {
             path,
             query_policy_id,
-            replaying: std::cell::Cell::new(false),
             error: None,
         }
     }
 }
 
+#[derive(Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct LoggedQuery {
+    query_policy_id: String,
+    record: QueryRecord,
+}
+
 impl QueryLog for FileQueryLog {
     fn record(&mut self, record: &QueryRecord) {
         use std::io::Write as _;
-        if self.replaying.get() {
-            return;
-        }
-        let line = serde_json::json!({
-            "query_policy_id": hex(&self.query_policy_id),
-            "time_ms": record.time_ms,
-            "requester": record.requester,
-            "account": record.account,
-            "statement": record.statement,
-            "refusal": record.refusal.map(|r| format!("{r:?}")),
-        });
+        let line = serde_json::to_string(&LoggedQuery {
+            query_policy_id: hex(&self.query_policy_id),
+            record: record.clone(),
+        })
+        .expect("serializable");
         let written = std::fs::OpenOptions::new()
             .create(true)
             .append(true)
@@ -244,28 +242,12 @@ impl QueryLog for FileQueryLog {
     }
 }
 
-/// The fields of a logged decision that budgets depend on.
-#[derive(serde::Deserialize)]
-struct LoggedQuery {
-    query_policy_id: Option<String>,
-    time_ms: u64,
-    requester: String,
-    account: Option<u64>,
-    refusal: Option<String>,
-}
-
-/// Feed every decision in the guard's log back through the guard, so budgets
-/// count queries from earlier runs, refusals included. `QueryGuard` counts an
-/// attempt before it reads the witness, so a stand-in witness that names the
-/// same account rebuilds the same counts. Each replayed decision must count
-/// exactly as the logged one did, or the log was edited or written under
-/// another policy. Returns the number of lines replayed.
-fn replay(guard: &mut QueryGuard<FileQueryLog>) -> Result<u64, String> {
-    let path = guard.log().path.clone();
-    let policy_id = hex(&guard.policy().id());
-    let size_bytes = match std::fs::metadata(&path) {
+/// Read the decisions logged under `policy` at `path`; none if it does not
+/// exist yet.
+fn read_history(path: &Path, policy: &QueryPolicy) -> Result<Vec<QueryRecord>, String> {
+    let size_bytes = match std::fs::metadata(path) {
         Ok(metadata) => metadata.len(),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(0),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
         Err(e) => return Err(format!("{}: {e}", path.display())),
     };
     if size_bytes > QUERY_LOG_BYTES_MAX {
@@ -275,65 +257,21 @@ fn replay(guard: &mut QueryGuard<FileQueryLog>) -> Result<u64, String> {
             path.display()
         ));
     }
-    let text = std::fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))?;
-    guard.log().replaying.set(true);
-    let mut replayed = 0u64;
+    let text = std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let policy_id = hex(&policy.id());
+    let mut history = Vec::with_capacity(text.lines().count());
     for (index, line) in text.lines().enumerate() {
         let at = format!("{} line {}", path.display(), index + 1);
         let logged: LoggedQuery = serde_json::from_str(line).map_err(|e| format!("{at}: {e}"))?;
-        if logged.query_policy_id.as_deref() != Some(policy_id.as_str()) {
+        if logged.query_policy_id != policy_id {
             return Err(format!(
                 "{at} was not logged under query policy {policy_id}; use one log per query policy"
             ));
         }
-        let counted_logged = logged
-            .refusal
-            .as_deref()
-            .is_none_or(|r| r.starts_with("Claim(") || r.starts_with("Witness("));
-        let result = guard.check(&logged.requester, stand_in(logged.account), logged.time_ms);
-        let counted_replayed = matches!(
-            result,
-            Ok(_) | Err(QueryRefusal::Claim(_)) | Err(QueryRefusal::Witness(_))
-        );
-        if counted_logged != counted_replayed {
-            return Err(format!(
-                "{at} does not replay: logged {:?}, replays as {:?}; the log was edited",
-                logged.refusal,
-                result.err()
-            ));
-        }
-        replayed += 1;
+        history.push(logged.record);
     }
-    guard.log().replaying.set(false);
-    assert_eq!(replayed, text.lines().count() as u64);
-    Ok(replayed)
-}
-
-/// A witness that names `account` the way a real query did and fails right
-/// after the guard counts it: a balance witness with no state, or a range
-/// witness whose time window is empty.
-fn stand_in(account: Option<u64>) -> DisclosureWitness {
-    match account {
-        Some(account) => DisclosureWitness::Balance(BalanceWitness {
-            state: Vec::new(),
-            salt: [0; 32],
-            account,
-            bound: BalanceBound::AtLeast(0),
-        }),
-        None => DisclosureWitness::Range(RangeWitness {
-            range: AppendWitness {
-                frontier_old: Vec::new(),
-                tree_size_old: 0,
-                entries_new: EntriesNew::Plain(Vec::new()),
-                policy: None,
-            },
-            filter: Filter {
-                time_not_before: 1,
-                time_not_after: 0,
-                ..Filter::ANY
-            },
-        }),
-    }
+    assert_eq!(history.len(), text.lines().count());
+    Ok(history)
 }
 
 /// Run the query through the operator's guard under `policy`, log the
@@ -355,9 +293,20 @@ pub fn admit(
     let time_ms = log::now_s().saturating_mul(1000);
     let input = match log {
         Some(path) => {
-            let mut guard = QueryGuard::new(policy, FileQueryLog::new(path, policy.id()));
-            replay(&mut guard)?;
-            assert!(!guard.log().replaying.get());
+            let history = read_history(&path, &policy)?;
+            let mut guard = QueryGuard::resume(
+                policy,
+                history,
+                FileQueryLog::new(path.clone(), policy.id()),
+            )
+            .map_err(|mismatch| {
+                format!(
+                    "{} line {} does not replay: it now decides {:?}; the log was edited",
+                    path.display(),
+                    mismatch.index + 1,
+                    mismatch.replayed
+                )
+            })?;
             let result = guard.check(requester, witness, time_ms);
             if let Some(error) = &guard.log().error {
                 return Err(format!("could not log the query decision: {error}"));
@@ -667,7 +616,7 @@ fn describe(report: &mut DisclosureReport, claim: &Claim, linked: &[usize]) {
             report.filter = Some(describe_filter(&claim.filter));
             let totals = claim.totals;
             report.answer = Some(format!(
-                "of the {} entries in leaves [{}, {}), {} match the filter: debits {}, \
+                "of the {} leaves in [{}, {}), {} match the filter: debits {}, \
                  credits {}",
                 claim.tree_size_new - claim.tree_size_old,
                 claim.tree_size_old,
@@ -743,10 +692,10 @@ pub fn render(report: &DisclosureReport) -> String {
         .as_ref()
         .map_or("(none)".to_string(), |h| format!("size {}", h.size));
     line(format!(
-        "Audited chain  {} ({} batches, {} entries, head {head})",
+        "Audited chain  {} ({} batches, {} leaves, head {head})",
         chain.verdict.to_uppercase(),
         chain.batches.len(),
-        chain.entries_total
+        chain.leaves_total
     ));
     if chain.verdict != "pass" {
         line(String::new());

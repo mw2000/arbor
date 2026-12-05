@@ -213,18 +213,18 @@ Policy         91ceddea…
 Trusted start  size 0, root e3b0c442…7852b855  [genesis (empty log, genesis policy state)]   (2)
 
 Batches (2 verified)
-  #1   0 -> 3 (+3 entries), window [1796428800, 1796515199], zk proof ok   (3)
+  #1   0 -> 3 (+3 leaves), window [1796428800, 1796515199], zk proof ok   (3)
         file proofs/000000000000-000000000003.arbor-proof.json
         root_new 6c3a…
         anchor checkpoint at size 3 (signature verified), consistent   (4)
         witnesses: none                                                  (5)
-  #2   3 -> 4 (+1 entries), ...
+  #2   3 -> 4 (+1 leaves), ...
 
 Head           size 4, root 2f0e…
 Anchored by    anchor + live_log                                         (6)
 Live log       http://localhost:2025/ at size 4, root 2f0e…: consistent with the head
 
-PASS: 4 entries in 2 batches were appended under the policy, from the trusted start to the head.
+PASS: 4 leaves in 2 batches were appended under the policy, from the trusted start to the head.
 ```
 
 1. The verifier key every proof was checked against, and the policy every
@@ -232,8 +232,9 @@ PASS: 4 entries in 2 batches were appended under the policy, from the trusted st
 2. Where the chain starts, and why you trust it.
 3. Each batch has a verified zero-knowledge proof. Its first leaf continues
    the previous batch, and its hidden policy state continues the previous
-   batch's. It shows the public window and entry count. The entries, nonces,
-   balances, and signers stay hidden.
+   batch's. It shows the public window and the leaves appended: entries
+   plus any signed manifest leaves, which the public statement does not tell
+   apart. The entries, nonces, balances, and signers stay hidden.
 4. The log signed a tree head that contains this batch's `root_new`.
 5. The witnesses that cosigned that checkpoint, with their timestamps.
 6. What ties the head to the real log: a signed `anchor`, the `live_log`,
@@ -241,7 +242,7 @@ PASS: 4 entries in 2 batches were appended under the policy, from the trusted st
    not seen the log commit to it.
 
 When the head batch ends inside a signed manifest that continues into the
-next batch, the PASS line adds "The last N of them are under a signed
+next batch, the PASS line adds "The last N entries are under a signed
 manifest that the next batch checks: not yet proven signed." (`head.entries_pending`
 in JSON). Those entries are appended and policed, but their signature is
 proven only once the next batch closes the manifest.
@@ -255,8 +256,9 @@ FAIL: do not trust this log beyond the last verified batch.
 ```
 
 `--json` prints, and `--report FILE` writes, the same report as JSON
-(`arbor-audit-report` version 1). The JSON fields are `verdict`, `batches[]`,
-`head.anchored_by`, `head.entries_pending`, `live_log.cosigners`, and `failure.check`. Scripts should
+(`arbor-audit-report` version 2). The JSON fields are `verdict`, `batches[]`,
+`leaves_total`, `head.anchored_by`, `head.entries_pending`, `live_log.cosigners`, and
+`failure.check`. Scripts should
 branch on `failure.check`, a stable code:
 
 | Code | Meaning |
@@ -388,7 +390,8 @@ arbor verify-disclosure ... --query-policy bank-queries.policy
   requester and per account. `--query-policy` requires `--query-log`, a
   JSON-lines file of every decision, refusals included (a refused "at least"
   claim still tells the requester something). Each run replays the log before
-  deciding, so budgets span runs. Keep one log per query policy: every line
+  deciding (`QueryGuard::resume`), so budgets span runs. Each line is
+  `{"query_policy_id": HEX, "record": QueryRecord}`. Keep one log per query policy: every line
   names its `query_policy_id`, and a line under another policy, or a decision
   that replays differently (an edit that changes a later decision), stops the
   run. Replay cannot catch every deleted line, so the log is evidence only as

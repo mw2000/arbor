@@ -215,12 +215,12 @@ Policy         b119cf013ae3ed4468f66428ede3d884f4d43f42b5a3339d903f930ae1266bcb
 Trusted start  size 0, root e3b0c442…7852b855  [genesis (empty log, genesis policy state)]
 
 Batches (2 verified)
-  #1   0 -> 3 (+3 entries), window [1796428800, 1796515199], zk proof ok
+  #1   0 -> 3 (+3 leaves), window [1796428800, 1796515199], zk proof ok
         file proofs/000000000000-000000000003.arbor-proof.json
         root_new 0c6d592e…ebc45468
         anchor checkpoint at size 3 (signature verified), consistent
         witnesses: none
-  #2   3 -> 4 (+1 entries), window [1796428800, 1796515199], zk proof ok
+  #2   3 -> 4 (+1 leaves), window [1796428800, 1796515199], zk proof ok
         ...
 
 Head           size 4, root 89af8c00…080de3c3
@@ -228,7 +228,7 @@ Anchored by    anchor + live_log
 Live log       http://localhost:2025/ at size 4, root 89af8c00…080de3c3: consistent with the head
                witnesses: none
 
-PASS: 4 entries in 2 batches were appended under the policy, from the trusted start to the head.
+PASS: 4 leaves in 2 batches were appended under the policy, from the trusted start to the head.
 ```
 
 Read it from top to bottom:

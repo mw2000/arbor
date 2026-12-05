@@ -248,18 +248,22 @@ fn a_query_the_policy_forbids_is_refused_and_logged() {
     };
     let refusals = lines(&log);
     assert_eq!(refusals.len(), 1);
-    assert_eq!(refusals[0]["requester"], "regulator");
-    assert_eq!(refusals[0]["account"], 1001);
     assert_eq!(refusals[0]["query_policy_id"], hex(&no_exact.id()));
-    assert!(refusals[0]["refusal"]
-        .as_str()
-        .unwrap()
-        .contains("BalanceExactNotAllowed"));
-    assert!(refusals[0]["statement"].is_null());
+    // The record is the guard's own type, so later runs read it back exactly.
+    let record: QueryRecord = serde_json::from_value(refusals[0]["record"].clone()).unwrap();
+    assert_eq!(record.requester, "regulator");
+    assert_eq!(record.account, Some(1001));
+    assert_eq!(
+        record.refusal,
+        Some(QueryRefusal::Claim(
+            arbor_disclosure::ClaimRefusal::BalanceExactNotAllowed
+        ))
+    );
+    assert!(record.statement.is_none());
     let allowed = lines(&log_open);
     assert_eq!(allowed.len(), 1);
-    assert!(allowed[0]["refusal"].is_null());
-    assert!(!allowed[0]["statement"].is_null());
+    assert!(allowed[0]["record"]["refusal"].is_null());
+    assert!(!allowed[0]["record"]["statement"].is_null());
 }
 
 #[test]

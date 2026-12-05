@@ -188,13 +188,13 @@ fn honest_chain_passes_in_any_file_order() {
     let report = run_audit(&chain.files, &config(&chain.log, 0));
     assert_eq!(report.verdict, "pass", "{:?}", report.failure);
     assert_eq!(report.batches.len(), 3);
-    assert_eq!(report.entries_total, 6);
+    assert_eq!(report.leaves_total, 6);
     let sizes: Vec<u64> = report.batches.iter().map(|b| b.tree_size_new).collect();
     assert_eq!(sizes, vec![3, 4, 6]);
     let head = report.head.as_ref().unwrap();
     assert_eq!(head.anchored_by, vec!["anchor"]);
     assert_eq!(head.size, 6);
-    assert!(crate::audit::render(&report).contains("PASS: 6 entries in 3 batches"));
+    assert!(crate::audit::render(&report).contains("PASS: 6 leaves in 3 batches"));
 }
 
 #[test]
@@ -215,7 +215,7 @@ fn a_head_under_an_open_manifest_is_reported_as_not_yet_signed() {
     assert_eq!(report.verdict, "pass", "{:?}", report.failure);
     assert_eq!(report.head.as_ref().unwrap().entries_pending, 2);
     let text = crate::audit::render(&report);
-    assert!(text.contains("The last 2 of them"), "{text}");
+    assert!(text.contains("The last 2 entries are under"), "{text}");
     assert!(text.contains("not yet proven signed"), "{text}");
 }
 
