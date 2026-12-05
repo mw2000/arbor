@@ -27,6 +27,8 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
+use arbor_prover::remote::ProofCheck;
+use arbor_prover::{RemoteProver, RemoteProverConfig};
 use arbor_server::node::{self, Node, NodeConfig};
 use arbor_server::proto::arbor_server::ArborServer;
 use arbor_server::{metrics, now_ms, run_worker, ArborService, Health, JoltProver};
@@ -40,13 +42,15 @@ use arbor_verify::Verifier;
 use axum::extract::State;
 use axum::http::StatusCode;
 use axum::routing::get;
-use backend::{Backend, Writer};
+use backend::{Backend, ServiceProver, Writer};
 use clap::Parser;
 use tonic::transport::Server;
 use tracing::info;
 
 // The engine's default witness budget must fit the guest's private-input region.
 const _: () = assert!(node::PROOF_JOB_WITNESS_BYTES_DEFAULT < guest::WITNESS_BYTES_MAX);
+// One prove loop per remote worker.
+const _: () = assert!(arbor_prover::WORKERS_MAX as u64 <= arbor_server::PROVE_LOOPS_MAX);
 
 #[derive(Parser, Debug)]
 #[command(
@@ -169,6 +173,28 @@ struct Args {
     /// Milliseconds between engine worker ticks.
     #[arg(long, default_value_t = 250)]
     worker_poll_ms: u64,
+
+    /// An `arbor-prover` worker (`host:port`) to prove on instead of this process; repeat for
+    /// a pool. The service runs one prove loop per worker. Witnesses carry private entries and
+    /// nonces, so the connection needs mTLS (`--prover-tls-*`) or `--prover-allow-plaintext`.
+    #[arg(long = "prover-worker", value_name = "HOST:PORT")]
+    prover_workers: Vec<String>,
+
+    /// CA that signed the workers' certificates (PEM).
+    #[arg(long, requires = "prover_workers")]
+    prover_tls_ca: Option<PathBuf>,
+
+    /// This service's client certificate for the workers (PEM).
+    #[arg(long, requires = "prover_workers")]
+    prover_tls_cert: Option<PathBuf>,
+
+    /// This service's client key for the workers (PEM).
+    #[arg(long, requires = "prover_workers")]
+    prover_tls_key: Option<PathBuf>,
+
+    /// Send witnesses to workers without TLS. Exposes private entries and nonces to the network.
+    #[arg(long, requires = "prover_workers")]
+    prover_allow_plaintext: bool,
 }
 
 #[tokio::main]
@@ -183,6 +209,18 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     metrics::init();
 
     let args = Args::parse();
+    // Before the slow parts of startup (the log, Jolt preprocessing), so a bad flag fails fast.
+    let tls_files = [
+        &args.prover_tls_ca,
+        &args.prover_tls_cert,
+        &args.prover_tls_key,
+    ];
+    let tls_files_count = tls_files.iter().filter(|file| file.is_some()).count();
+    check_prover_flags(
+        args.prover_workers.len(),
+        tls_files_count,
+        args.prover_allow_plaintext,
+    )?;
     let store = SqliteStore::open(&args.store_path)
         .map_err(|e| format!("failed to open store {}: {e}", args.store_path))?;
     let bound_log = store.bound_log()?;
@@ -256,26 +294,29 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         )
         .into());
     }
+    let verifier = Arc::new(verifier);
+    let (prover, prove_loops, proof_lease_ms) = match args.prover_workers.is_empty() {
+        true => (
+            ServiceProver::Local(JoltProver::new(jolt_prover)),
+            1,
+            node::PROOF_LEASE_MS_DEFAULT,
+        ),
+        false => remote_prover(&args, Arc::clone(&verifier))?,
+    };
     let config = NodeConfig {
         proof_job_leaves_max,
         proof_job_witness_bytes_max: args.proof_job_witness_bytes_max,
         policy,
-        proof_lease_ms: node::PROOF_LEASE_MS_DEFAULT,
+        proof_lease_ms,
     };
-    info!(?config, "engine limits");
+    info!(?config, prove_loops, "engine limits");
 
-    let node = Arc::new(Node::new(
-        backend,
-        writer,
-        store,
-        JoltProver::new(jolt_prover),
-        config,
-    ));
+    let node = Arc::new(Node::new(backend, writer, store, prover, config));
     tokio::spawn(run_worker(
         Arc::clone(&node),
         Arc::clone(&health),
         Duration::from_millis(args.worker_poll_ms),
-        1,
+        prove_loops,
     ));
 
     let addr = args.listen.parse()?;
@@ -515,6 +556,92 @@ fn metrics_text() -> String {
 // Jolt guest program loading
 // ---------------------------------------------------------------------------
 
+/// Checks the `--prover-*` flags: remote workers need all three mTLS files, or an explicit
+/// `--prover-allow-plaintext`, never both.
+fn check_prover_flags(
+    workers_count: usize,
+    tls_files_count: usize,
+    allow_plaintext: bool,
+) -> Result<(), String> {
+    assert!(tls_files_count <= 3);
+    if workers_count == 0 {
+        // clap's `requires` rejects TLS and plaintext flags without a worker.
+        assert!(tls_files_count == 0);
+        assert!(!allow_plaintext);
+        return Ok(());
+    }
+    if workers_count > arbor_prover::WORKERS_MAX {
+        return Err(format!(
+            "--prover-worker given {workers_count} times; at most {}",
+            arbor_prover::WORKERS_MAX
+        ));
+    }
+    match (tls_files_count, allow_plaintext) {
+        (3, false) | (0, true) => Ok(()),
+        (3, true) => {
+            Err("--prover-allow-plaintext contradicts --prover-tls-ca/cert/key".to_string())
+        }
+        (0, false) => Err(
+            "--prover-worker sends private witnesses: give --prover-tls-ca, \
+             --prover-tls-cert, and --prover-tls-key, or --prover-allow-plaintext"
+                .to_string(),
+        ),
+        _ => {
+            Err("--prover-tls-ca, --prover-tls-cert, and --prover-tls-key go together".to_string())
+        }
+    }
+}
+
+/// The engine's lease on a job must outlast every lease the remote prover may hand out for
+/// it, or the engine would give the job to a second prove loop while the first still waits.
+fn remote_proof_lease_ms(config: &RemoteProverConfig) -> u64 {
+    let attempts = u64::from(config.attempts_max);
+    assert!(attempts > 0);
+    let per_attempt_ms = config.lease_ms + config.connect_timeout_ms + config.idle_wait_ms;
+    // One spare attempt of slack covers scheduling delays between attempts.
+    let lease_ms = per_attempt_ms * (attempts + 1);
+    assert!(lease_ms > config.lease_ms * attempts);
+    lease_ms
+}
+
+/// A [`RemoteProver`] over `--prover-worker`, its prove loop count (one per worker), and the
+/// engine lease that outlasts it. Every returned proof must pass the pinned verifier. The
+/// flags were checked by [`check_prover_flags`].
+fn remote_prover(
+    args: &Args,
+    verifier: Arc<Verifier>,
+) -> Result<(ServiceProver, u64, u64), Box<dyn std::error::Error>> {
+    assert!(!args.prover_workers.is_empty());
+    let tls = match (
+        &args.prover_tls_ca,
+        &args.prover_tls_cert,
+        &args.prover_tls_key,
+    ) {
+        (Some(ca), Some(cert), Some(key)) => {
+            Some(arbor_auth::tls::prover_client_config(ca, cert, key)?)
+        }
+        _ => None,
+    };
+    let check: Arc<ProofCheck> = Arc::new(move |proof| match verifier.verify_append(proof) {
+        Ok(true) => Ok(()),
+        Ok(false) => Err("proof does not verify against the pinned key".to_string()),
+        Err(e) => Err(format!("verify: {e}")),
+    });
+    let config = RemoteProverConfig::default();
+    let prover = RemoteProver::new(&args.prover_workers, config, Some(check), tls.clone())?;
+    let prove_loops = prover.workers_count() as u64;
+    assert!(prove_loops > 0);
+    assert!(prove_loops <= arbor_server::PROVE_LOOPS_MAX);
+    let proof_lease_ms = remote_proof_lease_ms(&config);
+    info!(
+        workers = prove_loops,
+        tls = tls.is_some(),
+        proof_lease_ms,
+        "proving on remote arbor-prover workers"
+    );
+    Ok((ServiceProver::Remote(prover), prove_loops, proof_lease_ms))
+}
+
 /// Type alias for the boxed Jolt prover closure.
 type BoxedProverFn = Box<arbor_server::ProverFn>;
 
@@ -600,4 +727,30 @@ where
 
     let jolt_prover: BoxedProverFn = Box::new(guest::build_prover_prove_append(program, prover_pp));
     Ok((jolt_prover, verifier))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn prover_flags_need_mtls_or_explicit_plaintext() {
+        assert!(check_prover_flags(0, 0, false).is_ok());
+        assert!(check_prover_flags(2, 3, false).is_ok());
+        assert!(check_prover_flags(2, 0, true).is_ok());
+        assert!(check_prover_flags(1, 0, false).is_err());
+        assert!(check_prover_flags(1, 2, false).is_err());
+        assert!(check_prover_flags(1, 1, true).is_err());
+        assert!(check_prover_flags(1, 3, true).is_err());
+        assert!(check_prover_flags(arbor_prover::WORKERS_MAX + 1, 3, false).is_err());
+    }
+
+    #[test]
+    fn engine_lease_outlasts_every_remote_lease() {
+        let config = RemoteProverConfig::default();
+        let lease_ms = remote_proof_lease_ms(&config);
+        // 6 attempts of 10 minutes each: the engine must hold the job longer than an hour.
+        assert!(lease_ms > 60 * 60 * 1000);
+        assert!(lease_ms > node::PROOF_LEASE_MS_DEFAULT);
+    }
 }

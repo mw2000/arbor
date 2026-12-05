@@ -705,10 +705,12 @@ name = "arbor-service"
 version = "0.1.0"
 dependencies = [
  "arbor-auth",
+ "arbor-core",
  "arbor-guest",
  "arbor-log",
  "arbor-metrics",
  "arbor-policy",
+ "arbor-prover",
  "arbor-server",
  "arbor-store",
  "arbor-tiles",

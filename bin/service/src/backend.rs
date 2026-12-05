@@ -1,4 +1,4 @@
-//! The log the service runs on, chosen at startup.
+//! The log and prover the service runs on, chosen at startup.
 //!
 //! [`Node`](arbor_server::node::Node) is generic over one log type, so these enums dispatch to
 //! Trillian or a C2SP tile log at runtime. This module is the only place the service hands the
@@ -6,8 +6,11 @@
 
 use std::sync::Arc;
 
+use arbor_core::{AppendProof, AppendWitness};
 use arbor_log::{ConsistencyProof, InclusionProof, LogBackend, LogError, LogWriter, SignedRoot};
-use arbor_server::now_ms;
+use arbor_prover::RemoteProver;
+use arbor_server::node::Prover;
+use arbor_server::{now_ms, JoltProver};
 use arbor_tiles::{ExactWriter, HttpFetcher, SystemClock, TesseraWriter, TileLog};
 use arbor_trillian::TrillianBackend;
 
@@ -77,6 +80,22 @@ impl LogWriter for Writer {
                 "this log is read-only here: start the service with --tiles-add-url to write"
                     .into(),
             )),
+        }
+    }
+}
+
+/// The prover the engine's prove loops share: Jolt in this process, or a pool of remote
+/// `arbor-prover` workers (`--prover-worker`).
+pub enum ServiceProver {
+    Local(JoltProver),
+    Remote(RemoteProver),
+}
+
+impl Prover for ServiceProver {
+    fn prove(&self, witness: &AppendWitness) -> Result<AppendProof, String> {
+        match self {
+            Self::Local(prover) => prover.prove(witness),
+            Self::Remote(prover) => prover.prove(witness),
         }
     }
 }

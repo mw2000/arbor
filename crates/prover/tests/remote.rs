@@ -102,6 +102,19 @@ fn a_dead_worker_is_skipped() {
 }
 
 #[test]
+fn a_worker_not_yet_in_dns_is_skipped_not_fatal() {
+    // Catches: resolving workers once at startup, which fails the service while a worker pod
+    // is not ready and pins a restarted pod's old IP forever.
+    let (good, calls) = spawn(honest);
+    let missing = "arbor-prover-9.arbor-prover.invalid:7400".to_string();
+    let prover = RemoteProver::new(&[missing, good], config(), None, None).unwrap();
+    for _ in 0..2 {
+        assert!(prover.prove(&witness(&[100])).is_ok());
+    }
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+}
+
+#[test]
 fn a_hung_worker_loses_its_lease_at_the_deadline() {
     // Catches: waiting forever on a worker that accepted the job and stalled.
     let (slow, slow_calls) = spawn(|w| {

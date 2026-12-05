@@ -74,6 +74,12 @@ spec:
             - --tls-cert=/etc/arbor/tls/tls.crt
             - --tls-key=/etc/arbor/tls/tls.key
             - --auth-config=/etc/arbor/auth/auth.toml
+            # One per arbor-prover replica (provers.yaml); the service runs one prove loop each.
+            - --prover-worker=arbor-prover-0.arbor-prover.arbor.svc:7400
+            - --prover-worker=arbor-prover-1.arbor-prover.arbor.svc:7400
+            - --prover-tls-ca=/etc/arbor/prover-tls/ca.crt
+            - --prover-tls-cert=/etc/arbor/prover-tls/tls.crt
+            - --prover-tls-key=/etc/arbor/prover-tls/tls.key
           ports:
             - name: grpc
               containerPort: 50051

@@ -45,3 +45,9 @@ patches:
       - op: replace
         path: /spec/template/spec/containers/0/resources/requests
         value: {cpu: 500m, memory: 1Gi}
+      # One worker: drop --prover-worker=arbor-prover-1 (base service.yaml args[11]).
+      - op: test
+        path: /spec/template/spec/containers/0/args/11
+        value: --prover-worker=arbor-prover-1.arbor-prover.arbor.svc:7400
+      - op: remove
+        path: /spec/template/spec/containers/0/args/11

@@ -91,8 +91,10 @@ the PKCS#11 module or KMS credentials in its place.
   `network-policy.yaml` admits only the service's pods to port 7400. Address workers by
   their fully qualified names, `arbor-prover-N.arbor-prover.arbor.svc:7400`: TLS clients
   refuse a wildcard over two labels, so `arbor-prover-N.arbor-prover` does not match. The
-  service mounts its client certificate at `/etc/arbor/prover-tls` and proves in process
-  until it takes `--prover-worker`.
+  service lists one `--prover-worker` per replica and runs one prove loop per worker, so
+  scaling `arbor-prover` also means adding its address to `service.yaml`. Worker names are
+  resolved on every lease, so a worker that is not ready yet, or restarts with a new IP, is
+  skipped until it answers.
 - **NetworkPolicy needs an enforcing CNI.** kind's default (kindnet) ignores it; run
   `CNI=calico etc/deploy/kind/up.sh` to enforce it.
 - **Witness pushes.** The witness accepts no pushes (`witness-auth.toml` grants only

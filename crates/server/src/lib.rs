@@ -315,11 +315,8 @@ pub struct ArborService<L, W, S, P> {
 }
 
 impl<L, W, S, P> ArborService<L, W, S, P> {
-    pub fn new(node: Arc<Node<L, W, S, P>>, verifier: Verifier) -> Self {
-        Self {
-            node,
-            verifier: Arc::new(verifier),
-        }
+    pub fn new(node: Arc<Node<L, W, S, P>>, verifier: Arc<Verifier>) -> Self {
+        Self { node, verifier }
     }
 }
 

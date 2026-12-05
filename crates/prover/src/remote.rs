@@ -41,7 +41,9 @@ impl Default for RemoteProverConfig {
 }
 
 struct Worker {
-    address: SocketAddr,
+    /// `host:port` as given, resolved on every lease: a Kubernetes worker pod gets a new IP
+    /// when it restarts, and may not be in DNS yet when the service starts.
+    address: String,
     /// The TLS server name: the host part of the address as given, so a worker certificate
     /// is checked against `arbor-prover-0.arbor-prover`, not the IP it resolved to.
     server_name: rustls::pki_types::ServerName<'static>,
@@ -70,7 +72,7 @@ pub struct RemoteProver {
 }
 
 impl RemoteProver {
-    /// `workers` are `host:port` addresses, resolved once here. `tls` (from
+    /// `workers` are `host:port` addresses, resolved on every lease. `tls` (from
     /// `arbor_auth::tls::prover_client_config`) sends each witness over mTLS; `None` sends it
     /// in plaintext, which exposes entries and nonces to the network.
     pub fn new(
@@ -89,17 +91,12 @@ impl RemoteProver {
         assert!(config.lease_ms > 0);
         let mut pool = Vec::with_capacity(workers.len());
         for worker in workers {
-            let address = worker
-                .to_socket_addrs()
-                .map_err(|e| format!("worker {worker}: {e}"))?
-                .next()
-                .ok_or_else(|| format!("worker {worker} has no address"))?;
             let host =
                 host_of(worker).ok_or_else(|| format!("worker {worker} is not host:port"))?;
             let server_name = rustls::pki_types::ServerName::try_from(host.to_string())
                 .map_err(|e| format!("worker {worker}: {e}"))?;
             pool.push(Worker {
-                address,
+                address: worker.clone(),
                 server_name,
                 leased: AtomicBool::new(false),
             });
@@ -140,7 +137,8 @@ impl RemoteProver {
         let worker = &self.workers[index];
         let deadline = Instant::now() + Duration::from_millis(self.config.lease_ms);
         let connect = Duration::from_millis(self.config.connect_timeout_ms);
-        let stream = TcpStream::connect_timeout(&worker.address, connect)
+        let address = resolve(&worker.address).map_err(Attempt::Retry)?;
+        let stream = TcpStream::connect_timeout(&address, connect)
             .map_err(|e| Attempt::Retry(format!("connect: {e}")))?;
         let lease = Some(Duration::from_millis(self.config.lease_ms));
         // Bound the handshake and the send by the lease; reads are bounded by the deadline.
@@ -201,6 +199,15 @@ fn exchange(
     .map_err(|e| Attempt::Retry(format!("receive: {e}")))
 }
 
+/// The first address `host:port` resolves to now.
+fn resolve(address: &str) -> Result<SocketAddr, String> {
+    address
+        .to_socket_addrs()
+        .map_err(|e| format!("resolve: {e}"))?
+        .next()
+        .ok_or_else(|| "resolve: no address".to_string())
+}
+
 /// Takes `host` from `host:port` or `[v6]:port`.
 fn host_of(address: &str) -> Option<&str> {
     let (host, port) = address.rsplit_once(':')?;
@@ -248,7 +255,7 @@ impl Prover for RemoteProver {
                 std::thread::sleep(Duration::from_millis(self.config.idle_wait_ms));
                 continue;
             };
-            let address = self.workers[index].address;
+            let address = &self.workers[index].address;
             let started = Instant::now();
             let result = self.attempt(index, &body);
             self.release(index);

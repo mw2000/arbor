@@ -10,7 +10,9 @@ path = "src/main.rs"
 [dependencies]
 arbor-auth = { path = "../../crates/auth" }
 tower = "0.4"
+arbor-core = { path = "../../crates/core" }
 arbor-log = { path = "../../crates/log" }
+arbor-prover = { path = "../../crates/prover" }
 arbor-metrics = { path = "../../crates/metrics" }
 arbor-policy = { path = "../../crates/policy" }
 arbor-server = { path = "../../crates/server" }
