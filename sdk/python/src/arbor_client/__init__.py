@@ -26,7 +26,7 @@ import grpc
 from . import arbor_pb2 as pb
 from .arbor_pb2_grpc import ArborStub
 
-__all__ = ["ArborClient", "ArborError", "Job", "Receipt", "StoredProof", "TreeState", "pb"]
+__all__ = ["ArborClient", "ArborError", "Covering", "Job", "Receipt", "StoredProof", "TreeState", "pb"]
 
 #: Most entries one submit may carry; the service enforces its own limit too.
 SUBMIT_ENTRIES_MAX = 4096
@@ -44,14 +44,27 @@ class ArborError(Exception):
 
 
 @dataclass(frozen=True)
-class Job:
-    job_id: str
-    #: ``pending``, ``completed``, or ``failed``.
-    status: str
+class Covering:
+    """One append proof covering part of a job: its tree size transition and the log indexes
+    of the job's entries inside it, ascending."""
+
     old_size: int
     new_size: int
+    leaf_indexes: tuple
+
+
+@dataclass(frozen=True)
+class Job:
+    job_id: str
+    #: ``pending``, ``in_progress``, ``completed``, or ``failed``.
+    status: str
+    #: Every proof covering the job's entries, in log order, once completed. The log may split
+    #: one submit across several proof batches; together these cover each entry exactly once.
+    proofs: tuple
     error: str
-    #: The serialized append proof (JSON) once completed, else empty.
+    #: Deprecated by ``proofs``: the transition and serialized proof of the last batch only.
+    old_size: int
+    new_size: int
     append_proof: bytes
 
     @property
@@ -148,7 +161,8 @@ class ArborClient:
 
     def job(self, job_id: str) -> Job:
         r = self._stub.GetJobStatus(pb.GetJobStatusRequest(job_id=job_id), timeout=self._timeout_s)
-        return Job(r.job_id, r.status, r.old_size, r.new_size, r.error, r.append_proof)
+        proofs = tuple(Covering(p.old_size, p.new_size, tuple(p.leaf_indexes)) for p in r.proofs)
+        return Job(r.job_id, r.status, proofs, r.error, r.old_size, r.new_size, r.append_proof)
 
     def wait(self, job_id: str, *, timeout_s: float = WAIT_TIMEOUT_S, poll_s: float = WAIT_POLL_S) -> Job:
         """Follow a job until it completes. Raises ``ArborError`` if it fails or time runs out."""
@@ -172,6 +186,12 @@ class ArborClient:
             pb.GetStoredProofRequest(old_size=old_size, new_size=new_size), timeout=self._timeout_s
         )
         return StoredProof(r.old_size, r.new_size, r.old_root, r.new_root, r.append_proof)
+
+    def job_proofs(self, job: Job) -> list:
+        """The stored proof of every batch covering a completed job, in log order."""
+        if job.status != "completed":
+            raise ValueError(f"job {job.job_id} is {job.status}, not completed")
+        return [self.stored_proof(p.old_size, p.new_size) for p in job.proofs]
 
     def list_proofs(self) -> list:
         """Summaries (``pb.StoredProofSummary``) of every stored proof."""

@@ -11,12 +11,15 @@ with ArborClient("arbor.example.com:443", ca="ca.pem", token=os.environ["ARBOR_T
     job_id = arbor.submit([b"payment 1042: 25.00 EUR"])
     job = arbor.wait(job_id)              # polls GetJobStatus; raises ArborError if the job fails
     receipt = arbor.receipt(job_id, 0)    # the owner's receipt for entry 0 (EntryReceipt JSON)
-    proof = arbor.stored_proof(job.old_size, job.new_size)
+    proofs = arbor.job_proofs(job)        # every proof covering the job; job.proofs lists their leaf indexes
 ```
 
 - `ca` (PEM path or bytes) turns on TLS; `token` is sent as `authorization: Bearer <token>` and
   needs TLS; `cert` and `key` add a client certificate for mTLS; `server_name` overrides the TLS
   name. Without `ca` the channel is plaintext, for a local service only.
+- The log may split one submit across several proof batches. `job.proofs` lists each batch
+  (`old_size`, `new_size`, `leaf_indexes`) in log order; `job.old_size`, `job.new_size`, and
+  `job.append_proof` describe only the last one and are deprecated.
 - Also: `job`, `list_proofs`, `tree_state`, `inclusion_proof`, `consistency_proof`. The generated
   stubs are `arbor_client.pb` and `arbor_client.arbor_pb2_grpc` for anything else.
 - The client does not verify what the service returns. Verify receipts and proofs against keys

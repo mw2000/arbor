@@ -31,11 +31,19 @@ class FakeArbor(ArborServicer):
 
     def GetJobStatus(self, request, context):
         status = self.statuses.pop(0) if len(self.statuses) > 1 else self.statuses[0]
-        proof = b'{"statement":{}}' if status == "completed" else b""
+        completed = status == "completed"
+        # One submit split across two batches: leaf 3 in 3→4, leaf 4 in 4→5.
+        covering = [pb.CoveringProof(old_size=3, new_size=4, leaf_indexes=[3]),
+                    pb.CoveringProof(old_size=4, new_size=5, leaf_indexes=[4])] if completed else []
         return pb.GetJobStatusResponse(
-            job_id=request.job_id, status=status, old_size=3, new_size=5, append_proof=proof,
+            job_id=request.job_id, status=status, old_size=4 if completed else 0, new_size=5 if completed else 0,
+            append_proof=b'{"statement":{}}' if completed else b"", proofs=covering,
             error="prover crashed" if status == "failed" else "",
         )
+
+    def GetStoredProof(self, request, context):
+        return pb.GetStoredProofResponse(old_size=request.old_size, new_size=request.new_size,
+                                         append_proof=f"{request.old_size}-{request.new_size}".encode())
 
     def GetReceipt(self, request, context):
         if request.index >= 2:
@@ -81,8 +89,9 @@ def test_submit_wait_and_receipt(plain):
     assert client.submit([b"a", b"bc"]) == "job-7"
     assert fake.submitted == [[b"a", b"bc"]]
     job = client.wait("job-7", poll_s=0.01)
-    assert (job.status, job.old_size, job.new_size) == ("completed", 3, 5)
-    assert job.done and job.append_proof
+    assert job.status == "completed" and job.done
+    assert [(p.old_size, p.new_size, p.leaf_indexes) for p in job.proofs] == [(3, 4, (3,)), (4, 5, (4,))]
+    assert [p.append_proof for p in client.job_proofs(job)] == [b"3-4", b"4-5"]
     receipt = client.receipt("job-7", 1)
     assert receipt.leaf_index == 4
     assert receipt.json()["leaf_index"] == 4
@@ -163,15 +172,16 @@ def test_live_service_submit_to_receipt():
         entries = [os.urandom(16), os.urandom(16)]
         job_id = client.submit(entries)
         job = client.wait(job_id, timeout_s=float(os.environ.get("ARBOR_WAIT_S", "900")))
-        assert job.new_size >= before + len(entries)
-        assert json.loads(job.append_proof)["statement"]["tree_size_new"] == job.new_size
+        # The covering proofs list each entry exactly once, in log order, and match the receipts.
+        covered = [i for p in job.proofs for i in p.leaf_indexes]
+        assert len(covered) == len(entries) and covered == sorted(covered)
+        assert all(p.old_size <= i < p.new_size for p in job.proofs for i in p.leaf_indexes)
         receipts = [client.receipt(job_id, i) for i in range(len(entries))]
-        assert receipts[0].leaf_index != receipts[1].leaf_index
-        # A job's entries may land in more than one proved batch; the status shows the last.
-        for r in receipts:
-            statement = r.json()["statement"]
-            assert before <= r.leaf_index < job.new_size
-            assert statement["tree_size_old"] <= r.leaf_index < statement["tree_size_new"]
-        stored = client.stored_proof(job.old_size, job.new_size)
-        assert len(stored.new_root) == 32
-        assert any(p.new_size == job.new_size for p in client.list_proofs())
+        assert [r.leaf_index for r in receipts] == covered
+        assert all(before <= i for i in covered)
+        stored = client.job_proofs(job)
+        for proof, covering in zip(stored, job.proofs):
+            assert len(proof.new_root) == 32
+            assert json.loads(proof.append_proof)["statement"]["tree_size_new"] == covering.new_size
+        listed = {(p.old_size, p.new_size) for p in client.list_proofs()}
+        assert all((p.old_size, p.new_size) in listed for p in job.proofs)

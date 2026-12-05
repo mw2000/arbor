@@ -23,7 +23,8 @@ with ArborClient(
     job_id = arbor.submit(entries)
     print(f"job {job_id} submitted")
     job = arbor.wait(job_id)
-    print(f"proved: tree {job.old_size} -> {job.new_size}, {len(job.append_proof)} byte proof")
+    for covering in job.proofs:
+        print(f"proved: tree {covering.old_size} -> {covering.new_size}, leaves {list(covering.leaf_indexes)}")
     for index, entry in enumerate(entries):
         receipt = arbor.receipt(job_id, index)
         path = Path(f"receipt-{receipt.leaf_index}.json")
