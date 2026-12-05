@@ -53,6 +53,10 @@ from the previous attestation. Before attesting, the witness checks that the
 proofs verify, link the stored `(size, root)` to the checkpoint's, use one
 allowlisted policy, chain the policy state, and have a window that ends no
 later than an hour past its clock.
+It also refuses to attest while the last proof reports `entries_pending > 0`
+(entries under a signed manifest that is still open, statement v4): those are
+not yet proven signed. Send the proofs again with the one that closes the
+manifest, and the witness attests them together.
 
 Growth without a proof ends the attested chain (`attested-since` restarts).
 For logs listed with `--require-proof`, the witness refuses to cosign such

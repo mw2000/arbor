@@ -489,6 +489,27 @@ mod attesting {
     }
 
     #[test]
+    fn open_manifest_is_attested_only_once_closed() {
+        let (log, witness) = attesting(true);
+        let mut open = proof(0, 5, genesis(), [1; 32]);
+        open.statement.policy.as_mut().unwrap().entries_pending = 2;
+        let error = witness
+            .attest(&request(&log, 0, 5), std::slice::from_ref(&open), NOW_S)
+            .unwrap_err();
+        assert_eq!(error.http_status(), 422);
+        assert!(witness.state(&log.origin).unwrap().is_none());
+        // The next proof closes the manifest: both are attested together.
+        let (_, note) = witness
+            .attest(
+                &request(&log, 0, 7),
+                &[open, proof(5, 7, [1; 32], [2; 32])],
+                NOW_S,
+            )
+            .unwrap();
+        assert!(attestation_text(&witness, &note).contains("\nproofs 2\n"));
+    }
+
+    #[test]
     fn attest_requests_round_trip_through_json() {
         let (log, witness) = attesting(false);
         let proofs = [proof(0, 5, genesis(), [1; 32])];

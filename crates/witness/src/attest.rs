@@ -188,6 +188,16 @@ pub fn check_chain(
     if size != checkpoint.size || root != checkpoint.root_hash {
         return Err("the proofs do not end at the checkpoint".into());
     }
+    // An attestation says every leaf up to `new` was proven to follow the
+    // policy. Entries under a still-open signed manifest are not yet proven
+    // signed, so wait for a proof that closes it.
+    let last = first_policy(&proofs[proofs.len() - 1].statement)?;
+    if last.entries_pending > 0 {
+        return Err(format!(
+            "{} entries are under an open signed manifest; attest once a proof closes it",
+            last.entries_pending
+        ));
+    }
     if window_not_after > now_s.saturating_add(WINDOW_SKEW_S_MAX) {
         return Err("the policy window ends in the future".into());
     }
