@@ -22,6 +22,7 @@ jolt-inlines-secp256k1 = { git = "https://github.com/a16z/jolt", rev = "00df7b67
 [dev-dependencies]
 jolt = { workspace = true, features = ["host"] }
 jolt-inlines-sha2 = { workspace = true, features = ["host"] }
+jolt-inlines-blake3 = { workspace = true, features = ["host"] }
 jolt-inlines-p256 = { git = "https://github.com/a16z/jolt", rev = "00df7b6712cb5a79ecbdb4fb4c52ae9f4b050b8d", features = ["host"] }
 ed25519-dalek = { version = "2.1", default-features = false, features = ["fast"] }
 jolt-inlines-secp256k1 = { git = "https://github.com/a16z/jolt", rev = "00df7b6712cb5a79ecbdb4fb4c52ae9f4b050b8d", features = ["host"] }

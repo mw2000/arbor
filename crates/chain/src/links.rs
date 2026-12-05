@@ -21,6 +21,10 @@ pub struct ChainHead {
     /// are not yet proven signed; an auditor claiming "every entry was
     /// signed" must require 0 at the head it reports.
     pub entries_pending: u32,
+    /// The policy in force at the head. `None` means the requirement's
+    /// `policy_id`, the one the chain started under; a proven policy
+    /// transition sets it.
+    pub policy_id: Option<Hash>,
 }
 
 impl ChainHead {
@@ -31,11 +35,14 @@ impl ChainHead {
             tree_size: 0,
             policy_state: Some(State::genesis_commitment().0),
             entries_pending: 0,
+            policy_id: None,
         }
     }
 }
 
-/// The policy every proof in the chain must have checked.
+/// The policy the chain starts under. Later proofs check the policy in force
+/// at their start: this one, or the one a proven, governance-signed policy
+/// transition switched to (see `arbor_policy::transition`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PolicyRequirement {
     pub policy_id: PolicyId,
@@ -65,8 +72,11 @@ pub enum ChainErrorKind {
     Shrinks,
     /// A policy is required and the proof checked none, or the head has no state.
     PolicyMissing,
-    /// The proof checked a different policy.
+    /// The proof checked a policy other than the one in force.
     PolicyMismatch,
+    /// The policy changed without a transition leaf, or the transition's
+    /// index is outside the batch.
+    PolicyTransition,
     /// `state_before` is not the previous `state_after`.
     StateNotLinked,
     /// The proof's window is inverted or outside the required window.
@@ -125,11 +135,15 @@ fn step(
     if statement.tree_size_new < statement.tree_size_old {
         return Err(ChainErrorKind::Shrinks);
     }
-    let (policy_state, entries_pending) = match &rules.policy {
-        None => (head.policy_state, head.entries_pending),
+    let (policy_state, entries_pending, policy_id) = match &rules.policy {
+        None => (head.policy_state, head.entries_pending, head.policy_id),
         Some(required) => {
             let checked = step_policy(head, required, statement)?;
-            (Some(checked.state_after), checked.entries_pending)
+            (
+                Some(checked.state_after),
+                checked.entries_pending,
+                Some(checked.policy_id_after),
+            )
         }
     };
     Ok(ChainHead {
@@ -137,6 +151,7 @@ fn step(
         tree_size: statement.tree_size_new,
         policy_state,
         entries_pending,
+        policy_id,
     })
 }
 
@@ -147,8 +162,18 @@ fn step_policy(
 ) -> Result<PolicyStatement, ChainErrorKind> {
     let state = head.policy_state.ok_or(ChainErrorKind::PolicyMissing)?;
     let checked = statement.policy.ok_or(ChainErrorKind::PolicyMissing)?;
-    if checked.policy_id != required.policy_id.0 {
+    if checked.policy_id != head.policy_id.unwrap_or(required.policy_id.0) {
         return Err(ChainErrorKind::PolicyMismatch);
+    }
+    // The guest switches policy only at a transition leaf it verified.
+    match checked.transition_index {
+        Some(index) if index >= checked.entry_count => {
+            return Err(ChainErrorKind::PolicyTransition)
+        }
+        None if checked.policy_id_after != checked.policy_id => {
+            return Err(ChainErrorKind::PolicyTransition)
+        }
+        _ => {}
     }
     if checked.state_before != state {
         return Err(ChainErrorKind::StateNotLinked);
@@ -166,6 +191,35 @@ fn step_policy(
         return Err(ChainErrorKind::EntryCount);
     }
     Ok(checked)
+}
+
+/// One proven policy switch, for an audit's policy history.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PolicyChange {
+    /// The log index of the transition leaf; the leaves after it follow `to`.
+    pub leaf_index: u64,
+    pub from: Hash,
+    pub to: Hash,
+}
+
+/// Every policy switch in `statements`, in log order. Call after
+/// [`check_links`] accepted them; this only reads the statements.
+pub fn policy_changes(statements: &[AppendStatement]) -> Vec<PolicyChange> {
+    let mut changes = Vec::new();
+    for statement in statements {
+        let Some(policy) = statement.policy else {
+            continue;
+        };
+        if let Some(index) = policy.transition_index {
+            assert!(u64::from(index) < statement.leaves_appended_count());
+            changes.push(PolicyChange {
+                leaf_index: statement.tree_size_old + u64::from(index),
+                from: policy.policy_id,
+                to: policy.policy_id_after,
+            });
+        }
+    }
+    changes
 }
 
 /// Checks the links of `proofs` from `head`, then verifies every proof, and

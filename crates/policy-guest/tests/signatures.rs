@@ -8,6 +8,7 @@
 //! the native libraries accept (`ed25519-dalek`, `p256`, `k256`), including
 //! one tampered signature per scheme.
 
+extern crate jolt_inlines_blake3;
 extern crate jolt_inlines_p256;
 extern crate jolt_inlines_secp256k1;
 extern crate jolt_inlines_sha2;

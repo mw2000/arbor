@@ -20,6 +20,8 @@
 //! kind 7, limit:   entry_max u64, period u64, period_max u64 (all non-zero); needs ledger and time rules
 //! kind 8, counterparty: onboarding_tag u16, admin_count u16, admins 32 bytes x count
 //!                  (key IDs strictly increasing, each allowlisted); needs signer and ledger rules
+//! kind 9, governance: admins as in kind 1 (1 through GOVERNANCE_ADMINS_MAX keys),
+//!                  quorum u8 (1 through the admin count), delay u64
 //! ```
 //!
 //! Decoding accepts only canonical bytes, so `encode(decode(b)) == b` and the
@@ -33,7 +35,8 @@ use crate::codec::{
 };
 use crate::hash::{sha256, Hash};
 use crate::{
-    ENTRY_BYTES_MAX, LEDGER_ISSUERS_MAX, MANIFEST_ENTRIES_MAX, SCHEMA_FIELDS_MAX, SIGNER_KEYS_MAX,
+    ENTRY_BYTES_MAX, GOVERNANCE_ADMINS_MAX, LEDGER_ISSUERS_MAX, MANIFEST_ENTRIES_MAX,
+    SCHEMA_FIELDS_MAX, SIGNER_KEYS_MAX,
 };
 
 /// First bytes of every policy encoding.
@@ -48,7 +51,8 @@ const KIND_MANIFEST: u8 = 5;
 const KIND_APPROVAL: u8 = 6;
 const KIND_LIMIT: u8 = 7;
 const KIND_COUNTERPARTY: u8 = 8;
-const KIND_COUNT: u32 = 8;
+const KIND_GOVERNANCE: u8 = 9;
+const KIND_COUNT: u32 = 9;
 
 /// The hash that names a policy in the public statement.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -191,6 +195,25 @@ pub struct CounterpartyRule {
     pub admins: Vec<[u8; 32]>,
 }
 
+/// Who may change the policy, and how. See [`crate::transition`].
+///
+/// A quorum of `admins` signs a transition to a new policy. A transition that
+/// only removes keys (an emergency revocation) or changes nothing takes effect
+/// at once; any other change is announced and takes effect no sooner than
+/// `delay` time units later, so auditors see it coming. Admins are their own
+/// keys, not entry signers, so revoking a compromised signer never needs the
+/// compromised key. Without this rule a policy can never change.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GovernanceRule {
+    /// Strictly increasing by [`SignerKey::id`].
+    pub admins: Vec<SignerKey>,
+    /// Distinct admins that must sign a transition.
+    pub quorum: u8,
+    /// Least time between announcing a change that loosens the policy and
+    /// its taking effect. 0 lets every change take effect at once.
+    pub delay: u64,
+}
+
 /// A policy: each rule is optional and appears at most once.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Policy {
@@ -202,6 +225,7 @@ pub struct Policy {
     pub approval: Option<ApprovalRule>,
     pub limit: Option<LimitRule>,
     pub counterparty: Option<CounterpartyRule>,
+    pub governance: Option<GovernanceRule>,
 }
 
 impl PolicyId {
@@ -232,6 +256,7 @@ impl Policy {
             self.approval.is_some(),
             self.limit.is_some(),
             self.counterparty.is_some(),
+            self.governance.is_some(),
         ]
         .iter()
         .filter(|present| **present)
@@ -277,6 +302,17 @@ impl Policy {
             put_u8(&mut out, KIND_COUNTERPARTY);
             put_u16(&mut out, rule.onboarding_tag);
             put_ids(&mut out, &rule.admins);
+        }
+        if let Some(rule) = &self.governance {
+            put_u8(&mut out, KIND_GOVERNANCE);
+            encode_signer(
+                &mut out,
+                &SignerRule {
+                    keys: rule.admins.clone(),
+                },
+            );
+            put_u8(&mut out, rule.quorum);
+            put_u64(&mut out, rule.delay);
         }
         out
     }
@@ -328,6 +364,13 @@ impl Policy {
                     policy.counterparty = Some(CounterpartyRule {
                         onboarding_tag: reader.u16()?,
                         admins: read_ids(&mut reader)?,
+                    })
+                }
+                KIND_GOVERNANCE => {
+                    policy.governance = Some(GovernanceRule {
+                        admins: decode_signer(&mut reader)?.keys,
+                        quorum: reader.u8()?,
+                        delay: reader.u64()?,
                     })
                 }
                 _ => return Err(DecodeError::BadTag),
@@ -396,7 +439,54 @@ impl Policy {
                 return Err(DecodeError::Invalid);
             }
         }
+        if let Some(rule) = &self.governance {
+            check_list(&rule.admins, GOVERNANCE_ADMINS_MAX, SignerKey::id)?;
+            if rule.quorum == 0 || usize::from(rule.quorum) > rule.admins.len() {
+                return Err(DecodeError::Invalid);
+            }
+        }
         Ok(())
+    }
+
+    /// Whether `next` only takes powers away from `self`: it removes signer
+    /// keys, approvers, or onboarding admins and changes nothing else. Such a
+    /// transition (an emergency revocation) needs no delay. Equal policies
+    /// count, so a quorum can cancel an announced change at once by
+    /// "transitioning" to the policy already in force.
+    pub fn only_restricts(&self, next: &Policy) -> bool {
+        fn subset<T: PartialEq>(next: &[T], old: &[T]) -> bool {
+            next.iter().all(|item| old.contains(item))
+        }
+        let signer = match (&self.signer, &next.signer) {
+            (None, None) => true,
+            (Some(old), Some(new)) => subset(&new.keys, &old.keys),
+            _ => false,
+        };
+        let approval = match (&self.approval, &next.approval) {
+            (None, None) => true,
+            (Some(old), Some(new)) => {
+                old.threshold == new.threshold
+                    && old.approval_tag == new.approval_tag
+                    && subset(&new.approvers, &old.approvers)
+            }
+            _ => false,
+        };
+        let counterparty = match (&self.counterparty, &next.counterparty) {
+            (None, None) => true,
+            (Some(old), Some(new)) => {
+                old.onboarding_tag == new.onboarding_tag && subset(&new.admins, &old.admins)
+            }
+            _ => false,
+        };
+        signer
+            && approval
+            && counterparty
+            && self.schema == next.schema
+            && self.time == next.time
+            && self.ledger == next.ledger
+            && self.manifest == next.manifest
+            && self.limit == next.limit
+            && self.governance == next.governance
     }
 
     /// A role (approvers, admins): a non-empty, strictly increasing list of
@@ -650,6 +740,90 @@ mod tests {
         }
     }
 
+    fn governance() -> GovernanceRule {
+        GovernanceRule {
+            admins: vec![SignerKey::Ed25519([4; 32]), SignerKey::Ed25519([5; 32])],
+            quorum: 2,
+            delay: 3_600,
+        }
+    }
+
+    #[test]
+    fn governance_round_trips_and_validates() {
+        let base = Policy {
+            governance: Some(governance()),
+            ..controls_policy()
+        };
+        let bytes = base.encode();
+        assert_eq!(Policy::decode(&bytes).unwrap(), base);
+        for len in 0..bytes.len() {
+            assert!(Policy::decode(&bytes[..len]).is_err());
+        }
+        for edit in [
+            |g: &mut GovernanceRule| g.quorum = 1,
+            |g: &mut GovernanceRule| g.delay = 3_601,
+            |g: &mut GovernanceRule| g.admins.pop().map(|_| g.quorum = 1).unwrap(),
+        ] {
+            let mut p = base.clone();
+            edit(p.governance.as_mut().unwrap());
+            assert_ne!(p.id(), base.id());
+        }
+        let invalid = |edit: fn(&mut GovernanceRule)| {
+            let mut p = base.clone();
+            edit(p.governance.as_mut().unwrap());
+            p.validate()
+        };
+        // Quorum 0 or above the admin count; duplicate or unsorted admins.
+        assert_eq!(invalid(|g| g.quorum = 0), Err(DecodeError::Invalid));
+        assert_eq!(invalid(|g| g.quorum = 3), Err(DecodeError::Invalid));
+        assert_eq!(
+            invalid(|g| g.admins.reverse()),
+            Err(DecodeError::NotCanonical)
+        );
+        assert_eq!(
+            invalid(|g| g.admins = vec![SignerKey::Ed25519([4; 32]); 2]),
+            Err(DecodeError::NotCanonical)
+        );
+    }
+
+    #[test]
+    fn only_restricts_allows_removals_and_nothing_else() {
+        let base = Policy {
+            governance: Some(governance()),
+            ..controls_policy()
+        };
+        assert!(base.only_restricts(&base));
+        let mut revoked = base.clone();
+        revoked.signer.as_mut().unwrap().keys.remove(0);
+        assert!(base.only_restricts(&revoked));
+        // The reverse adds a key back: a loosening.
+        assert!(!revoked.only_restricts(&base));
+        let loosen: Vec<fn(&mut Policy)> = vec![
+            |p| p.limit.as_mut().unwrap().period_max += 1,
+            // A lower limit is stricter, but only removals skip the delay.
+            |p| p.limit.as_mut().unwrap().period_max -= 1,
+            |p| p.approval.as_mut().unwrap().threshold += 1,
+            |p| p.approval = None,
+            |p| p.counterparty = None,
+            |p| p.time = None,
+            |p| p.schema = None,
+            |p| p.governance.as_mut().unwrap().delay = 0,
+            |p| p.governance.as_mut().unwrap().quorum = 1,
+            |p| {
+                p.signer
+                    .as_mut()
+                    .unwrap()
+                    .keys
+                    .push(SignerKey::Ed25519([9; 32]))
+            },
+        ];
+        for edit in loosen {
+            let mut p = base.clone();
+            edit(&mut p);
+            assert!(!base.only_restricts(&p), "{p:?}");
+        }
+    }
+
     #[test]
     fn controls_reject_unsound_configurations() {
         let invalid = |edit: fn(&mut Policy)| {
@@ -815,9 +989,9 @@ mod tests {
         let mut bytes = POLICY_MAGIC.to_vec();
         bytes.extend_from_slice(&[2, KIND_TIME, 1, KIND_TIME, 0]);
         assert_eq!(Policy::decode(&bytes), Err(DecodeError::NotCanonical));
-        // Unknown kind 9.
+        // Unknown kind 10.
         let mut bytes = POLICY_MAGIC.to_vec();
-        bytes.extend_from_slice(&[1, 9]);
+        bytes.extend_from_slice(&[1, 10]);
         assert_eq!(Policy::decode(&bytes), Err(DecodeError::BadTag));
         // A boolean that is neither 0 nor 1.
         let mut bytes = POLICY_MAGIC.to_vec();

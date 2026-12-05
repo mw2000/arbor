@@ -368,8 +368,15 @@ fn chain_error(
         },
         ChainErrorKind::PolicyMissing => CheckError::PolicyMissing,
         ChainErrorKind::PolicyMismatch => CheckError::PolicyUnexpected {
-            expected: hex(&rules.policy.expect("policy checked").policy_id.0),
+            expected: hex(&head
+                .policy_id
+                .unwrap_or(rules.policy.expect("policy checked").policy_id.0)),
             found: hex(&policy.expect("policy checked").policy_id),
+        },
+        // A policy switch without a transition leaf the guest verified.
+        ChainErrorKind::PolicyTransition => CheckError::PolicyUnexpected {
+            expected: hex(&policy.expect("policy checked").policy_id),
+            found: hex(&policy.expect("policy checked").policy_id_after),
         },
         ChainErrorKind::StateNotLinked => CheckError::StateNotChained {
             expected: hex(&head.policy_state.expect("state checked")),

@@ -22,7 +22,9 @@
 
 extern crate alloc;
 use alloc::vec::Vec;
-// Registers the P-256 and secp256k1 inlines on hosts; see Cargo.toml.
+// Registers the P-256, secp256k1, and BLAKE3 inlines on hosts; see Cargo.toml.
+#[cfg(not(any(target_arch = "riscv32", target_arch = "riscv64")))]
+extern crate jolt_inlines_blake3;
 #[cfg(not(any(target_arch = "riscv32", target_arch = "riscv64")))]
 extern crate jolt_inlines_p256;
 #[cfg(not(any(target_arch = "riscv32", target_arch = "riscv64")))]
@@ -82,6 +84,10 @@ pub fn append_checked(witness: &AppendWitness) -> Result<AppendStatement, GuestE
         statement.leaves_appended_count()
     );
     assert!(checked.manifest_count <= checked.entry_count);
+    assert!(checked
+        .transition_index
+        .is_none_or(|index| index < checked.entry_count));
+    assert!(checked.transition_index.is_some() || checked.policy_id_after == checked.policy_id);
     statement.policy = Some(PolicyStatement {
         policy_id: checked.policy_id.0,
         state_before: checked.state_before.0,
@@ -90,6 +96,10 @@ pub fn append_checked(witness: &AppendWitness) -> Result<AppendStatement, GuestE
         window_not_after: checked.window.not_after,
         entry_count: checked.entry_count,
         manifest_count: checked.manifest_count,
+        policy_id_after: checked.policy_id_after.0,
+        transition_index: checked.transition_index,
+        pending_policy_id: checked.pending.map(|p| p.policy_id),
+        pending_effective_time: checked.pending.map_or(0, |p| p.effective_time),
         entries_pending: checked.entries_pending,
     });
     Ok(statement)

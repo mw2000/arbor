@@ -19,6 +19,7 @@ serde_bytes = { version = "0.11", default-features = false, features = ["alloc"]
 # them to preprocess, prove, or verify any guest that links the policy engine.
 [target.'cfg(not(any(target_arch = "riscv32", target_arch = "riscv64")))'.dependencies]
 jolt-inlines-p256 = { git = "https://github.com/a16z/jolt", rev = "00df7b6712cb5a79ecbdb4fb4c52ae9f4b050b8d", features = ["host"] }
+jolt-inlines-blake3 = { workspace = true, features = ["host"] }
 
 [dev-dependencies]
 serde_json = "1"

@@ -11,7 +11,8 @@
 //! accepted batches must produce the native statement, and forged entries
 //! must make the guest panic.
 
-// Link the inline registrations the tracer needs for SHA-256, P-256, and secp256k1.
+// Link the inline registrations the tracer needs for SHA-256, BLAKE3, P-256, and secp256k1.
+extern crate jolt_inlines_blake3;
 extern crate jolt_inlines_p256;
 extern crate jolt_inlines_secp256k1;
 extern crate jolt_inlines_sha2;

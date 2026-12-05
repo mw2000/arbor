@@ -409,6 +409,7 @@ dependencies = [
  "arbor-store",
  "arbor-verify",
  "criterion",
+ "ed25519-dalek",
  "jolt-inlines-sha2",
  "jolt-sdk",
 ]
@@ -477,6 +478,7 @@ version = "0.1.0"
 dependencies = [
  "arbor-core",
  "arbor-policy",
+ "jolt-inlines-blake3",
  "jolt-inlines-p256",
  "jolt-sdk",
  "serde",
@@ -564,6 +566,7 @@ version = "0.1.0"
 dependencies = [
  "arbor-core",
  "arbor-policy",
+ "jolt-inlines-blake3",
  "jolt-inlines-p256",
  "jolt-inlines-secp256k1",
  "jolt-sdk",
@@ -590,7 +593,9 @@ name = "arbor-policy"
 version = "0.1.0"
 dependencies = [
  "arbor-core",
+ "blake3",
  "ed25519-dalek",
+ "jolt-inlines-blake3",
  "jolt-inlines-p256",
  "jolt-inlines-secp256k1",
  "jolt-inlines-sha2",
@@ -607,6 +612,7 @@ dependencies = [
  "arbor-core",
  "arbor-policy",
  "ed25519-dalek",
+ "jolt-inlines-blake3",
  "jolt-inlines-p256",
  "jolt-inlines-secp256k1",
  "jolt-inlines-sha2",
@@ -1229,6 +1235,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "blake3"
+version = "1.8.9"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "68fe79e887dd9b3d00ffb29973ff39df3d99b81e6fefbde49636989bd56264d6"
+dependencies = [
+ "arrayvec",
+ "cc",
+ "cfg-if",
+ "constant_time_eq",
+ "cpufeatures 0.3.1",
+]
+
+[[package]]
 name = "block-buffer"
 version = "0.10.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1436,6 +1455,15 @@ name = "const-oid"
 version = "0.10.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "be95d4a884358a21a199689323c29e9256b4a1b315e22f183d155422041d3a9a"
+
+[[package]]
+name = "constant_time_eq"
+version = "0.6.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "144e7f1de087984240b7816d47f698b414979faa6f40839c5b86d6bd47db57b7"
+dependencies = [
+ "rustversion",
+]
 
 [[package]]
 name = "cpp_demangle"
@@ -2697,6 +2725,14 @@ dependencies = [
  "thiserror",
  "tracer",
  "tracing",
+]
+
+[[package]]
+name = "jolt-inlines-blake3"
+version = "0.1.0"
+source = "git+https://github.com/a16z/jolt?rev=00df7b6712cb5a79ecbdb4fb4c52ae9f4b050b8d#00df7b6712cb5a79ecbdb4fb4c52ae9f4b050b8d"
+dependencies = [
+ "jolt-inlines-sdk",
 ]
 
 [[package]]

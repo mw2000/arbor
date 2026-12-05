@@ -34,7 +34,7 @@
 //! Encoding, all integers little-endian:
 //!
 //! ```text
-//! magic          8 bytes  "arbor/p2"
+//! magic          8 bytes  "arbor/p3"
 //! meta           the State meta encoding (with the whole state's counts)
 //! opened_count   u32      at most STATE_ACCOUNTS_MAX
 //! opened         opened_count x { account u64, balance i64, flags u8 },
@@ -51,12 +51,12 @@ use crate::accounts_tree::{self, bit, shares_prefix, AccountLeaf, Subtree};
 use crate::balances::{PolicyState, StateError};
 use crate::batch::{check_batch, Leaf, Rejection, Window};
 use crate::codec::{put_i64, put_u32, put_u64, put_u8, strictly_increasing, DecodeError, Reader};
-use crate::hash::{sha256, Hash};
+use crate::hash::{sha256, Digest, Hash};
 use crate::state::{decode_meta, Salt, State, StateCommitment, ACCOUNT_FLAGS_ALL};
 use crate::{ACCOUNT_FLAG_ONBOARDED, STATE_ACCOUNTS_MAX};
 
 /// First bytes of a partial state encoding.
-pub const PARTIAL_MAGIC: [u8; 8] = *b"arbor/p2";
+pub const PARTIAL_MAGIC: [u8; 8] = *b"arbor/p3";
 const KEY_BITS: u32 = 256;
 
 const TAG_NODE: u8 = 0;
@@ -68,7 +68,7 @@ const TAG_OPENED: u8 = 3;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TreeItem {
     Node,
-    Hash(Hash),
+    Hash(Digest),
     Leaf(AccountLeaf),
     Opened,
 }
@@ -91,7 +91,7 @@ pub struct PartialState {
     items: Vec<TreeItem>,
     /// `(key, leaf hash)` of each `TreeItem::Leaf`, in item order: neighbors
     /// never change, so they are hashed once, not on every walk.
-    neighbors: Vec<(Hash, Hash)>,
+    neighbors: Vec<(Digest, Digest)>,
     /// The root while no opened account has changed since decoding or
     /// opening, so committing to the state before a batch walks the tree once.
     root_unchanged: Option<Hash>,
@@ -144,8 +144,10 @@ impl PartialState {
         let neighbors = items
             .iter()
             .filter_map(|item| match item {
-                TreeItem::Leaf(leaf) if present(leaf) => Some((leaf.key(), leaf.hash())),
-                TreeItem::Leaf(_) => Some(([0; 32], [0; 32])),
+                TreeItem::Leaf(leaf) if present(leaf) => {
+                    Some((Digest(leaf.key()), Digest(leaf.hash())))
+                }
+                TreeItem::Leaf(_) => Some((Digest([0; 32]), Digest([0; 32]))),
                 _ => None,
             })
             .collect();
@@ -184,7 +186,7 @@ impl PartialState {
                 TreeItem::Node => put_u8(&mut out, TAG_NODE),
                 TreeItem::Hash(hash) => {
                     put_u8(&mut out, TAG_HASH);
-                    out.extend_from_slice(hash);
+                    out.extend_from_slice(&hash.0);
                 }
                 TreeItem::Leaf(leaf) => {
                     put_u8(&mut out, TAG_LEAF);
@@ -253,71 +255,79 @@ impl PartialState {
     /// The account tree root from the proof and the current opened values.
     /// Fails only on a malformed proof, whatever the values.
     pub fn root(&self) -> Result<Hash, DecodeError> {
-        let iv = accounts_tree::node_iv();
         let mut tasks: Vec<Task> = Vec::with_capacity(2 * KEY_BITS as usize + 2);
         let mut results: Vec<Subtree> = Vec::with_capacity(KEY_BITS as usize + 2);
         let mut items = self.items.iter();
         let mut neighbors = self.neighbors.iter();
+        // The path to the current position. Pre-order entry sets bit
+        // `depth - 1`; deeper bits are stale but never read at `depth`.
+        let mut path: Hash = [0; 32];
         tasks.push(Task::Enter {
             lo: 0,
             hi: self.by_key.len(),
             depth: 0,
-            path: [0; 32],
+            right: false,
         });
         // Each item is entered once, and each Node adds one Combine.
         for _ in 0..2 * self.items.len() + 1 {
             let Some(task) = tasks.pop() else {
                 break;
             };
-            let (lo, hi, depth, path) = match task {
+            let (lo, hi, depth, right) = match task {
                 Task::Combine => {
                     let right = results.pop().expect("right child");
                     let left = results.pop().expect("left child");
-                    results.push(accounts_tree::combine(&iv, left, right));
+                    results.push(accounts_tree::combine(left, right));
                     continue;
                 }
                 Task::Enter {
                     lo,
                     hi,
                     depth,
-                    path,
-                } => (lo, hi, depth, path),
+                    right,
+                } => (lo, hi, depth, right),
             };
-            match *items.next().ok_or(DecodeError::Truncated)? {
+            if depth > 0 {
+                let (byte, mask) = (((depth - 1) / 8) as usize, 0x80u8 >> ((depth - 1) % 8));
+                path[byte] = if right {
+                    path[byte] | mask
+                } else {
+                    path[byte] & !mask
+                };
+            }
+            match items.next().ok_or(DecodeError::Truncated)? {
                 TreeItem::Node => {
                     if depth >= KEY_BITS - 1 {
                         return Err(DecodeError::Invalid);
                     }
                     let split =
                         lo + self.by_key[lo..hi].partition_point(|&i| !bit(&self.keys[i], depth));
-                    let mut right = path;
-                    right[(depth / 8) as usize] |= 0x80 >> (depth % 8);
                     tasks.push(Task::Combine);
                     tasks.push(Task::Enter {
                         lo: split,
                         hi,
                         depth: depth + 1,
-                        path: right,
+                        right: true,
                     });
                     tasks.push(Task::Enter {
                         lo,
                         hi: split,
                         depth: depth + 1,
-                        path,
+                        right: false,
                     });
                 }
-                TreeItem::Hash(hash) => {
-                    if lo != hi || hash == accounts_tree::ACCOUNTS_ROOT_EMPTY {
+                TreeItem::Hash(digest) => {
+                    if lo != hi || digest.0 == accounts_tree::ACCOUNTS_ROOT_EMPTY {
                         return Err(DecodeError::Invalid);
                     }
-                    results.push(Subtree::Node(hash));
+                    results.push(Subtree::Node(*digest));
                 }
                 TreeItem::Leaf(leaf) => {
                     let neighbor = *neighbors.next().expect("one per leaf item");
-                    self.check_neighbor(&leaf, &neighbor.0, &path, lo, hi, depth)?;
-                    results.push(self.terminal(&iv, lo, hi, depth, Some(neighbor)));
+                    self.check_neighbor(leaf, &neighbor.0 .0, &path, lo, hi, depth)?;
+                    results.push(self.terminal(lo, hi, depth, Some(neighbor)));
                 }
-                TreeItem::Opened => results.push(self.terminal(&iv, lo, hi, depth, None)),
+                TreeItem::Opened => results.push(self.terminal(lo, hi, depth, None)),
             }
         }
         if !tasks.is_empty() {
@@ -357,20 +367,34 @@ impl PartialState {
     /// `by_key[lo..hi]` and `neighbor`, if any.
     fn terminal(
         &self,
-        iv: &Hash,
         lo: usize,
         hi: usize,
         depth: u32,
-        neighbor: Option<(Hash, Hash)>,
+        neighbor: Option<(Digest, Digest)>,
     ) -> Subtree {
-        let mut keyed: Vec<(Hash, Hash)> = self.by_key[lo..hi]
+        let opened = &self.by_key[lo..hi];
+        let present_count = opened.iter().filter(|&&i| present(&self.opened[i])).count();
+        // Almost every terminal holds at most one account: no tree to build.
+        match (present_count, neighbor) {
+            (0, None) => return Subtree::Empty,
+            (0, Some((_, digest))) => return Subtree::Leaf(digest),
+            (1, None) => {
+                let i = *opened
+                    .iter()
+                    .find(|&&i| present(&self.opened[i]))
+                    .expect("one");
+                return Subtree::Leaf(Digest(self.opened[i].hash()));
+            }
+            _ => {}
+        }
+        let mut keyed: Vec<(Hash, Hash)> = opened
             .iter()
             .filter(|&&i| present(&self.opened[i]))
             .map(|&i| (self.keys[i], self.opened[i].hash()))
-            .chain(neighbor)
+            .chain(neighbor.map(|(key, hash)| (key.0, hash.0)))
             .collect();
         keyed.sort_unstable_by_key(|(key, _)| *key);
-        accounts_tree::subtree(iv, &keyed, depth)
+        accounts_tree::subtree(&keyed, depth)
     }
 }
 
@@ -503,13 +527,14 @@ impl PolicyState for Recording {
 }
 
 enum Task {
-    /// The next item covers the subtree at `path` (its first `depth` bits)
-    /// that the opened accounts `by_key[lo..hi]` lead into.
+    /// The next item covers the subtree at `depth`, the `right` or left
+    /// child of its parent, that the opened accounts `by_key[lo..hi]` lead
+    /// into.
     Enter {
         lo: usize,
         hi: usize,
         depth: u32,
-        path: Hash,
+        right: bool,
     },
     Combine,
 }
@@ -546,7 +571,7 @@ fn read_items(reader: &mut Reader<'_>, opened_count: u32) -> Result<Vec<TreeItem
     for _ in 0..count {
         items.push(match reader.u8()? {
             TAG_NODE => TreeItem::Node,
-            TAG_HASH => TreeItem::Hash(reader.array()?),
+            TAG_HASH => TreeItem::Hash(Digest(reader.array()?)),
             TAG_LEAF => TreeItem::Leaf(read_leaf(reader)?),
             TAG_OPENED => TreeItem::Opened,
             _ => return Err(DecodeError::BadTag),
@@ -565,7 +590,6 @@ fn prune(leaves: &[(Hash, AccountLeaf)], opened_keys: &[Hash]) -> Vec<TreeItem> 
         opened_hi: usize,
         depth: u32,
     }
-    let iv = accounts_tree::node_iv();
     let mut items = Vec::new();
     let mut tasks = Vec::with_capacity(KEY_BITS as usize + 2);
     tasks.push(Enter {
@@ -595,7 +619,7 @@ fn prune(leaves: &[(Hash, AccountLeaf)], opened_keys: &[Hash]) -> Vec<TreeItem> 
             (1, _) => TreeItem::Leaf(real[0].1),
             (_, true) => {
                 let keyed: Vec<(Hash, Hash)> = real.iter().map(|(k, l)| (*k, l.hash())).collect();
-                TreeItem::Hash(accounts_tree::subtree(&iv, &keyed, depth).hash())
+                TreeItem::Hash(Digest(accounts_tree::subtree(&keyed, depth).hash()))
             }
             (_, false) => {
                 let split = lo + real.partition_point(|(k, _)| !bit(k, depth));
@@ -747,7 +771,7 @@ mod tests {
         };
         // The whole tree as one hash: an opened path must be walked.
         assert_eq!(
-            root(&|items| *items = vec![TreeItem::Hash(state.accounts_root())]),
+            root(&|items| *items = vec![TreeItem::Hash(Digest(state.accounts_root()))]),
             Err(DecodeError::Invalid)
         );
         // An opened account passed as a neighbor leaf as well.
@@ -770,7 +794,7 @@ mod tests {
             Err(DecodeError::TrailingBytes)
         );
         let mut bytes = honest.encode();
-        bytes[..8].copy_from_slice(b"arbor/v2");
+        bytes[..8].copy_from_slice(b"arbor/v3");
         assert_eq!(PartialState::decode(&bytes), Err(DecodeError::BadHeader));
     }
 }

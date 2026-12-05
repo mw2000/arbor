@@ -54,7 +54,7 @@ see [What a verifier checks](#what-a-verifier-checks).
   "format": "arbor-proof",
   "version": 2,
   "statement": {
-    "version": 5,
+    "version": 6,
     "tree_size_old": 0,
     "tree_size_new": 3,
     "root_old": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
@@ -68,6 +68,10 @@ see [What a verifier checks](#what-a-verifier-checks).
       "window_not_after": 1796169599,
       "entry_count": 3,
       "manifest_count": 0,
+      "policy_id_after": "5c0e…",
+      "transition_index": null,
+      "pending_policy_id": null,
+      "pending_effective_time": 0,
       "entries_pending": 0
     }
   },
@@ -86,12 +90,12 @@ see [What a verifier checks](#what-a-verifier-checks).
 | Field | Meaning |
 | --- | --- |
 | `statement` | The public `arbor_core::AppendStatement`, exactly what the Jolt guest committed to. The zero-knowledge proof attests to it and nothing else. |
-| `statement.version` | Statement format version. Version 3 hides the frontier and the entries and records `leaf_mode`. Version 4 adds `policy.entries_pending`. Version 5 (current) adds `policy.manifest_count`. |
+| `statement.version` | Statement format version. Version 3 hides the frontier and the entries and records `leaf_mode`. Version 4 adds `policy.entries_pending`. Version 5 adds `policy.manifest_count`. Version 6 (current) adds the policy transition fields `policy_id_after`, `transition_index`, `pending_policy_id`, and `pending_effective_time`. |
 | `statement.leaf_mode` | `"committed"`: each appended leaf is `SHA-256("arbor/leaf/v1" \|\| nonce \|\| entry)` for a random 32-byte nonce, and the policy ran over the entries. `"plain"`: each leaf is the entry itself, for logs whose leaves are public anyway. |
 | `statement.tree_size_old`, `root_old` | The tree the batch starts from. A verifier must compare these with a root it already trusts: the previous batch's `root_new`, or the empty tree at size 0. |
 | `statement.tree_size_new`, `root_new` | The tree after appending `tree_size_new - tree_size_old` leaves. |
-| `statement.policy` | `null` when no policy was checked. Otherwise: the policy ID; salted commitments to the private policy state before and after the batch; the public timestamp window; the number of leaves checked (`entry_count`); how many of them are signed manifests rather than entries (`manifest_count`, so the batch logged `entry_count - manifest_count` entries); and `entries_pending`, the entries at the end of the batch covered by a signed manifest whose digest is not yet checked. Those entries are not yet proven signed: a later batch that completes the manifest proves them. |
-| `verifier_key_id` | SHA-256 of the verifier key (`arbor_verify::Verifier::key_id`) the prover used. For this release it must be `APPEND_VERIFIER_KEY_ID` (`f8bed658…`), which anyone regenerates from the source and the public Dory seed `arbor/dory/v1` ([privacy.md](privacy.md#no-trusted-setup)). Verifiers compare it with their own key's ID for a clear error. They still verify the proof under their own key, never under one the file names. |
+| `statement.policy` | `null` when no policy was checked. Otherwise: the policy ID; salted commitments to the private policy state before and after the batch; the public timestamp window; the number of leaves checked (`entry_count`); how many of them are signed manifests rather than entries (`manifest_count`, so the batch logged `entry_count - manifest_count` entries); and `entries_pending`, the entries at the end of the batch covered by a signed manifest whose digest is not yet checked. Those entries are not yet proven signed: a later batch that completes the manifest proves them. Policy transitions: `policy_id_after` is the policy in force after the batch, equal to `policy_id` unless a signed transition switched it; `transition_index` is the batch-relative leaf at which it switched (at most one per batch, `null` without one); `pending_policy_id` and `pending_effective_time` announce a change that takes effect later (`null` and 0 when none), so auditors see it during its delay. |
+| `verifier_key_id` | SHA-256 of the verifier key (`arbor_verify::Verifier::key_id`) the prover used. For this release it must be `APPEND_VERIFIER_KEY_ID` (`de2829eb…`), which anyone regenerates from the source and the public Dory seed `arbor/dory/v1` ([privacy.md](privacy.md#no-trusted-setup)). Verifiers compare it with their own key's ID for a clear error. They still verify the proof under their own key, never under one the file names. |
 | `proof` | The Jolt proof (`jolt_sdk::serialize_verifier_object`), base64. |
 | `policy` | The canonical policy encoding (`arbor_policy::Policy::encode`), hex, or `null`. Its policy ID (`SHA-256("arbor/policy-id/v1" ‖ bytes)`) must equal `statement.policy.policy_id`, so an auditor can read the exact rules that were proven. |
 | `anchor` | What ties `root_new` to a tree head the log committed to, or `null`. See below. |
@@ -141,7 +145,7 @@ receives it.
 {
   "format": "arbor-receipt",
   "version": 2,
-  "statement": { "version": 5, "leaf_mode": "committed", "...": "same as the proof file" },
+  "statement": { "version": 6, "leaf_mode": "committed", "...": "same as the proof file" },
   "leaf_index": 1,
   "inclusion": ["5d2c…", "ab31…"],
   "entry": "6172626f722f6531…",
@@ -167,7 +171,7 @@ entries' commitments and reveal nothing about those entries.
 order:
 
 1. The file parses (format, version, shapes, limits).
-2. `statement.version` is 4, and `tree_size_new ≥ tree_size_old`. An auditor
+2. `statement.version` is 6, and `tree_size_new ≥ tree_size_old`. An auditor
    that expects a private log also requires `leaf_mode` to be `"committed"`
    (`arbor` does unless given `--allow-plain-leaves`).
 3. `verifier_key_id` equals the ID of the auditor's verifier key, and that
@@ -182,8 +186,8 @@ order:
 5. The zero-knowledge proof verifies under the auditor's key. The proof must
    be a BlindFold proof, and the guest must not have panicked.
 6. Chain: `tree_size_old` and `root_old` equal the previous batch's
-   `tree_size_new` and `root_new`, and `state_before` equals the previous
-   `state_after`. The first batch must start from a trusted start the auditor
+   `tree_size_new` and `root_new`, `state_before` equals the previous
+   `state_after`, and `policy_id` equals the previous `policy_id_after`. The first batch must start from a trusted start the auditor
    names explicitly: the empty tree and
    `arbor_policy::State::genesis_commitment()` (`--genesis`), a tree head they
    trust (`--trusted-root`), a proof file they already verified (`--after`), or

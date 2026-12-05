@@ -352,6 +352,16 @@ struct PolicyWire {
     /// rejects its version precisely.
     #[serde(default)]
     manifest_count: u32,
+    /// Absent before statement v6 (then the same as `policy_id`), as are the
+    /// three fields below; the verifier rejects such a file's version.
+    #[serde(default)]
+    policy_id_after: Option<String>,
+    #[serde(default)]
+    transition_index: Option<u32>,
+    #[serde(default)]
+    pending_policy_id: Option<String>,
+    #[serde(default)]
+    pending_effective_time: u64,
     /// Absent before statement v4; a v3 file still parses and the verifier
     /// rejects its version precisely.
     #[serde(default)]
@@ -390,6 +400,10 @@ impl From<&AppendStatement> for StatementWire {
                 window_not_after: policy.window_not_after,
                 entry_count: policy.entry_count,
                 manifest_count: policy.manifest_count,
+                policy_id_after: Some(hex(&policy.policy_id_after)),
+                transition_index: policy.transition_index,
+                pending_policy_id: policy.pending_policy_id.map(|id| hex(&id)),
+                pending_effective_time: policy.pending_effective_time,
                 entries_pending: policy.entries_pending,
             }),
         }
@@ -410,6 +424,16 @@ impl StatementWire {
                 window_not_after: policy.window_not_after,
                 entry_count: policy.entry_count,
                 manifest_count: policy.manifest_count,
+                policy_id_after: match &policy.policy_id_after {
+                    Some(id) => hash("statement.policy.policy_id_after", id)?,
+                    None => hash("statement.policy.policy_id", &policy.policy_id)?,
+                },
+                transition_index: policy.transition_index,
+                pending_policy_id: match &policy.pending_policy_id {
+                    Some(id) => Some(hash("statement.policy.pending_policy_id", id)?),
+                    None => None,
+                },
+                pending_effective_time: policy.pending_effective_time,
                 entries_pending: policy.entries_pending,
             }),
             None => None,
@@ -567,6 +591,10 @@ mod tests {
                     window_not_after: 20,
                     entry_count: 2,
                     manifest_count: 0,
+                    policy_id_after: [3; 32],
+                    transition_index: None,
+                    pending_policy_id: None,
+                    pending_effective_time: 0,
                     entries_pending: 1,
                 }),
             },

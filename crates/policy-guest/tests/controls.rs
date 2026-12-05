@@ -11,6 +11,7 @@
 //! two batch sizes, so it cancels out. The guest must reach the native
 //! statement on accepted batches and panic where native rejects.
 
+extern crate jolt_inlines_blake3;
 extern crate jolt_inlines_p256;
 extern crate jolt_inlines_secp256k1;
 extern crate jolt_inlines_sha2;

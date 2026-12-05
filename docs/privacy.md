@@ -143,10 +143,10 @@ guest's `#[jolt::provable]` attributes and `--features guest`. The repo pins all
 
 | Pin | Value |
 | --- | --- |
-| `APPEND_GUEST_ELF_SHA256` | `8d3758dede65c502f58437125fe00c88cbfed7230e30e60709ccba3dd6a1da7e` |
-| `APPEND_VERIFIER_KEY_ID` | `f8bed65890326daffaa75985b5d514ac4be6ed7d5b944cb593102e9d7b3986f5` |
-| `DISCLOSURE_GUEST_ELF_SHA256` | `cb13a470ea71ac9d5c5900daac86f0d83bb91abc8b3c87b8bb5bc9b08d349270` |
-| `DISCLOSURE_VERIFIER_KEY_ID` | `fe16dc4fca1b671180ec11d3cf05ee8a1999080a87f5e41a89f0ffa3e5b17603` |
+| `APPEND_GUEST_ELF_SHA256` | `e7f392bc8e2aa0c92d4d30e1f46bc5f98f15293ef244ef73ea8aca457c53ebf9` |
+| `APPEND_VERIFIER_KEY_ID` | `de2829eb84ddcebf62e5ae5e9e71643b87c41911ab0df211a7e632ed1d184e32` |
+| `DISCLOSURE_GUEST_ELF_SHA256` | `abbb4656a570ba95921024edc3fefd5a1be886e7241b26ee698b0d68d31f7733` |
+| `DISCLOSURE_VERIFIER_KEY_ID` | `f59ae7d09028a08bcf60f41b956716ba5a4b843b6e627f6db35834afc3b1df17` |
 
 The CI job "Verifier keys reproduce from public data" deletes the Dory cache,
 rebuilds both guests in an empty directory, and compares all four.
@@ -195,9 +195,12 @@ mechanism each:
 ### What makes them sound
 
 - **Balance.** The guest decodes the private bytes as a canonical
-  `arbor_policy::State` (state v2) and recomputes its commitment
-  `SHA-256("arbor/state/v2" || salt || SHA-256(meta) || accounts_root)`,
-  where `accounts_root` is the sparse Merkle root over every account. The
+  `arbor_policy::State` (state v3) and recomputes its commitment
+  `SHA-256("arbor/state/v3" || salt || SHA-256(meta) || accounts_root)`,
+  where `accounts_root` is the sparse Merkle root over every account
+  (account keys, leaves, and nodes are each one BLAKE3 `keyed_hash` of a
+  64-byte block under a separate public key; the collision argument is at
+  the top of `crates/policy/src/accounts_tree.rs`). The
   witness is usually a `PartialState`: the meta and the one account, with a
   multiproof the guest walks from the root along the account's key, so the
   root, and hence the commitment, comes out right only if the opened balance
@@ -310,12 +313,13 @@ manifests still supports absence claims.
 - **One proof's capacity.** Under the 2^24 trace cap, one range disclosure
   covers about 750 ledger entries (`docs/benchmarks.md`); longer ranges are
   split and concatenated. A balance disclosure opens one account of the
-  state with a multiproof (`PartialState`), so it costs about 132,000
+  state with a multiproof (`PartialState`), so it costs about 56,000
   cycles even at the 65,536-account maximum. A policed append opens only
-  the accounts its batch touches, about 140,000 to 300,000 cycles per
-  two-account transfer (depending on state size), so one proof holds about
-  112 transfers over 1,024 accounts or 52 over 65,536. Larger batches are
-  split into several proofs, which chain.
+  the accounts its batch touches. One proof holds about 380 ledger
+  transfers over 1,024 accounts or 195 over 65,536, and under the full
+  signed-manifest policy (Ed25519 signers, strict time, manifests, ledger)
+  about 295 entries over 1,024 accounts or 175 over 65,536. Larger batches
+  are split into several proofs, which chain.
 - **Membership of a specific entry** an owner holds is cheaper as an
   `EntryReceipt` (no proof at all). Range membership is for a third party who
   asks "is there an entry with ID I" without being given the entry.

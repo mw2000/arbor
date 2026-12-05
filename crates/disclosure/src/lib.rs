@@ -28,6 +28,8 @@
 extern crate alloc;
 // Registers the P-256 inlines on hosts; see Cargo.toml.
 #[cfg(not(any(target_arch = "riscv32", target_arch = "riscv64")))]
+extern crate jolt_inlines_blake3;
+#[cfg(not(any(target_arch = "riscv32", target_arch = "riscv64")))]
 extern crate jolt_inlines_p256;
 
 #[cfg(not(feature = "guest"))]

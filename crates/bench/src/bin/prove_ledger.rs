@@ -3,8 +3,13 @@
 //! process so the peak resident memory belongs to that run alone.
 //!
 //! ```sh
-//! cargo run --release -p arbor-bench --bin prove_ledger -- <entries> <accounts> [partial|full]
+//! cargo run --release -p arbor-bench --bin prove_ledger -- <entries> <accounts> [partial|full] [manifest]
 //! ```
+//!
+//! `manifest` checks the full signed-manifest policy instead of the ledger
+//! rule alone: an Ed25519 signer allowlist, strictly increasing timestamps,
+//! signed manifests of up to `MANIFEST_ENTRIES` entries (one manifest leaf
+//! ahead of the entries it covers), and the ledger rule.
 //!
 //! `partial` (the default) hands the guest only the accounts the batch
 //! touches, opened against the account tree (`arbor_policy::open_for_batch`);
@@ -22,8 +27,8 @@ use arbor_core::{
 };
 use arbor_policy::rules::ledger::{encode_postings, Posting, Side};
 use arbor_policy::{
-    open_for_batch, CommittedLeaf, EntryBuilder, LedgerRule, Policy, State, Window,
-    STATE_ACCOUNTS_MAX,
+    build_manifest, open_for_batch, CommittedLeaf, EntryBuilder, LedgerRule, ManifestRule, Policy,
+    SignerKey, SignerRule, State, TimeRule, Window, STATE_ACCOUNTS_MAX,
 };
 use arbor_verify::Verifier;
 use jolt_sdk::PrivateInput;
@@ -33,6 +38,7 @@ const POSTINGS_TAG: u16 = 7;
 const TREE_SIZE_OLD: u64 = 1_000_003;
 const ENTRIES_MAX: u64 = 4096;
 const BALANCE_START: i64 = 1_000_000;
+const MANIFEST_ENTRIES: u64 = 256;
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
@@ -45,12 +51,18 @@ fn main() {
         mode == "partial" || mode == "full",
         "mode must be partial or full"
     );
+    let manifests = args.get(4).is_some_and(|a| a == "manifest");
+    let manifest_count = if manifests {
+        entries_count.div_ceil(MANIFEST_ENTRIES)
+    } else {
+        0
+    };
 
-    let witness = witness(entries_count, accounts, mode == "partial");
+    let witness = witness(entries_count, accounts, mode == "partial", manifests);
     let witness_bytes = jolt_sdk::postcard::to_stdvec(&witness).unwrap().len();
     let prefix = format!(
         "\"entries\":{entries_count},\"accounts\":{accounts},\"state\":\"{mode}\",\
-\"witness_bytes\":{witness_bytes}"
+\"manifests\":{manifest_count},\"witness_bytes\":{witness_bytes}"
     );
     let trace_length = guest::analyze_prove_append(PrivateInput::new(witness.clone())).trace_len();
     if std::env::var_os("ARBOR_BENCH_TRACE_ONLY").is_some() {
@@ -91,25 +103,60 @@ fn main() {
 }
 
 /// Transfers between pseudo-random funded accounts, onto a log of
-/// `TREE_SIZE_OLD` leaves.
-fn witness(entries_count: u64, accounts: u64, partial: bool) -> AppendWitness {
-    let policy = Policy {
+/// `TREE_SIZE_OLD` leaves; with `manifests`, signed manifests cover them.
+fn witness(entries_count: u64, accounts: u64, partial: bool, manifests: bool) -> AppendWitness {
+    let key = ed25519_dalek::SigningKey::from_bytes(&[7; 32]);
+    let signer = key.verifying_key().to_bytes();
+    let mut policy = Policy {
         ledger: Some(LedgerRule {
             postings_tag: POSTINGS_TAG,
             issuers: vec![],
         }),
         ..Policy::default()
     };
+    if manifests {
+        policy.signer = Some(SignerRule::new(vec![SignerKey::Ed25519(signer)]));
+        policy.time = Some(TimeRule { strict: true });
+        policy.manifest = Some(ManifestRule {
+            entries_max: MANIFEST_ENTRIES as u16,
+        });
+    }
     let mut state = State::default();
     for account in 0..accounts {
         state.set_balance(account, BALANCE_START).unwrap();
     }
-    let entries: Vec<CommittedEntry> = (0..entries_count)
+    let transfers: Vec<CommittedEntry> = (0..entries_count)
         .map(|i| CommittedEntry {
             nonce: [i as u8; 32],
-            entry: transfer(i, (i * 7919) % accounts, (i * 104_729 + 1) % accounts),
+            entry: transfer(
+                &signer,
+                manifests,
+                1 + i,
+                (i * 7919) % accounts,
+                (i * 104_729 + 1) % accounts,
+            ),
         })
         .collect();
+    let entries = if manifests {
+        let mut entries = Vec::new();
+        for (index, chunk) in transfers.chunks(MANIFEST_ENTRIES as usize).enumerate() {
+            let commitments: Vec<_> = chunk.iter().map(CommittedEntry::leaf).collect();
+            let seq = index as u64 + 1;
+            // Signed once its entries exist: no covered entry is later.
+            let time = (index as u64) * MANIFEST_ENTRIES + chunk.len() as u64;
+            let manifest = build_manifest(&policy.id(), &signer, seq, time, &commitments, |m| {
+                ed25519_dalek::Signer::sign(&key, m).to_bytes()
+            });
+            entries.push(CommittedEntry {
+                nonce: [0xA0 ^ index as u8; 32],
+                entry: manifest,
+            });
+            entries.extend_from_slice(chunk);
+        }
+        entries
+    } else {
+        transfers
+    };
     let leaves: Vec<_> = entries.iter().map(CommittedEntry::leaf).collect();
     let opened: Vec<CommittedLeaf<'_>> = entries
         .iter()
@@ -147,7 +194,8 @@ fn witness(entries_count: u64, accounts: u64, partial: bool) -> AppendWitness {
 }
 
 /// A one-unit transfer; `from == to` nets to nothing, which the rule allows.
-fn transfer(timestamp: u64, from: u64, to: u64) -> Vec<u8> {
+/// Entries a manifest covers carry no signature of their own (all zeros).
+fn transfer(signer: &[u8; 32], covered: bool, timestamp: u64, from: u64, to: u64) -> Vec<u8> {
     let postings = encode_postings(&[
         Posting {
             account: from,
@@ -162,7 +210,7 @@ fn transfer(timestamp: u64, from: u64, to: u64) -> Vec<u8> {
     ]);
     EntryBuilder::new(timestamp)
         .field(POSTINGS_TAG, postings)
-        .build(&[0xC3; 32], |_| [0x3C; 64])
+        .build(signer, |_| if covered { [0; 64] } else { [0x3C; 64] })
 }
 
 /// Peak resident set size of this process (Linux `VmHWM`), in MiB.

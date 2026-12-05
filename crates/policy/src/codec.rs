@@ -33,7 +33,6 @@ impl<'a> Reader<'a> {
         Self { bytes, offset: 0 }
     }
 
-    #[cfg(test)]
     pub(crate) fn offset(&self) -> usize {
         self.offset
     }

@@ -1,4 +1,4 @@
-//! Private state that rules carry from one batch to the next (state v2).
+//! Private state that rules carry from one batch to the next (state v3).
 //!
 //! The state has two parts. The **meta** holds everything but per-account
 //! data; the **accounts** are committed in a sparse Merkle tree
@@ -9,7 +9,7 @@
 //!
 //! ```text
 //! meta:
-//!   magic               8 bytes  "arbor/v2"
+//!   magic               8 bytes  "arbor/v3"
 //!   has_timestamp       bool
 //!   last_timestamp      u64      0 when has_timestamp is false
 //!   account_count       u32      at most STATE_ACCOUNTS_MAX
@@ -23,6 +23,10 @@
 //!   opens               open_count x { role u8, policy_id 32, signer 32, time u64,
 //!                       count u16, covered u16, digest 32, link 32 }, roles strictly
 //!                       increasing, 1 <= count <= MANIFEST_ENTRIES_MAX, covered < count
+//!   has_pending         bool
+//!   pending             { policy_id 32, effective_time u64 }, all zeros when
+//!                       has_pending is false: a policy transition the
+//!                       governance admins announced, not yet in force
 //! accounts (full encoding only, after the meta):
 //!   account_count x { account u64, balance i64, flags u8 }, accounts strictly
 //!   increasing, balance != 0 || flags != 0, flags only bit 0 (onboarded)
@@ -37,7 +41,7 @@
 //! encoding. Proofs never reveal the state. They expose
 //!
 //! ```text
-//! SHA-256("arbor/state/v2" || salt || SHA-256(meta) || accounts_root)
+//! SHA-256("arbor/state/v3" || salt || SHA-256(meta) || accounts_root)
 //! ```
 //!
 //! with a fresh random salt per batch, so equal states do not produce equal
@@ -46,8 +50,10 @@
 //! [`State::genesis_commitment`], the empty state under the all-zero salt,
 //! which anyone can recompute.
 //!
-//! State v1 (magics "arbor/s1" and "arbor/s2", a hash over the whole
-//! encoding) no longer decodes; chains started under it restart from genesis.
+//! Earlier states no longer decode, and chains started under them restart
+//! from genesis: state v1 (magics "arbor/s1" and "arbor/s2", a hash over the
+//! whole encoding) and state v2 ("arbor/v2", a SHA-256 account tree and no
+//! pending policy).
 
 use alloc::vec::Vec;
 use serde::{Deserialize, Serialize};
@@ -60,8 +66,8 @@ use crate::hash::{sha256, Hash};
 use crate::{MANIFEST_ENTRIES_MAX, OPEN_MANIFESTS_MAX, STATE_ACCOUNTS_MAX, STATE_SIGNERS_MAX};
 
 /// First bytes of every state encoding.
-pub const STATE_MAGIC: [u8; 8] = *b"arbor/v2";
-const STATE_COMMITMENT_DOMAIN: &[u8] = b"arbor/state/v2";
+pub const STATE_MAGIC: [u8; 8] = *b"arbor/v3";
+const STATE_COMMITMENT_DOMAIN: &[u8] = b"arbor/state/v3";
 /// The account flag an onboarding entry sets: the account may be a
 /// counterparty to ledger postings.
 pub const ACCOUNT_FLAG_ONBOARDED: u8 = 1;
@@ -116,6 +122,14 @@ pub struct OpenManifest {
     pub link: Hash,
 }
 
+/// A policy transition the governance admins signed with a delay: it takes
+/// effect at a transition leaf timestamped at or after `effective_time`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PendingPolicy {
+    pub policy_id: Hash,
+    pub effective_time: u64,
+}
+
 /// A signer's spending in its current limit window. The default means none.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Spend {
@@ -140,6 +154,8 @@ pub struct State {
     /// The signer manifest whose entries are still arriving: the
     /// [`OPEN_ROLE_SIGNER`] slot.
     pub open: Option<OpenManifest>,
+    /// The announced policy transition, if any.
+    pub pending: Option<PendingPolicy>,
 }
 
 impl State {
@@ -361,6 +377,7 @@ impl State {
             seqs: self.seqs.clone(),
             spends: self.spends.clone(),
             open: self.open,
+            pending: self.pending,
         }
     }
 
@@ -380,7 +397,7 @@ impl State {
         assert!(account_count <= STATE_ACCOUNTS_MAX as usize);
         let signers = self.signer_records();
         let mut out = Vec::with_capacity(
-            8 + 9 + 8 + 2 + signers.len() * SIGNER_RECORD_BYTES + 1 + OPEN_RECORD_BYTES,
+            8 + 9 + 8 + 2 + signers.len() * SIGNER_RECORD_BYTES + 1 + OPEN_RECORD_BYTES + 41,
         );
         out.extend_from_slice(&STATE_MAGIC);
         put_u8(&mut out, u8::from(self.last_timestamp.is_some()));
@@ -410,6 +427,13 @@ impl State {
             out.extend_from_slice(&open.digest);
             out.extend_from_slice(&open.link);
         }
+        put_u8(&mut out, u8::from(self.pending.is_some()));
+        let pending = self.pending.unwrap_or(PendingPolicy {
+            policy_id: [0; 32],
+            effective_time: 0,
+        });
+        out.extend_from_slice(&pending.policy_id);
+        put_u64(&mut out, pending.effective_time);
         out
     }
 
@@ -485,6 +509,16 @@ pub(crate) fn decode_meta(reader: &mut Reader<'_>) -> Result<(State, u32, u32), 
     };
     decode_signers(reader, &mut state)?;
     state.open = decode_open(reader)?;
+    let has_pending = reader.bool()?;
+    let pending = PendingPolicy {
+        policy_id: reader.array()?,
+        effective_time: reader.u64()?,
+    };
+    let zero = pending.policy_id == [0; 32] && pending.effective_time == 0;
+    if !has_pending && !zero {
+        return Err(DecodeError::NotCanonical);
+    }
+    state.pending = has_pending.then_some(pending);
     Ok((state, account_count, counterparty_count))
 }
 
@@ -602,7 +636,8 @@ mod tests {
     const SIGNER_BYTES: usize = 32 + 8 + 8 + 8 + 8;
     const OPEN_COUNT_AT: usize = SIGNERS_AT + 2 * SIGNER_BYTES;
     const MANIFEST_COUNT_AT: usize = OPEN_COUNT_AT + 1 + 1 + 32 + 32 + 8;
-    const ACCOUNTS_AT: usize = OPEN_COUNT_AT + 1 + 1 + 32 + 32 + 8 + 2 + 2 + 32 + 32;
+    const PENDING_AT: usize = OPEN_COUNT_AT + 1 + 1 + 32 + 32 + 8 + 2 + 2 + 32 + 32;
+    const ACCOUNTS_AT: usize = PENDING_AT + 1 + 32 + 8;
 
     /// Accounts 3 (balance -2, onboarded), 9 (balance 5), 12 (onboarded
     /// only); signers [3; 32] (spending only) and [9; 32] (seq only); an
@@ -650,7 +685,7 @@ mod tests {
         let bytes = state.encode();
         assert_eq!(state.encode_meta().len(), ACCOUNTS_AT);
         assert_eq!(bytes.len(), ACCOUNTS_AT + 3 * ACCOUNT_RECORD_BYTES);
-        assert_eq!(&bytes[..8], b"arbor/v2");
+        assert_eq!(&bytes[..8], b"arbor/v3");
         assert_eq!(bytes[OPEN_COUNT_AT], 1);
         assert_eq!(bytes[OPEN_COUNT_AT + 1], OPEN_ROLE_SIGNER);
         assert_eq!(State::decode(&bytes).unwrap(), state);
@@ -688,8 +723,9 @@ mod tests {
     #[test]
     fn rejects_every_second_encoding() {
         use DecodeError::*;
-        // Magic from state v1.
+        // Magics from states v1 and v2.
         assert_eq!(mutated(0, b"arbor/s2"), Err(BadHeader));
+        assert_eq!(mutated(0, b"arbor/v2"), Err(BadHeader));
         // A timestamp hidden behind has_timestamp = false.
         assert_eq!(mutated(8, &[0]), Err(NotCanonical));
         // Counts that disagree with the records.
@@ -710,6 +746,25 @@ mod tests {
         assert_eq!(mutated(ACCOUNTS_AT + 16, &[3]), Err(NotCanonical));
         assert_eq!(mutated(ACCOUNTS_AT + 2 * 17 + 16, &[0]), Err(NotCanonical));
         assert_eq!(mutated(ACCOUNTS_AT, &[10]), Err(NotCanonical));
+        // A pending policy hidden behind has_pending = false, in either field.
+        assert_eq!(mutated(PENDING_AT + 1, &[1]), Err(NotCanonical));
+        assert_eq!(mutated(PENDING_AT + 1 + 32, &[1]), Err(NotCanonical));
+        assert_eq!(mutated(PENDING_AT, &[2]), Err(BadTag));
+    }
+
+    #[test]
+    fn pending_policy_round_trips_and_changes_the_commitment() {
+        let mut state = sample();
+        let before = state.commit(&[1; 32]);
+        state.pending = Some(PendingPolicy {
+            policy_id: [7; 32],
+            effective_time: 1_000,
+        });
+        assert_eq!(State::decode(&state.encode()).unwrap(), state);
+        assert_ne!(state.commit(&[1; 32]), before);
+        let mut later = state.clone();
+        later.pending.as_mut().unwrap().effective_time += 1;
+        assert_ne!(later.commit(&[1; 32]), state.commit(&[1; 32]));
     }
 
     #[test]
@@ -768,11 +823,11 @@ mod tests {
 
     #[test]
     fn genesis_is_recomputable_from_the_layout() {
-        let mut meta = b"arbor/v2".to_vec();
-        meta.extend_from_slice(&[0; 1 + 8 + 4 + 4 + 2 + 1]);
+        let mut meta = b"arbor/v3".to_vec();
+        meta.extend_from_slice(&[0; 1 + 8 + 4 + 4 + 2 + 1 + 1 + 32 + 8]);
         assert_eq!(State::default().encode_meta(), meta);
         assert_eq!(State::default().accounts_root(), ACCOUNTS_ROOT_EMPTY);
-        let expected = sha256(&[b"arbor/state/v2", &[0; 32], &sha256(&[&meta]), &[0; 32]]);
+        let expected = sha256(&[b"arbor/state/v3", &[0; 32], &sha256(&[&meta]), &[0; 32]]);
         assert_eq!(State::genesis_commitment(), StateCommitment(expected));
     }
 

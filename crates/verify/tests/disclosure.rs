@@ -285,7 +285,9 @@ fn disclosure_proofs_carry_no_private_bytes() {
         assert!(parsed.claims.is_zk(), "prover must run with BlindFold");
         let wire = serde_json::to_vec(proof).unwrap();
         for secret in &secrets {
-            for window in secret.windows(16) {
+            // Runs of zeros are layout, not secrets (an absent pending policy
+            // is 41 zero bytes of the state), and every proof contains them.
+            for window in secret.windows(16).filter(|w| w.iter().any(|&b| b != 0)) {
                 assert!(!contains(&proof.proof_bytes, window), "proof leaks witness");
                 assert!(!contains(&wire, window), "bundle leaks witness");
             }

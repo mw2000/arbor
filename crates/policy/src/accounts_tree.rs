@@ -1,28 +1,56 @@
-//! The sparse Merkle tree that commits to every account in a policy state.
+//! The sparse Merkle tree that commits to every account in a policy state
+//! (state v3).
 //!
 //! ```text
-//! key   = SHA-256(account as u64 LE)                         256-bit path, MSB first
-//! leaf  = SHA-256("arbor/state-leaf/v2" || account || balance || flags)
-//! node  = compress(NODE_IV, left || right), NODE_IV = SHA-256("arbor/state-node/v2")
+//! key   = keyed64(KEY_KEY,  account LE || 0^56)              256-bit path, MSB first
+//! leaf  = keyed64(LEAF_KEY, account LE || balance LE || flags || 0^47)
+//! node  = keyed64(NODE_KEY, left || right)
 //! empty = 0^32
+//! keyed64(k, m) = BLAKE3 keyed_hash(k, m) for a 64-byte m: one compression
+//! KEY_KEY, LEAF_KEY, NODE_KEY = BLAKE3("arbor/state-key/v3"), BLAKE3("arbor/state-leaf/v3"),
+//!                               BLAKE3("arbor/state-node/v3")
 //! ```
 //!
 //! A subtree that holds one account is that account's leaf hash, wherever it
 //! sits; a subtree with none is `empty`; any other subtree is a node. The
 //! shape depends only on the set of keys, so each state has one root. Hashed
 //! keys put each account about log2(n) + 1 levels deep whatever account IDs
-//! the operator picks, so an opening costs about that many compressions.
+//! the operator picks, so an opening costs about that many hashes.
 //!
-//! A node is one SHA-256 compression from a domain-specific chaining value,
-//! so it cannot equal a leaf (a full, padded SHA-256 from the standard IV)
-//! without a compression-function collision.
+//! Why BLAKE3: inside the Jolt guest one BLAKE3 keyed64 call is 675 cycles,
+//! against 2,105 for one SHA-256 compression and 3,058 for Keccak-f
+//! (`docs/benchmarks.md`), and every hash here is exactly one call.
+//!
+//! Security. Each hash is BLAKE3 in its standard keyed mode over one fixed
+//! 64-byte block, with a public key per domain. Keyed BLAKE3 is a PRF and,
+//! with a public key, a collision-resistant hash as strong as BLAKE3 itself;
+//! different keys make the three domains independent functions, so a leaf
+//! cannot collide with a node or a key without a BLAKE3 collision across
+//! keys, which is as hard as one under a single key (the key is the
+//! compression's chaining value, like an IV). Every input has a fixed
+//! length and an injective layout, so equal hashes of different trees imply
+//! a collision in one call. `empty` = 0^32 would need a BLAKE3 preimage of
+//! zero. 128-bit collision security, the same as SHA-256's.
 
 use alloc::vec::Vec;
 
-use crate::hash::{compress, sha256, Hash};
+use crate::hash::{keyed64, keyed64_digests, keyed64_pair, Digest, Hash};
 
-const LEAF_DOMAIN: &[u8] = b"arbor/state-leaf/v2";
-const NODE_DOMAIN: &[u8] = b"arbor/state-node/v2";
+/// BLAKE3("arbor/state-key/v3"): the key that derives account keys.
+pub const KEY_KEY: Hash = [
+    0xc3, 0xf8, 0xb0, 0xd0, 0x43, 0xbc, 0x6d, 0xd2, 0xaa, 0x08, 0xce, 0x57, 0xea, 0xa1, 0x88, 0x78,
+    0x92, 0x44, 0x69, 0x90, 0x8c, 0x45, 0xad, 0x80, 0xda, 0xdd, 0x4d, 0x70, 0x55, 0xb8, 0xf0, 0x67,
+];
+/// BLAKE3("arbor/state-leaf/v3"): the key for leaf hashes.
+pub const LEAF_KEY: Hash = [
+    0x52, 0x57, 0x52, 0xcd, 0x83, 0x76, 0x6c, 0xb1, 0x5e, 0xa3, 0x37, 0x4b, 0xc5, 0x0a, 0xbc, 0x22,
+    0x7e, 0x40, 0x6a, 0x2c, 0xd4, 0x82, 0x78, 0x63, 0xe2, 0xbd, 0xcc, 0xc6, 0x9c, 0x6a, 0x7c, 0xb1,
+];
+/// BLAKE3("arbor/state-node/v3"): the key for node hashes.
+pub const NODE_KEY: Hash = [
+    0xd1, 0xad, 0xfb, 0x66, 0xfa, 0xfd, 0x4c, 0x40, 0x87, 0x05, 0x67, 0x82, 0xef, 0xc1, 0xf6, 0xd5,
+    0x0a, 0xfb, 0xa4, 0x23, 0x8f, 0x78, 0x55, 0x8e, 0x42, 0x50, 0x65, 0x3e, 0x5a, 0xcc, 0xc8, 0x18,
+];
 /// The root of a tree with no accounts.
 pub const ACCOUNTS_ROOT_EMPTY: Hash = [0; 32];
 const KEY_BITS: u32 = 256;
@@ -42,29 +70,25 @@ impl AccountLeaf {
 
     pub fn hash(&self) -> Hash {
         assert!(self.balance != 0 || self.flags != 0);
-        sha256(&[
-            LEAF_DOMAIN,
-            &self.account.to_le_bytes(),
-            &self.balance.to_le_bytes(),
-            &[self.flags],
-        ])
+        let mut block = [0u8; 64];
+        block[..8].copy_from_slice(&self.account.to_le_bytes());
+        block[8..16].copy_from_slice(&self.balance.to_le_bytes());
+        block[16] = self.flags;
+        keyed64(&LEAF_KEY, &block)
     }
 }
 
 pub fn key_of(account: u64) -> Hash {
-    sha256(&[&account.to_le_bytes()])
-}
-
-pub fn node_iv() -> Hash {
-    sha256(&[NODE_DOMAIN])
-}
-
-pub fn hash_node(iv: &Hash, left: &Hash, right: &Hash) -> Hash {
     let mut block = [0u8; 64];
-    block[..32].copy_from_slice(left);
-    block[32..].copy_from_slice(right);
-    compress(iv, &block)
+    block[..8].copy_from_slice(&account.to_le_bytes());
+    keyed64(&KEY_KEY, &block)
 }
+
+pub fn hash_node(left: &Hash, right: &Hash) -> Hash {
+    keyed64_pair(&NODE_KEY, left, right)
+}
+
+const NODE_KEY_DIGEST: Digest = Digest(NODE_KEY);
 
 /// Bit `depth` of `key`, most significant bit of byte 0 first.
 pub fn bit(key: &Hash, depth: u32) -> bool {
@@ -78,29 +102,37 @@ pub fn bit(key: &Hash, depth: u32) -> bool {
 pub enum Subtree {
     Empty,
     /// Exactly one account; the hash is its leaf hash.
-    Leaf(Hash),
+    Leaf(Digest),
     /// Two or more accounts.
-    Node(Hash),
+    Node(Digest),
 }
 
 impl Subtree {
     pub fn hash(&self) -> Hash {
+        self.digest().0
+    }
+
+    fn digest(&self) -> Digest {
         match self {
-            Subtree::Empty => ACCOUNTS_ROOT_EMPTY,
-            Subtree::Leaf(hash) | Subtree::Node(hash) => *hash,
+            Subtree::Empty => Digest(ACCOUNTS_ROOT_EMPTY),
+            Subtree::Leaf(digest) | Subtree::Node(digest) => *digest,
         }
     }
 }
 
 /// The parent of two sibling subtrees. A parent holding one account
 /// collapses to that account's leaf, and one holding none is empty.
-pub fn combine(iv: &Hash, left: Subtree, right: Subtree) -> Subtree {
+pub fn combine(left: Subtree, right: Subtree) -> Subtree {
     match (left, right) {
         (Subtree::Empty, Subtree::Empty) => Subtree::Empty,
-        (Subtree::Empty, Subtree::Leaf(hash)) | (Subtree::Leaf(hash), Subtree::Empty) => {
-            Subtree::Leaf(hash)
+        (Subtree::Empty, Subtree::Leaf(digest)) | (Subtree::Leaf(digest), Subtree::Empty) => {
+            Subtree::Leaf(digest)
         }
-        _ => Subtree::Node(hash_node(iv, &left.hash(), &right.hash())),
+        _ => Subtree::Node(keyed64_digests(
+            &NODE_KEY_DIGEST,
+            &left.digest(),
+            &right.digest(),
+        )),
     }
 }
 
@@ -125,7 +157,7 @@ enum Task {
 /// The subtree at `depth` over `keyed` (key, leaf hash) pairs, sorted by key
 /// and distinct, which all share their first `depth` bits. Iterative: an
 /// explicit task stack replaces the recursive definition in the module docs.
-pub fn subtree(iv: &Hash, keyed: &[(Hash, Hash)], depth: u32) -> Subtree {
+pub fn subtree(keyed: &[(Hash, Hash)], depth: u32) -> Subtree {
     assert!(
         keyed.windows(2).all(|w| w[0].0 < w[1].0),
         "sorted, distinct"
@@ -147,7 +179,7 @@ pub fn subtree(iv: &Hash, keyed: &[(Hash, Hash)], depth: u32) -> Subtree {
         match task {
             Task::Enter { lo, hi, depth } => match hi - lo {
                 0 => results.push(Subtree::Empty),
-                1 => results.push(Subtree::Leaf(keyed[lo].1)),
+                1 => results.push(Subtree::Leaf(Digest(keyed[lo].1))),
                 _ => {
                     let split = lo + keyed[lo..hi].partition_point(|(k, _)| !bit(k, depth));
                     tasks.push(Task::Combine);
@@ -166,7 +198,7 @@ pub fn subtree(iv: &Hash, keyed: &[(Hash, Hash)], depth: u32) -> Subtree {
             Task::Combine => {
                 let right = results.pop().expect("right child");
                 let left = results.pop().expect("left child");
-                results.push(combine(iv, left, right));
+                results.push(combine(left, right));
             }
         }
     }
@@ -179,7 +211,7 @@ pub fn subtree(iv: &Hash, keyed: &[(Hash, Hash)], depth: u32) -> Subtree {
 pub fn root(leaves: &[AccountLeaf]) -> Hash {
     let mut keyed: Vec<(Hash, Hash)> = leaves.iter().map(|l| (l.key(), l.hash())).collect();
     keyed.sort_unstable_by_key(|k| k.0);
-    subtree(&node_iv(), &keyed, 0).hash()
+    subtree(&keyed, 0).hash()
 }
 
 #[cfg(test)]
@@ -198,7 +230,6 @@ mod tests {
     /// every depth bottom-up over prefixes. Only for keys that differ within
     /// `depth_max` bits, which the small test sets below do.
     fn reference(leaves: &[AccountLeaf], depth_max: u32) -> Hash {
-        let iv = node_iv();
         // Subtree hash for each (prefix of length d) that holds any key.
         let keys: Vec<(Hash, Hash)> = leaves.iter().map(|l| (l.key(), l.hash())).collect();
         let prefix = |k: &Hash, d: u32| -> Vec<bool> { (0..d).map(|i| bit(k, i)).collect() };
@@ -227,7 +258,7 @@ mod tests {
                             .find(|(q, _)| *q == c)
                             .map_or(ACCOUNTS_ROOT_EMPTY, |(_, h)| *h)
                     };
-                    hash_node(&iv, &child(false), &child(true))
+                    hash_node(&child(false), &child(true))
                 };
                 next.push((p, hash));
             }
@@ -264,6 +295,87 @@ mod tests {
             let mut fewer = leaves.clone();
             fewer.remove(i);
             assert_ne!(root(&fewer), root(&leaves));
+        }
+    }
+
+    fn hex(hash: &Hash) -> std::string::String {
+        hash.iter().map(|b| std::format!("{b:02x}")).collect()
+    }
+
+    #[test]
+    fn known_answers_match_an_independent_implementation() {
+        // Vectors from .amp/in/orb-backup/kat_state_v3.py, a Python model of
+        // the module docs using the `blake3` package.
+        for (key, context) in [
+            (KEY_KEY, "arbor/state-key/v3"),
+            (LEAF_KEY, "arbor/state-leaf/v3"),
+            (NODE_KEY, "arbor/state-node/v3"),
+        ] {
+            assert_eq!(
+                &key,
+                blake3::hash(context.as_bytes()).as_bytes(),
+                "{context}"
+            );
+        }
+        assert_eq!(
+            hex(&key_of(0)),
+            "cda765839d3b4a0a68a36d3eba875e8bc1a62d36a83cce47064b05f14214d179"
+        );
+        assert_eq!(
+            hex(&leaf(1, 10).hash()),
+            "2cbea075dcd384c84a72c5d819aa143c08b05580bf8c1408cb443a9933a0ead0"
+        );
+        let four = [
+            leaf(1, 10),
+            AccountLeaf {
+                account: 2,
+                balance: -5,
+                flags: 1,
+            },
+            leaf(3, 7),
+            AccountLeaf {
+                account: 1000,
+                balance: 0,
+                flags: 1,
+            },
+        ];
+        assert_eq!(
+            hex(&root(&four)),
+            "9e92ff09f86e1d0fd62fff948406d6435855c22977284a4df8e5c72c576c0baf"
+        );
+        let forty: Vec<AccountLeaf> = (0..40u64)
+            .map(|a| AccountLeaf {
+                account: a,
+                balance: a as i64 + 1,
+                flags: (a % 2) as u8,
+            })
+            .collect();
+        assert_eq!(
+            hex(&root(&forty)),
+            "b60c4d79ede5b6920493b0977157127436b5ed2b1674eec1cb1864b87e30d3a3"
+        );
+    }
+
+    #[test]
+    fn native_keyed64_matches_the_jolt_inline() {
+        // The guest runs Jolt's BLAKE3_KEYED64 inline; natively we use the
+        // blake3 crate. The inline's host model must agree on every input.
+        let mut x = 0x9E37_79B9_7F4A_7C15u64;
+        for _ in 0..64 {
+            let mut bytes = [0u8; 96];
+            for b in bytes.iter_mut() {
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                *b = x as u8;
+            }
+            let key: Hash = bytes[..32].try_into().unwrap();
+            let block: [u8; 64] = bytes[32..].try_into().unwrap();
+            let left = jolt_inlines_blake3::AlignedHash32(block[..32].try_into().unwrap());
+            let right = jolt_inlines_blake3::AlignedHash32(block[32..].try_into().unwrap());
+            let mut inline = jolt_inlines_blake3::AlignedHash32(key);
+            jolt_inlines_blake3::blake3_keyed64(&left, &right, &mut inline);
+            assert_eq!(crate::hash::keyed64(&key, &block), inline.0);
         }
     }
 }

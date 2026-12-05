@@ -2,6 +2,7 @@
 
 use serde::{Deserialize, Serialize};
 
+use alloc::boxed::Box;
 use alloc::vec::Vec;
 use arbor_core::CommittedEntry;
 
@@ -10,11 +11,15 @@ use crate::codec::DecodeError;
 use crate::entry::{Entry, SIGNATURE_BYTES};
 use crate::hash::Hash;
 use crate::manifest::{self, Manifest};
-use crate::policy::{Policy, PolicyId};
+use crate::policy::{Policy, PolicyId, SignerRule};
 use crate::rules::controls::{self, Onboarding};
 use crate::rules::{self, ledger, signer::SignerKeys, Violation};
-use crate::state::{OpenManifest, Salt, Spend, State, StateCommitment};
-use crate::{BATCH_ENTRIES_MAX, LEDGER_POSTINGS_MAX, ONBOARDING_ACCOUNTS_MAX, STATE_SIGNERS_MAX};
+use crate::state::{OpenManifest, PendingPolicy, Salt, Spend, State, StateCommitment};
+use crate::transition::{self, Transition};
+use crate::{
+    BATCH_ENTRIES_MAX, BATCH_TRANSITIONS_MAX, LEDGER_POSTINGS_MAX, ONBOARDING_ACCOUNTS_MAX,
+    STATE_SIGNERS_MAX,
+};
 
 /// The inclusive timestamp range a batch's entries must fall in. Public.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -52,6 +57,14 @@ pub struct Statement {
     /// not yet proven signed. A verifier must not treat a log head with
     /// `entries_pending > 0` as fully signed.
     pub entries_pending: u32,
+    /// The policy in force after the batch: `policy_id` unless a policy
+    /// transition in the batch switched it.
+    pub policy_id_after: PolicyId,
+    /// The leaf, counted from the batch's first, at which the policy switched.
+    pub transition_index: Option<u32>,
+    /// A policy change governance announced that is not yet in force, so
+    /// auditors see it before it takes effect.
+    pub pending: Option<PendingPolicy>,
 }
 
 /// Why a batch was rejected.
@@ -68,6 +81,9 @@ pub enum Rejection {
     /// The state lacks data leaf `index` needs (an account a partial state does
     /// not open). The witness is bad, not the entry.
     StateMissing { index: u32, error: StateError },
+    /// Leaf `index` is a second policy switch in the batch: the statement
+    /// names one, so the prover must cut the batch after each.
+    TransitionsTooMany { index: u32 },
 }
 
 fn rejection(index: u32, halt: Halt) -> Rejection {
@@ -225,14 +241,23 @@ pub fn check_batch_metered<E: Leaf, S: PolicyState>(
     let state_before = state.commit(salt_before);
     meter.end("state_commit");
 
+    let policy_id = checker.active.policy_id;
     let mut manifest_count = 0u32;
+    let mut transition_index: Option<u32> = None;
     for (index, leaf) in entries.iter().enumerate() {
         let index = u32::try_from(index).expect("bounded by BATCH_ENTRIES_MAX");
-        let opened = checker
+        let applied = checker
             .apply_step(&mut state, leaf, meter)
             .map_err(|halt| rejection(index, halt))?;
-        manifest_count += u32::from(opened);
+        manifest_count += u32::from(applied == Applied::Manifest);
+        if applied == Applied::Switch {
+            if transition_index.is_some() {
+                return Err(Rejection::TransitionsTooMany { index });
+            }
+            transition_index = Some(index);
+        }
     }
+    const { assert!(BATCH_TRANSITIONS_MAX == 1) };
     assert!(manifest_count as usize <= entries.len());
 
     meter.start("state_commit");
@@ -240,14 +265,18 @@ pub fn check_batch_metered<E: Leaf, S: PolicyState>(
     meter.end("state_commit");
 
     let statement = Statement {
-        policy_id: checker.policy_id,
+        policy_id,
         state_before,
         state_after,
         window,
         entry_count: u32::try_from(entries.len()).expect("bounded by BATCH_ENTRIES_MAX"),
         manifest_count,
         entries_pending: state.meta().entries_pending(),
+        policy_id_after: checker.active.policy_id,
+        transition_index,
+        pending: state.meta().pending,
     };
+    assert!(transition_index.is_some() || statement.policy_id_after == statement.policy_id);
     Ok((statement, state))
 }
 
@@ -259,10 +288,44 @@ pub fn check_batch_metered<E: Leaf, S: PolicyState>(
 /// unchanged when it rejects, and [`Checker::apply_all`] admits a whole
 /// submission or none of it, so neither needs to clone the state.
 pub struct Checker {
+    /// The policy in force. A policy transition replaces it at its leaf.
+    active: Active,
+    window: Window,
+}
+
+/// A decoded policy, with its allowlists parsed on first use.
+struct Active {
     policy: Policy,
     policy_id: PolicyId,
-    window: Window,
     signer_keys: Option<SignerKeys>,
+    /// The governance admins, who sign policy transitions.
+    admin_keys: Option<SignerKeys>,
+}
+
+impl Active {
+    fn new(policy: Policy, policy_id: PolicyId) -> Self {
+        let signer_keys = policy.signer.as_ref().map(SignerKeys::new);
+        let admin_keys = policy.governance.as_ref().map(|rule| {
+            SignerKeys::new(&SignerRule {
+                keys: rule.admins.clone(),
+            })
+        });
+        Self {
+            policy,
+            policy_id,
+            signer_keys,
+            admin_keys,
+        }
+    }
+}
+
+/// What one accepted leaf was, for the batch statement.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Applied {
+    Entry,
+    Manifest,
+    /// A transition that switched the policy (not an announcement).
+    Switch,
 }
 
 /// What [`Checker::apply`] changes, so [`Checker::apply_all`] can undo it.
@@ -278,6 +341,9 @@ struct Undo {
     /// Onboarding flags before an onboarding entry changed them.
     flags: [(u64, bool); ONBOARDING_ACCOUNTS_MAX as usize],
     flag_count: usize,
+    pending: Option<PendingPolicy>,
+    /// The policy in force before a transition switched it.
+    active: Option<Box<Active>>,
 }
 
 /// The state changes one accepted leaf makes, computed before any of them is
@@ -297,6 +363,13 @@ enum Step {
         /// The flags an onboarding entry sets.
         onboarding: Option<Onboarding>,
     },
+    /// A policy transition: the pending announcement after it, and the
+    /// policy it switches to, if it takes effect at this leaf.
+    Transition {
+        timestamp: u64,
+        pending: Option<PendingPolicy>,
+        switch: Option<Box<Active>>,
+    },
 }
 
 impl Checker {
@@ -306,21 +379,18 @@ impl Checker {
             return Err(Rejection::WindowInvalid);
         }
         let policy = Policy::decode(policy_bytes).map_err(Rejection::Policy)?;
-        let signer_keys = policy.signer.as_ref().map(SignerKeys::new);
         Ok(Self {
-            policy,
-            policy_id: PolicyId::of_bytes(policy_bytes),
+            active: Active::new(policy, PolicyId::of_bytes(policy_bytes)),
             window,
-            signer_keys,
         })
     }
 
     pub fn policy(&self) -> &Policy {
-        &self.policy
+        &self.active.policy
     }
 
     pub fn policy_id(&self) -> PolicyId {
-        self.policy_id
+        self.active.policy_id
     }
 
     pub fn window(&self) -> Window {
@@ -369,17 +439,44 @@ impl Checker {
         self.apply_step(state, leaf, meter).map(|_| ())
     }
 
-    /// Applies one leaf; returns whether it was a manifest (it opened one).
+    /// Applies one leaf and says what it was.
     fn apply_step<S: PolicyState, L: Leaf + ?Sized>(
         &mut self,
         state: &mut S,
         leaf: &L,
         meter: &mut impl Meter,
-    ) -> Result<bool, Halt> {
+    ) -> Result<Applied, Halt> {
         let step = self.plan(state, leaf, meter)?;
-        let opened = matches!(step, Step::Open { .. });
-        commit(state, step);
-        Ok(opened)
+        let applied = match &step {
+            Step::Open { .. } => Applied::Manifest,
+            Step::Transition {
+                switch: Some(_), ..
+            } => Applied::Switch,
+            _ => Applied::Entry,
+        };
+        self.commit_step(state, step);
+        Ok(applied)
+    }
+
+    /// Applies a planned step, switching the policy if it is a transition
+    /// that takes effect, and returns how to undo both.
+    fn commit_step<S: PolicyState>(&mut self, state: &mut S, mut step: Step) -> Undo {
+        let switch = match &mut step {
+            Step::Transition { switch, .. } => switch.take(),
+            _ => None,
+        };
+        let mut undo = commit(state, step);
+        if let Some(next) = switch {
+            undo.active = Some(Box::new(core::mem::replace(&mut self.active, *next)));
+        }
+        undo
+    }
+
+    fn rollback_step<S: PolicyState>(&mut self, state: &mut S, mut undo: Undo) {
+        if let Some(previous) = undo.active.take() {
+            self.active = *previous;
+        }
+        rollback(state, undo);
     }
 
     /// [`Checker::apply_all`] on any [`PolicyState`].
@@ -391,11 +488,15 @@ impl Checker {
         let mut undos: Vec<Undo> = Vec::with_capacity(leaves.len());
         for (index, leaf) in leaves.iter().enumerate() {
             match self.plan(state, leaf, &mut NoMeter) {
-                Ok(step) => undos.push(commit(state, step)),
+                Ok(step) => {
+                    let undo = self.commit_step(state, step);
+                    undos.push(undo);
+                }
                 Err(halt) => {
-                    // Undo in reverse: each undo restores the state its leaf saw.
+                    // Undo in reverse: each undo restores the state (and the
+                    // policy) its leaf saw.
                     while let Some(undo) = undos.pop() {
-                        rollback(state, undo);
+                        self.rollback_step(state, undo);
                     }
                     return Err((index, halt));
                 }
@@ -415,7 +516,18 @@ impl Checker {
         let meta = state.meta();
         let commitment = leaf.commitment();
         let leaf = leaf.entry();
-        if meta.open.is_none() && self.policy.manifest.is_some() && Manifest::is_manifest(leaf) {
+        // Only a policy with a governance rule can change, so only it
+        // recognizes transitions; elsewhere the leaf fails as an entry.
+        if self.active.policy.governance.is_some() && Transition::is_transition(leaf) {
+            meter.start("rule_transition");
+            let step = self.plan_transition(meta, leaf);
+            meter.end("rule_transition");
+            return Ok(step?);
+        }
+        if meta.open.is_none()
+            && self.active.policy.manifest.is_some()
+            && Manifest::is_manifest(leaf)
+        {
             return Ok(self.plan_manifest(meta, leaf, meter)?);
         }
 
@@ -427,7 +539,7 @@ impl Checker {
         let open = match meta.open {
             Some(open) => self.plan_covered(open, &entry, commitment.as_ref(), meter)?,
             None => {
-                if let Some(keys) = self.signer_keys.as_mut() {
+                if let Some(keys) = self.active.signer_keys.as_mut() {
                     meter.start("rule_signer");
                     let result = rules::signer::check(keys, &entry);
                     meter.end("rule_signer");
@@ -436,13 +548,13 @@ impl Checker {
                 None
             }
         };
-        if let Some(rule) = &self.policy.schema {
+        if let Some(rule) = &self.active.policy.schema {
             meter.start("rule_schema");
             let result = rules::schema::check(rule, &entry);
             meter.end("rule_schema");
             result?;
         }
-        if let Some(rule) = &self.policy.time {
+        if let Some(rule) = &self.active.policy.time {
             meter.start("rule_time");
             let result =
                 rules::time::check(rule, &self.window, meta.last_timestamp, entry.timestamp);
@@ -450,13 +562,15 @@ impl Checker {
             result?;
         }
         let onboarding_value = self
+            .active
             .policy
             .counterparty
             .as_ref()
             .and_then(|rule| entry.field(rule.onboarding_tag));
-        let (ledger, onboarding) = match (&self.policy.ledger, onboarding_value) {
+        let (ledger, onboarding) = match (&self.active.policy.ledger, onboarding_value) {
             (Some(ledger_rule), Some(value)) => {
                 let rule = self
+                    .active
                     .policy
                     .counterparty
                     .as_ref()
@@ -471,7 +585,7 @@ impl Checker {
                 let result = ledger::plan(rule, state, &entry);
                 meter.end("rule_ledger");
                 let changes = result?;
-                if self.policy.counterparty.is_some() {
+                if self.active.policy.counterparty.is_some() {
                     meter.start("rule_counterparty");
                     let result = controls::check_counterparties(rule, state, changes.accounts());
                     meter.end("rule_counterparty");
@@ -481,8 +595,9 @@ impl Checker {
             }
             (None, _) => (None, None),
         };
-        if let Some(rule) = &self.policy.approval {
+        if let Some(rule) = &self.active.policy.approval {
             let keys = self
+                .active
                 .signer_keys
                 .as_mut()
                 .expect("validated: approval needs signer");
@@ -492,7 +607,7 @@ impl Checker {
             meter.end("rule_approval");
             result?;
         }
-        let spend = match (&self.policy.limit, &ledger) {
+        let spend = match (&self.active.policy.limit, &ledger) {
             (Some(rule), Some(changes)) => {
                 meter.start("rule_limit");
                 let result = controls::plan_limit(
@@ -523,10 +638,10 @@ impl Checker {
         leaf: &[u8],
         meter: &mut impl Meter,
     ) -> Result<Step, Violation> {
-        let rule = self.policy.manifest.expect("checked by caller");
+        let rule = self.active.policy.manifest.expect("checked by caller");
         assert!(state.open.is_none());
         let manifest = Manifest::parse(leaf).map_err(Violation::ManifestMalformed)?;
-        if manifest.policy_id != self.policy_id {
+        if manifest.policy_id != self.active.policy_id {
             return Err(Violation::ManifestPolicyMismatch);
         }
         if manifest.count == 0 || manifest.count > rule.entries_max {
@@ -546,6 +661,7 @@ impl Checker {
             return Err(Violation::SignersTooMany);
         }
         let keys = self
+            .active
             .signer_keys
             .as_mut()
             .expect("validated: manifest needs signer");
@@ -572,6 +688,93 @@ impl Checker {
         })
     }
 
+    /// Checks a policy transition leaf against the governance rule in force.
+    fn plan_transition(&mut self, meta: &State, leaf: &[u8]) -> Result<Step, Violation> {
+        let rule = self
+            .active
+            .policy
+            .governance
+            .clone()
+            .expect("checked by caller");
+        let transition = Transition::parse(leaf).map_err(Violation::TransitionMalformed)?;
+        if transition.policy_id_old != self.active.policy_id {
+            return Err(Violation::TransitionPolicyMismatch);
+        }
+        if PolicyId::of_bytes(transition.policy) != transition.policy_id_new {
+            return Err(Violation::TransitionPolicyInvalid);
+        }
+        let time = transition.time;
+        if time < self.window.not_before || time > self.window.not_after {
+            return Err(Violation::TransitionTimeOutsideWindow);
+        }
+        // Every leaf records its timestamp, so this also stops replays.
+        if meta.last_timestamp.is_some_and(|last| time <= last) {
+            return Err(Violation::TransitionNotAfterLast);
+        }
+        // Its remaining entries were vouched for under the policy in force.
+        if meta.open.is_some() {
+            return Err(Violation::TransitionManifestOpen);
+        }
+        let policy_new =
+            Policy::decode(transition.policy).map_err(|_| Violation::TransitionPolicyInvalid)?;
+        let switch = |policy: Policy| Step::Transition {
+            timestamp: time,
+            pending: None,
+            switch: Some(Box::new(Active::new(policy, transition.policy_id_new))),
+        };
+
+        if transition.signatures().is_empty() {
+            // Activation of the announced change.
+            let pending = meta.pending.ok_or(Violation::TransitionNotPending)?;
+            if pending.policy_id != transition.policy_id_new.0
+                || pending.effective_time != transition.effective_time
+            {
+                return Err(Violation::TransitionNotPending);
+            }
+            if time < pending.effective_time {
+                return Err(Violation::TransitionTooEarly);
+            }
+            return Ok(switch(policy_new));
+        }
+
+        if !transition::quorum_met(&rule, transition.signatures().len()) {
+            return Err(Violation::TransitionQuorum);
+        }
+        let keys = self
+            .active
+            .admin_keys
+            .as_mut()
+            .expect("governance has admins");
+        for (admin, signature) in transition.signatures() {
+            rules::signer::verify(keys, admin, transition.signed_message(), signature).map_err(
+                |violation| match violation {
+                    Violation::SignerNotAllowed => Violation::TransitionSignerNotAdmin,
+                    Violation::SignatureInvalid => Violation::TransitionSignatureInvalid,
+                    other => other,
+                },
+            )?;
+        }
+        if transition.effective_time <= time {
+            // Immediate: a revocation (or a cancel), or any change without a delay.
+            if rule.delay > 0 && !self.active.policy.only_restricts(&policy_new) {
+                return Err(Violation::TransitionTooEarly);
+            }
+            return Ok(switch(policy_new));
+        }
+        // Announced: wide sums, so a huge delay cannot wrap to "now".
+        if u128::from(transition.effective_time) < u128::from(time) + u128::from(rule.delay) {
+            return Err(Violation::TransitionTooEarly);
+        }
+        Ok(Step::Transition {
+            timestamp: time,
+            pending: Some(PendingPolicy {
+                policy_id: transition.policy_id_new.0,
+                effective_time: transition.effective_time,
+            }),
+            switch: None,
+        })
+    }
+
     /// Checks an entry the open manifest covers. Returns the manifest after
     /// it: `None` when the entry was the last one and the digest matched.
     fn plan_covered(
@@ -584,7 +787,7 @@ impl Checker {
         assert!(open.covered < open.count);
         // A policy change mid-manifest would check entries against rules the
         // signer did not vouch for.
-        if open.policy_id != self.policy_id.0 || self.policy.manifest.is_none() {
+        if open.policy_id != self.active.policy_id.0 || self.active.policy.manifest.is_none() {
             return Err(Violation::ManifestPolicyMismatch);
         }
         if entry.signer != open.signer {
@@ -624,6 +827,8 @@ fn commit<S: PolicyState>(state: &mut S, step: Step) -> Undo {
         spend: None,
         flags: [(0, false); ONBOARDING_ACCOUNTS_MAX as usize],
         flag_count: 0,
+        pending: meta.pending,
+        active: None,
     };
     match step {
         Step::Open { seq, open } => {
@@ -632,6 +837,17 @@ fn commit<S: PolicyState>(state: &mut S, step: Step) -> Undo {
             meta.set_seq(&open.signer, seq)
                 .expect("plan checked STATE_SIGNERS_MAX");
             meta.open = Some(open);
+        }
+        Step::Transition {
+            timestamp,
+            pending,
+            switch,
+        } => {
+            assert!(switch.is_none(), "the Checker takes the switch first");
+            let meta = state.meta_mut();
+            assert!(meta.open.is_none());
+            meta.pending = pending;
+            meta.last_timestamp = Some(timestamp);
         }
         Step::Entry {
             timestamp,
@@ -680,6 +896,11 @@ fn rollback<S: PolicyState>(state: &mut S, undo: Undo) {
     let meta = state.meta_mut();
     meta.last_timestamp = undo.last_timestamp;
     meta.open = undo.open;
+    meta.pending = undo.pending;
+    assert!(
+        undo.active.is_none(),
+        "the Checker restores the policy first"
+    );
     if let Some((signer, seq)) = undo.seq {
         meta.remove_or_set_seq(&signer, seq);
     }

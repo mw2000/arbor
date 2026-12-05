@@ -45,6 +45,62 @@ pub fn compress(state: &Hash, block: &[u8; 64]) -> Hash {
     out
 }
 
+/// BLAKE3 `keyed_hash(key, block)` of exactly one 64-byte block: one
+/// compression. Inside the guest this is one Jolt `BLAKE3_KEYED64` inline
+/// (about 675 cycles); natively it is the `blake3` crate.
+pub fn keyed64(key: &Hash, block: &[u8; 64]) -> Hash {
+    let (left, right) = block.split_at(32);
+    keyed64_pair(
+        key,
+        left.try_into().expect("32"),
+        right.try_into().expect("32"),
+    )
+}
+
+/// A digest kept 8-byte aligned. Inside the guest a byte array moves one
+/// byte at a time, and each byte load or store is several Jolt
+/// instructions; an aligned digest moves in four words.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
+#[repr(C, align(8))]
+pub struct Digest(pub Hash);
+
+/// [`keyed64_pair`] over aligned digests, for the account tree's hot loop.
+pub fn keyed64_digests(key: &Digest, left: &Digest, right: &Digest) -> Digest {
+    #[cfg(any(target_arch = "riscv32", target_arch = "riscv64"))]
+    {
+        use jolt_inlines_blake3::AlignedHash32;
+        let left = AlignedHash32(left.0);
+        let right = AlignedHash32(right.0);
+        let mut out = AlignedHash32(key.0);
+        jolt_inlines_blake3::blake3_keyed64(&left, &right, &mut out);
+        Digest(out.0)
+    }
+    #[cfg(not(any(target_arch = "riscv32", target_arch = "riscv64")))]
+    {
+        Digest(keyed64_pair(&key.0, &left.0, &right.0))
+    }
+}
+
+/// [`keyed64`] of `left || right`, without building the block.
+pub fn keyed64_pair(key: &Hash, left: &Hash, right: &Hash) -> Hash {
+    #[cfg(any(target_arch = "riscv32", target_arch = "riscv64"))]
+    {
+        use jolt_inlines_blake3::AlignedHash32;
+        let left = AlignedHash32(*left);
+        let right = AlignedHash32(*right);
+        let mut out = AlignedHash32(*key);
+        jolt_inlines_blake3::blake3_keyed64(&left, &right, &mut out);
+        out.0
+    }
+    #[cfg(not(any(target_arch = "riscv32", target_arch = "riscv64")))]
+    {
+        let mut hasher = blake3::Hasher::new_keyed(key);
+        hasher.update(left);
+        hasher.update(right);
+        *hasher.finalize().as_bytes()
+    }
+}
+
 #[cfg(any(target_arch = "riscv32", target_arch = "riscv64"))]
 fn compress_words(words: &mut [u32; 8], block: &[u8; 64]) {
     #[repr(C, align(8))]

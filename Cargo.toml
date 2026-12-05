@@ -5,6 +5,7 @@ resolver = "2"
 [workspace.dependencies]
 jolt-sdk = { git = "https://github.com/a16z/jolt", rev = "00df7b6712cb5a79ecbdb4fb4c52ae9f4b050b8d" }
 jolt-inlines-sha2 = { git = "https://github.com/a16z/jolt", rev = "00df7b6712cb5a79ecbdb4fb4c52ae9f4b050b8d" }
+jolt-inlines-blake3 = { git = "https://github.com/a16z/jolt", rev = "00df7b6712cb5a79ecbdb4fb4c52ae9f4b050b8d" }
 # The guest crate imports jolt-sdk as `jolt`, which `#[jolt::provable]` expects.
 jolt = { package = "jolt-sdk", git = "https://github.com/a16z/jolt", rev = "00df7b6712cb5a79ecbdb4fb4c52ae9f4b050b8d" }
 

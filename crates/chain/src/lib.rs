@@ -19,7 +19,8 @@ mod plan;
 mod prove;
 
 pub use links::{
-    check_links, verify_chain, ChainError, ChainErrorKind, ChainHead, ChainRules, PolicyRequirement,
+    check_links, policy_changes, verify_chain, ChainError, ChainErrorKind, ChainHead, ChainRules,
+    PolicyChange, PolicyRequirement,
 };
 pub use plan::{plan_chunks, ChunkPlan, PlanError, PolicyCarry};
 pub use prove::{prove_chunks, ProveError, ProveFn};

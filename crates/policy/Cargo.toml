@@ -12,6 +12,7 @@ std = []
 arbor-core = { path = "../core", default-features = false }
 ed25519-dalek = { version = "2.1", default-features = false }
 jolt-inlines-sha2 = { workspace = true }
+jolt-inlines-blake3 = { workspace = true }
 serde = { version = "1", default-features = false, features = ["derive", "alloc"] }
 sha2 = { version = "0.10", default-features = false, features = ["compress"] }
 
@@ -21,6 +22,8 @@ jolt-inlines-p256 = { git = "https://github.com/a16z/jolt", rev = "00df7b6712cb5
 jolt-inlines-secp256k1 = { git = "https://github.com/a16z/jolt", rev = "00df7b6712cb5a79ecbdb4fb4c52ae9f4b050b8d" }
 
 [target.'cfg(not(any(target_arch = "riscv32", target_arch = "riscv64")))'.dependencies]
+# The account tree's BLAKE3 natively; the guest uses Jolt's BLAKE3 inline.
+blake3 = { version = "1", default-features = false }
 p256 = { version = "0.13", default-features = false, features = ["ecdsa"] }
 k256 = { version = "0.13", default-features = false, features = ["ecdsa", "sha256"] }
 
@@ -28,3 +31,4 @@ k256 = { version = "0.13", default-features = false, features = ["ecdsa", "sha25
 k256 = { version = "0.13", default-features = false, features = ["ecdsa", "sha256"] }
 ed25519-dalek = { version = "2.1", default-features = false, features = ["fast"] }
 p256 = { version = "0.13", default-features = false, features = ["ecdsa"] }
+jolt-inlines-blake3 = { workspace = true, features = ["host"] }

@@ -119,7 +119,7 @@ plus preprocessing) is 9 to 12 s per process and not included in Prove.
 
 ## Balance: open a policy state, prove one account's balance is at least B
 
-### State v2, one account opened (`PartialState`, current)
+### State v3, one account opened (BLAKE3 tree, current)
 
 The witness opens one account of a state of `<size>` accounts with a
 multiproof against the sparse Merkle account tree
@@ -128,14 +128,21 @@ path once and needs nothing else.
 
 | Accounts in state | Trace (cycles) | Prove | Verify | Proof size | Peak RSS |
 | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | 28,019 | 3.6 s | 0.29 s | 78.9 KB | 270 MiB |
+| 1,024 | 48,797 | 4.5 s | 0.29 s | 79.3 KB | 287 MiB |
+| 65,536 (`STATE_ACCOUNTS_MAX`) | 56,008 | 4.7 s | 0.29 s | 79.3 KB | 278 MiB |
+
+### State v2, one account opened (SHA-256 tree, replaced)
+
+| Accounts in state | Trace (cycles) | Prove | Verify | Proof size | Peak RSS |
+| ---: | ---: | ---: | ---: | ---: | ---: |
 | 1 | 32,191 | 3.7 s | 0.28 s | 78.9 KB | 280 MiB |
 | 1,024 | 126,091 | 5.9 s | 0.30 s | 82.4 KB | 302 MiB |
 | 65,536 (`STATE_ACCOUNTS_MAX`) | 131,988 | 6.8 s | 0.30 s | 82.8 KB | 307 MiB |
 
-Cost grows with the account's depth, about log2(n): one SHA-256
-compression per level plus walk bookkeeping, about 6,000 cycles a level.
-Every state size the policy allows now fits, with the trace 127 times under
-the cap.
+About 6,000 cycles a tree level: one SHA-256 compression plus walk
+bookkeeping. State v3 cut it to about 1,300; see "State v3: the account
+tree's hash" below.
 
 ### State v2, whole state (before `PartialState`, trace only)
 
@@ -198,16 +205,17 @@ cargo build --release -p arbor-bench --bin prove_disclosure
 ARBOR_BENCH_TRACE_ONLY=1 ./target/release/prove_disclosure range 750   # trace length only
 ```
 
-# Policed append benchmarks (ledger rule, state v2)
+# Policed append benchmarks (state v3)
 
-`prove_ledger <entries> <accounts> [partial|full]`: committed two-posting
-transfers between pseudo-random distinct accounts (the worst case for
-sharing tree paths) under a ledger policy, over a state of `<accounts>`
-funded accounts, appended onto a log of 1,000,003 leaves. Same machine, Jolt
-rev, and BlindFold as above; one process per row; setup (9 to 13 s) not
-included in Prove.
-
-## Partial state (`arbor_policy::open_for_batch`, current)
+`prove_ledger <entries> <accounts> [partial|full] [manifest]`: committed
+two-posting transfers between pseudo-random distinct accounts (the worst
+case for sharing tree paths), over a state of `<accounts>` funded accounts,
+appended onto a log of 1,000,003 leaves. Without `manifest` the policy is
+the ledger rule alone. With `manifest` it is the full signed-manifest
+policy: an Ed25519 signer allowlist, strictly increasing timestamps, signed
+manifests covering up to 256 entries each (one manifest leaf ahead of its
+entries), and the ledger rule. Same machine, Jolt rev, and BlindFold as
+above; one process per row; setup (9 to 13 s) not included in Prove.
 
 The prover runs the policy natively, records every account a rule reads or
 writes (balances and onboarding flags), and hands the guest only those,
@@ -217,29 +225,78 @@ rebuilds the root from the same proof with the new values: accounts that
 appear or vanish split or collapse their subtree exactly as the full tree
 does (property-tested against it in `crates/policy`).
 
+## Batch limits (largest batch under the 2^24 trace cap)
+
+| Policy | Accounts in state | State v2 (SHA-256) | State v3 (BLAKE3) |
+| --- | ---: | ---: | ---: |
+| Ledger rule | 1,024 | 112 | 380 |
+| Ledger rule | 65,536 | 52 | 195 |
+| Full signed-manifest policy | 1,024 | 105 entries + 1 manifest | 295 entries + 2 manifests |
+| Full signed-manifest policy | 65,536 | 51 entries + 1 manifest | 175 entries + 1 manifest |
+
+Both columns were measured with the same benchmark (`prove_ledger`, trace
+only, binary search on the entry count); v2 is commit 6deb127.
+
+## State v3 (current)
+
+| Entries | Policy | Accounts | Trace (cycles) | Per entry | Prove | Verify | Proof size | Peak RSS |
+| ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | ledger | 1,024 | 223,600 | 223,600 | 8.2 s | 0.33 s | 82.8 KB | 326 MiB |
+| 16 | ledger | 1,024 | 1,247,349 | 77,959 | 18.0 s | 0.34 s | 89.2 KB | 555 MiB |
+| 128 | ledger | 1,024 | 7,119,391 | 55,620 | 56.0 s | 0.37 s | 92.7 KB | 1,986 MiB |
+| 16 | ledger | 65,536 | 1,760,943 | 110,059 | 21.5 s | 0.35 s | 89.2 KB | 684 MiB |
+| 256 + 1 manifest | signed manifests | 1,024 | 14,487,170 | 56,590 | 105.1 s | 0.36 s | 93.1 KB | 4,005 MiB |
+| 160 + 1 manifest | signed manifests | 65,536 | 15,571,939 | 97,325 | 108.4 s | 0.36 s | 93.1 KB | 4,291 MiB |
+
+One manifest's Ed25519 check costs about 0.9M cycles once per batch; per
+entry the signed-manifest policy costs little more than the ledger rule
+alone, so the account tree dominates.
+
+## State v2 (SHA-256 tree, replaced)
+
 | Entries | Accounts in state | Trace (cycles) | Per entry | Prove | Verify | Proof size | Peak RSS |
 | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
 | 1 | 1,024 | 392,014 | 392,014 | 9.7 s | 0.34 s | 85.8 KB | 375 MiB |
 | 16 | 1,024 | 3,270,580 | 204,411 | 36.1 s | 0.35 s | 89.7 KB | 1,031 MiB |
-| 112 (largest that fits) | 1,024 | 16,022,657 | 143,059 | trace only | | | |
 | 1 | 65,536 | 510,887 | 510,887 | 11.0 s | 0.37 s | 85.8 KB | 403 MiB |
 | 16 | 65,536 | 5,591,045 | 349,440 | 47.9 s | 0.36 s | 92.7 KB | 1,591 MiB |
 | 40 | 65,536 | 12,625,566 | 315,639 | 94.1 s | 0.36 s | 93.1 KB | 3,510 MiB |
-| 52 (largest that fits) | 65,536 | 15,830,268 | 304,428 | trace only | | | |
 
-The same batches over a 2-account state cost 26,000 cycles per entry (the
-ledger rule, entry decoding, and leaf commitment), so the account tree is
-most of the cost. Each touched account costs its key hash, its leaf hash
-before and after, and two node compressions (old root, new root) for each
-level below where its path joins another opened path: about 20 SHA-256
-compressions at about 4,000 cycles each inside the guest. Hot accounts
-shared by many entries are opened once, so real workloads, where a few
-accounts appear in most transfers, cost less per entry than these rows.
+## State v3: the account tree's hash
 
-Caching the old root from the decode walk (so committing to the state
-before the batch walks the tree once, not twice) cut a one-account balance
-opening from 212,334 to 126,091 cycles at 1,024 accounts; hashing neighbor
-leaves once instead of per walk saved another 3% on appends.
+Every tree hash in state v2 already cost one SHA-256 compression: nodes
+were the raw compression from a domain IV, and keys and leaves fit one
+padded block. So the choice was between primitives, measured inside the
+guest at the pinned Jolt rev (1,000 calls each, baseline subtracted):
+
+| Primitive (one 64-byte block) | Cycles per call |
+| --- | ---: |
+| SHA-256 compression (`SHA256_INLINE`, v2 nodes) | 2,105 |
+| SHA-256 of 8 or 32 bytes (v2 keys and leaves) | 2,400 to 2,550 |
+| BLAKE3 `keyed_hash` of 64 bytes (`BLAKE3_KEYED64`) | 675 |
+| Keccak-f[1600] absorb and permute | 3,058 |
+
+State v3 hashes account keys, leaves, and nodes with BLAKE3 `keyed_hash`,
+one call each, under three public keys (the BLAKE3 hashes of
+"arbor/state-key/v3", "arbor/state-leaf/v3", "arbor/state-node/v3"). The
+security argument is in `crates/policy/src/accounts_tree.rs`; known-answer
+tests check the keys and roots against an independent Python model, and
+the native `blake3` crate against Jolt's inline on random inputs.
+
+The hash alone cut 30 to 35%. Profiling the walk with Jolt cycle markers
+then showed that bookkeeping, not hashing, was most of the rest: 32-byte
+digests have alignment 1, so every move compiled to byte loads and stores,
+and each is several Jolt instructions. Three changes fixed that:
+
+| Change | One opening, 65,536 accounts (walk only) | 16 transfers, 65,536 accounts |
+| --- | ---: | ---: |
+| v3 BLAKE3 tree | 44,712 | 3,050,848 |
+| 8-byte-aligned digests in the walk (`Digest`) | 23,251 | 2,142,816 |
+| Aligned hashes in the multiproof and neighbor cache | 20,718 | 1,958,142 |
+| Policy witness bytes decoded with one copy (`serde_bytes`) | | 1,747,371 |
+
+A terminal holding at most one account also skips the general subtree
+builder. Hashing is now a little over half the walk.
 
 ## Whole state (before `PartialState`, trace only)
 
@@ -250,16 +307,14 @@ leaves once instead of per walk saved another 3% on appends.
 | 16 | 64 | 2,040,159 |
 
 The guest rebuilt the whole tree twice per batch (before and after), so a
-policed append over 1,024 accounts no longer fit at any batch size; with
-`PartialState` the same state takes batches of up to about 112 transfers.
-Larger batches need fewer distinct accounts per batch, or a tree hash that
-is cheaper than SHA-256 inside the guest.
+policed append over 1,024 accounts no longer fit at any batch size.
 
 ## Reproduce
 
 ```sh
 cargo build --release -p arbor-bench --bin prove_ledger --bin prove_disclosure
 ./target/release/prove_ledger 16 65536 partial
+./target/release/prove_ledger 256 1024 partial manifest   # full signed-manifest policy
 ARBOR_BENCH_TRACE_ONLY=1 ./target/release/prove_ledger 16 1024 full
 ./target/release/prove_disclosure balance 65536        # one account opened
 ARBOR_BENCH_TRACE_ONLY=1 ./target/release/prove_disclosure balance-full 1024

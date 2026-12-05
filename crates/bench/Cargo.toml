@@ -14,6 +14,8 @@ arbor-store = { path = "../store" }
 jolt-sdk = { workspace = true, features = ["host", "zk"] }
 jolt-inlines-sha2 = { workspace = true, features = ["host"] }
 
+ed25519-dalek = { version = "2.1", default-features = false }
+
 [dev-dependencies]
 criterion = { version = "0.5", features = ["html_reports"] }
 

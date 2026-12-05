@@ -13,8 +13,10 @@ use arbor_core::{
     apply_append, AppendProof, AppendStatement, AppendWitness, BatchTree, CommittedEntry,
     CompactRange, EntriesNew, EntryReceipt, LeafMode, PolicyStatement, PolicyWitness,
 };
+use arbor_policy::transition::build_transition;
 use arbor_policy::{
-    build_manifest, EntryBuilder, ManifestRule, Policy, SignerKey, SignerRule, State, TimeRule,
+    build_manifest, EntryBuilder, GovernanceRule, ManifestRule, Policy, SignerKey, SignerRule,
+    State, TimeRule,
 };
 use arbor_verify::{Verifier, VerifyError};
 use ed25519_dalek::Signer as _;
@@ -33,6 +35,9 @@ struct Fixture {
     /// Witness and proof of a batch checked against a time policy.
     policy_witness: AppendWitness,
     policy_proof: AppendProof,
+    /// Witness and proof of a batch that revokes a signer at its second leaf.
+    transition_witness: AppendWitness,
+    transition_proof: AppendProof,
 }
 
 /// Leaves with high-entropy bytes, so a substring search for them in the
@@ -136,6 +141,71 @@ fn witness_with_policy() -> AppendWitness {
     witness
 }
 
+fn ed25519_key(seed: u8) -> ed25519_dalek::SigningKey {
+    ed25519_dalek::SigningKey::from_bytes(&[seed; 32])
+}
+
+/// Entry signers `signers`; governance admins 10 and 11, quorum 2.
+fn governed_policy(signers: &[u8]) -> Policy {
+    let keys = |seeds: &[u8]| -> Vec<SignerKey> {
+        let mut keys: Vec<SignerKey> = seeds
+            .iter()
+            .map(|&s| SignerKey::Ed25519(ed25519_key(s).verifying_key().to_bytes()))
+            .collect();
+        keys.sort_by_key(SignerKey::id);
+        keys
+    };
+    Policy {
+        signer: Some(SignerRule::new(keys(signers))),
+        time: Some(TimeRule { strict: true }),
+        governance: Some(GovernanceRule {
+            admins: keys(&[10, 11]),
+            quorum: 2,
+            delay: 3_600,
+        }),
+        ..Policy::default()
+    }
+}
+
+/// Three leaves onto a 2-leaf log: an entry from signer 8, a board-signed
+/// transition revoking signer 8 (immediate, since it only restricts), then an
+/// entry from signer 7 under the new policy.
+fn witness_with_transition() -> (AppendWitness, Policy, Policy) {
+    let old = governed_policy(&[7, 8]);
+    let new = governed_policy(&[7]);
+    let entry = |seed: u8, time: u64| {
+        let key = ed25519_key(seed);
+        EntryBuilder::new(time).build(&key.verifying_key().to_bytes(), |m| key.sign(m).to_bytes())
+    };
+    let revoke = build_transition(1_001, &old.id(), &new.encode(), 1_001, |m| {
+        [10, 11]
+            .iter()
+            .map(|&s| {
+                let key = ed25519_key(s);
+                (key.verifying_key().to_bytes(), key.sign(m).to_bytes())
+            })
+            .collect()
+    });
+    let mut witness = witness_with_history(2, 0);
+    let leaves = committed(vec![entry(8, 1_000), revoke, entry(7, 1_002)]);
+    let window = arbor_policy::Window {
+        not_before: 1_000,
+        not_after: 2_000,
+    };
+    let state_before =
+        guest::open_policy_state(&old.encode(), &State::default(), window, &leaves).unwrap();
+    witness.entries_new = leaves;
+    witness.policy = Some(PolicyWitness {
+        policy_bytes: old.encode(),
+        state_before,
+        salt_before: [0; 32],
+        salt_after: [0x3c; 32],
+        window_not_before: 1_000,
+        window_not_after: 2_000,
+    });
+    (witness, old, new)
+}
+
 fn fixture() -> &'static Fixture {
     static FIXTURE: OnceLock<Fixture> = OnceLock::new();
     FIXTURE.get_or_init(|| {
@@ -162,6 +232,8 @@ fn fixture() -> &'static Fixture {
         let forged = prove_bundle(&forged_witness);
         let policy_witness = witness_with_policy();
         let policy_proof = prove_bundle(&policy_witness);
+        let (transition_witness, _, _) = witness_with_transition();
+        let transition_proof = prove_bundle(&transition_witness);
         Fixture {
             verifier,
             witness,
@@ -169,6 +241,8 @@ fn fixture() -> &'static Fixture {
             forged,
             policy_witness,
             policy_proof,
+            transition_witness,
+            transition_proof,
         }
     })
 }
@@ -267,6 +341,10 @@ fn tampered_statement_does_not_verify() {
                 window_not_after: u64::MAX,
                 entry_count: 3,
                 manifest_count: 0,
+                policy_id_after: [1u8; 32],
+                transition_index: None,
+                pending_policy_id: None,
+                pending_effective_time: 0,
                 entries_pending: 0,
             }),
             ..real
@@ -337,6 +415,40 @@ fn policy_proof_commits_policy_statement() {
     claims[0].policy = None;
     claims[1].policy.as_mut().unwrap().policy_id[0] ^= 1;
     claims[2].policy.as_mut().unwrap().state_after = policy.state_before;
+    for claim in claims {
+        let bundle = AppendProof::new(claim, proof.proof_bytes.clone());
+        assert!(
+            !fixture.verifier.verify_append(&bundle).unwrap(),
+            "{claim:?}"
+        );
+    }
+}
+
+#[test]
+#[ignore = "requires the jolt CLI and --release proving"]
+fn transition_proof_commits_policy_switch() {
+    let fixture = fixture();
+    let proof = &fixture.transition_proof;
+    let (_, old, new) = witness_with_transition();
+    assert_eq!(
+        proof.statement,
+        guest::append_checked(&fixture.transition_witness).unwrap()
+    );
+    let policy = proof.statement.policy.unwrap();
+    assert_eq!(policy.policy_id, old.id().0);
+    assert_eq!(policy.policy_id_after, new.id().0);
+    assert_ne!(policy.policy_id, policy.policy_id_after);
+    assert_eq!(policy.transition_index, Some(1));
+    assert_eq!(policy.pending_policy_id, None);
+    assert_eq!(policy.entry_count, 3);
+    assert!(fixture.verifier.verify_append(proof).unwrap());
+
+    // Hiding the switch, moving it, or claiming another target policy fails.
+    let mut claims = [proof.statement; 4];
+    claims[0].policy.as_mut().unwrap().transition_index = None;
+    claims[1].policy.as_mut().unwrap().transition_index = Some(2);
+    claims[2].policy.as_mut().unwrap().policy_id_after = policy.policy_id;
+    claims[3].policy.as_mut().unwrap().policy_id_after[0] ^= 1;
     for claim in claims {
         let bundle = AppendProof::new(claim, proof.proof_bytes.clone());
         assert!(
