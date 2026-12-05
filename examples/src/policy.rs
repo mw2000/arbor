@@ -12,11 +12,11 @@
 
 use std::time::Instant;
 
+use arbor_chain::{verify_chain, ChainErrorKind, ChainHead, ChainRules, PolicyRequirement};
 use arbor_core::{
-    empty_tree_root, AppendProof, AppendWitness, CommittedEntry, CompactRange, EntriesNew, Hash,
-    LeafMode, PolicyWitness,
+    AppendProof, AppendWitness, CommittedEntry, CompactRange, EntriesNew, LeafMode, PolicyWitness,
 };
-use arbor_policy::{check_batch, Policy, PolicyId, Salt, State, Window};
+use arbor_policy::{check_batch, Policy, Salt, State, Window};
 use arbor_verify::Verifier;
 use jolt_sdk::PrivateInput;
 
@@ -157,13 +157,11 @@ impl Operator {
 }
 
 /// The auditor: trusts one root and one policy, and nothing the operator says.
+/// The checks are `arbor_chain::verify_chain`'s, one proof at a time.
 pub struct Auditor {
     verifier: Verifier,
-    policy_id: PolicyId,
-    root: Hash,
-    tree_size: u64,
-    state: Hash,
-    window_max: Window,
+    head: ChainHead,
+    rules: ChainRules,
 }
 
 impl Auditor {
@@ -171,46 +169,36 @@ impl Auditor {
     pub fn new(verifier: Verifier, policy: &Policy, window_max: Window) -> Self {
         Self {
             verifier,
-            policy_id: policy.id(),
-            root: empty_tree_root(),
-            tree_size: 0,
-            state: State::genesis_commitment().0,
-            window_max,
+            head: ChainHead::genesis(),
+            rules: ChainRules {
+                leaf_mode: LeafMode::Committed,
+                policy: Some(PolicyRequirement {
+                    policy_id: policy.id(),
+                    window: window_max,
+                }),
+            },
         }
     }
 
     /// Accepts a batch and advances the trusted root and state commitment.
     pub fn accept(&mut self, proof: &AppendProof) -> Result<(), String> {
-        let statement = proof.statement;
-        let policy = statement.policy.ok_or("the proof checked no policy")?;
-        if statement.leaf_mode != LeafMode::Committed {
-            return Err("the log stores plain entries, not commitments".into());
-        }
-        if !self
-            .verifier
-            .verify_append(proof)
-            .map_err(|e| e.to_string())?
-        {
-            return Err("the zero-knowledge proof does not verify".into());
-        }
-        if statement.root_old != self.root || statement.tree_size_old != self.tree_size {
-            return Err("the batch does not extend the root I trust".into());
-        }
-        if policy.policy_id != self.policy_id.0 {
-            return Err("the batch was checked against a different policy".into());
-        }
-        if policy.state_before != self.state {
-            return Err("the policy state does not continue from the last batch".into());
-        }
-        if policy.window_not_before < self.window_max.not_before
-            || policy.window_not_after > self.window_max.not_after
-        {
-            return Err("the timestamp window is outside what I accept".into());
-        }
-        self.root = statement.root_new;
-        self.tree_size = statement.tree_size_new;
-        self.state = policy.state_after;
+        let proofs = std::slice::from_ref(proof);
+        self.head = verify_chain(&self.verifier, &self.head, &self.rules, proofs)
+            .map_err(|error| explain(error.kind).to_string())?;
         Ok(())
+    }
+}
+
+fn explain(kind: ChainErrorKind) -> &'static str {
+    match kind {
+        ChainErrorKind::RootNotLinked => "the batch does not extend the root I trust",
+        ChainErrorKind::PolicyMissing => "the proof checked no policy",
+        ChainErrorKind::LeafModeMismatch => "the log stores plain entries, not commitments",
+        ChainErrorKind::PolicyMismatch => "the batch was checked against a different policy",
+        ChainErrorKind::StateNotLinked => "the policy state does not continue from the last batch",
+        ChainErrorKind::WindowOutside => "the timestamp window is outside what I accept",
+        ChainErrorKind::ProofInvalid => "the zero-knowledge proof does not verify",
+        _ => "the statement is malformed",
     }
 }
 

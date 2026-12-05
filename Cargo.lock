@@ -391,6 +391,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "arbor-chain"
+version = "0.1.0"
+dependencies = [
+ "arbor-core",
+ "arbor-guest",
+ "arbor-policy",
+ "arbor-verify",
+ "ed25519-dalek",
+ "jolt-inlines-sha2",
+ "jolt-sdk",
+ "p256",
+]
+
+[[package]]
 name = "arbor-cli"
 version = "0.1.0"
 dependencies = [
@@ -436,6 +450,7 @@ dependencies = [
 name = "arbor-examples"
 version = "0.1.0"
 dependencies = [
+ "arbor-chain",
  "arbor-core",
  "arbor-guest",
  "arbor-log",

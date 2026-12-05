@@ -1,0 +1,17 @@
+[package]
+name = "arbor-chain"
+version = "0.1.0"
+edition = "2021"
+description = "Split large batches into chained append proofs, prove them in parallel, and check a chain of proofs."
+
+[dependencies]
+arbor-core = { path = "../core" }
+arbor-policy = { path = "../policy" }
+arbor-verify = { path = "../verify" }
+guest = { package = "arbor-guest", path = "../guest" }
+jolt-sdk = { workspace = true, features = ["host", "zk"] }
+jolt-inlines-sha2 = { workspace = true, features = ["host"] }
+
+[dev-dependencies]
+ed25519-dalek = { version = "2.1", default-features = false, features = ["fast"] }
+p256 = { version = "0.13", default-features = false, features = ["ecdsa"] }
