@@ -30,13 +30,16 @@ services:
       - mysql_data:/var/lib/mysql
       - ../sql/trillian-schema.sql:/docker-entrypoint-initdb.d/init.sql:ro
     healthcheck:
-      test: ["CMD", "mysqladmin", "ping", "-h", "localhost", "-u", "trillian", "-ptrillian"]
+      # Ping over TCP: "localhost" uses the socket, which answers during schema init while the
+      # init server runs with networking off, so Trillian would start before MySQL accepts TCP.
+      test: ["CMD", "mysqladmin", "ping", "-h", "127.0.0.1", "-u", "trillian", "-ptrillian"]
       interval: 5s
       timeout: 5s
       retries: 30
 
   trillian-server:
     image: gcr.io/trillian-opensource-ci/log_server
+    restart: on-failure
     platform: linux/amd64
     command:
       - --mysql_uri=trillian:trillian@tcp(mysql:3306)/trillian
@@ -52,6 +55,7 @@ services:
 
   trillian-signer:
     image: gcr.io/trillian-opensource-ci/log_signer
+    restart: on-failure
     platform: linux/amd64
     command:
       - --mysql_uri=trillian:trillian@tcp(mysql:3306)/trillian
@@ -101,7 +105,8 @@ services:
         condition: service_started
     restart: on-failure
     healthcheck:
-      test: ["CMD-SHELL", "cat < /dev/null > /dev/tcp/localhost/50051 2>/dev/null || exit 1"]
+      # /dev/tcp is a bash feature; CMD-SHELL would run dash, where this check always fails.
+      test: ["CMD", "bash", "-c", "exec 3<>/dev/tcp/localhost/50051"]
       interval: 5s
       timeout: 5s
       retries: 60

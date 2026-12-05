@@ -31,7 +31,9 @@ cargo test --workspace
 just dst                      # DST seed sweep, once crates/sim lands
 ```
 
-`just ci` runs all but `just dst`. Tests that need Docker (Trillian) or `--release` proving are
+`just ci` runs all but `just dst`. `just example bank-ledger` builds the Docker image and runs the
+full stack (MySQL, Trillian, Arbor); in an orb, start the daemon first with
+`amp orb service start dockerd --command 'sudo dockerd --group user'`. Tests that need Docker (Trillian) or `--release` proving are
 `#[ignore]`d; run them explicitly when you change that path.
 
 ## Deterministic simulation testing

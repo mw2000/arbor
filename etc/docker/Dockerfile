@@ -52,13 +52,15 @@ RUN cargo install cargo-chef --locked
 RUN rustup target add riscv64imac-unknown-none-elf
 
 # Install the Jolt CLI (needed to cross-compile the guest program to RISC-V).
-# Pinned to the same commit as jolt-sdk in Cargo.lock for reproducibility.
+# Pinned to the same commit as jolt-sdk in Cargo.lock for reproducibility. The jolt repo
+# has many packages with binaries, so name the `jolt` package explicitly.
 # GIT_SHORT_HASH / GIT_DATE are required because jolt's build.rs reads git
 # metadata via env!() but cargo's git checkout lacks a .git directory.
 RUN GIT_SHORT_HASH="00df7b67" GIT_DATE="unknown" \
     cargo install --git https://github.com/a16z/jolt \
         --rev 00df7b6712cb5a79ecbdb4fb4c52ae9f4b050b8d \
-        --bin jolt
+        --locked \
+        jolt --bin jolt
 
 WORKDIR /app
 
