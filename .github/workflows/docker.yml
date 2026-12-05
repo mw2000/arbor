@@ -1,0 +1,49 @@
+name: Docker
+
+# Builds the image and runs the example stack end to end. Slow (Jolt builds), so it runs only
+# when something the image depends on changes.
+on:
+  push:
+    branches: [main]
+    paths:
+      - "etc/docker/**"
+      - "Cargo.lock"
+      - "rust-toolchain.toml"
+      - "crates/guest/**"
+      - "bin/service/**"
+      - ".github/workflows/docker.yml"
+  workflow_dispatch:
+
+concurrency:
+  group: docker-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  stack:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+      - name: Free disk space for Jolt and arkworks builds
+        run: sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+      - uses: docker/setup-buildx-action@v3
+      - name: Build the arbor image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: etc/docker/Dockerfile
+          tags: docker-arbor:latest
+          load: true
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+      - name: Start the stack
+        run: docker compose -f etc/docker/docker-compose.examples.yml up -d --wait --wait-timeout 600
+      - name: Install protoc
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq protobuf-compiler libprotobuf-dev
+      - run: rustup toolchain install
+      - uses: Swatinem/rust-cache@v2
+      - name: Run an example against the stack
+        run: cargo run --example bank-ledger
+      - name: Stack logs
+        if: failure()
+        run: docker compose -f etc/docker/docker-compose.examples.yml logs --tail 100
