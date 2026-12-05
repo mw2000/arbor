@@ -1,4 +1,4 @@
-msrv = "1.94"
+msrv = "1.99.1"
 too-many-arguments-threshold = 8
 type-complexity-threshold = 300
 

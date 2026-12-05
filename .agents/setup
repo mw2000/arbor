@@ -10,6 +10,8 @@ step() { echo "==> $1 ($(date +%T))"; }
 
 step "system packages"
 packages=(protobuf-compiler libprotobuf-dev just pkg-config cmake git)
+# The examples stack (etc/docker) needs BuildKit and compose; the orb image ships the Docker engine.
+command -v dockerd >/dev/null && packages+=(docker-buildx-plugin docker-compose-plugin)
 missing=()
 for package in "${packages[@]}"; do
   dpkg-query -W -f='${Status}' "$package" 2>/dev/null | grep -q "install ok installed" ||

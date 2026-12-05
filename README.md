@@ -61,7 +61,7 @@ See [`docs/privacy.md`](docs/privacy.md) for the threat model.
 
 ## Quick start
 
-Requires [Rust 1.94](rust-toolchain.toml), [Docker](https://docs.docker.com/get-docker/), and [just](https://github.com/casey/just).
+Requires [Rust 1.99.1](rust-toolchain.toml), [Docker](https://docs.docker.com/get-docker/), and [just](https://github.com/casey/just).
 
 ```bash
 # Start the full stack (MySQL + Trillian + Arbor)
