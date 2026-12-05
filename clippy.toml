@@ -1,3 +1,6 @@
 msrv = "1.94"
 too-many-arguments-threshold = 8
 type-complexity-threshold = 300
+
+# tonic::Status (176 bytes) is the error type every gRPC handler returns.
+large-error-threshold = 256

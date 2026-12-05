@@ -5,6 +5,7 @@ use arbor_core::{AppendInput, AppendProof, CompactRange};
 use jolt_sdk::Serializable;
 
 #[test]
+#[ignore = "requires the jolt CLI and --release proving"]
 fn prove_and_verify_append() {
     tracing_subscriber::fmt::init();
 
@@ -57,8 +58,9 @@ fn prove_and_verify_append() {
     assert!(is_valid, "proof verification failed");
 
     // Deserialize from the AppendProof bundle and re-verify.
-    let proof_roundtrip = jolt_sdk::RV64IMACProof::deserialize_from_bytes(&append_proof.proof_bytes)
-        .expect("deserialize failed");
+    let proof_roundtrip =
+        jolt_sdk::RV64IMACProof::deserialize_from_bytes(&append_proof.proof_bytes)
+            .expect("deserialize failed");
     let is_valid_roundtrip = verify(
         append_proof.input,
         append_proof.output,

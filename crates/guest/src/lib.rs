@@ -2,8 +2,8 @@
 
 extern crate alloc;
 
-pub use arbor_core::{AppendInput, AppendOutput, AppendProof};
 use arbor_core::CompactRange;
+pub use arbor_core::{AppendInput, AppendOutput, AppendProof};
 
 /// Prove that appending `new_leaves` to a Merkle tree with the given
 /// compact range produces the correct new root.
@@ -37,8 +37,8 @@ fn prove_append(input: AppendInput) -> AppendOutput {
 
 #[cfg(test)]
 mod tests {
-    use arbor_core::{empty_tree_root, AppendInput, CompactRange};
     use super::prove_append;
+    use arbor_core::{empty_tree_root, AppendInput, CompactRange};
 
     fn prepare_native(compact_range: &mut CompactRange, new_leaves: Vec<Vec<u8>>) -> AppendInput {
         let input = AppendInput {

@@ -97,10 +97,7 @@ impl TrillianSyncer {
             ..Default::default()
         };
         let resp = admin_client
-            .create_tree(CreateTreeRequest {
-                tree: Some(tree),
-                ..Default::default()
-            })
+            .create_tree(CreateTreeRequest { tree: Some(tree) })
             .await?;
 
         let created_tree = resp.into_inner();

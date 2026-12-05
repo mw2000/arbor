@@ -27,7 +27,7 @@ impl JobStatus {
         }
     }
 
-    pub fn from_str(s: &str) -> Option<Self> {
+    pub fn parse(s: &str) -> Option<Self> {
         match s {
             "pending" => Some(JobStatus::Pending),
             "in_progress" => Some(JobStatus::InProgress),
@@ -268,7 +268,7 @@ impl JobStore for SqliteJobStore {
 
                 Ok(JobSummary {
                     job_id: row.get(0)?,
-                    status: JobStatus::from_str(&status_str).unwrap_or(JobStatus::Pending),
+                    status: JobStatus::parse(&status_str).unwrap_or(JobStatus::Pending),
                     old_size: old_size.map(|v| v as u64),
                     new_size: new_size.map(|v| v as u64),
                     error: row.get(4)?,

@@ -43,7 +43,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // -- Phase 1: Queue an initial batch of transactions ----------------------
     println!("Phase 1: Appending initial transactions\n");
 
-    let transactions = vec![
+    let transactions = [
         Transaction {
             tx_id: "TXN-2025-00001",
             timestamp: "2025-04-07T09:00:00Z",

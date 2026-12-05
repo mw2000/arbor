@@ -42,7 +42,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // -- Phase 1: Log initial release artifacts -------------------------------
     println!("Phase 1: Logging release artifacts\n");
 
-    let artifacts = vec![
+    let artifacts = [
         ReleaseArtifact {
             package: "arbor-service-bin",
             version: "0.1.0",

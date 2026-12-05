@@ -44,7 +44,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // -- Phase 1: Log certificate issuances -----------------------------------
     println!("Phase 1: Logging certificate issuances\n");
 
-    let certs = vec![
+    let certs = [
         CertificateEntry {
             log_entry_type: "x509_entry",
             timestamp: "2025-04-07T08:00:00Z",

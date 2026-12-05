@@ -42,7 +42,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // -- Phase 1: Log a batch of access events --------------------------------
     println!("Phase 1: Logging access events\n");
 
-    let events = vec![
+    let events = [
         AccessEvent {
             event_id: "EVT-20250407-0001",
             timestamp: "2025-04-07T09:15:32Z",
