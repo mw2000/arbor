@@ -69,12 +69,23 @@ fn source_workspace() -> Option<PathBuf> {
 /// Load `guest.elf` (and `guest-advice.elf`, if present) from `dir`, or
 /// compile the guest with the jolt CLI from the source workspace.
 pub fn load_guest(dir: Option<&Path>) -> Result<GuestElf, String> {
+    load_program(dir, "guest", guest::compile_prove_append)
+}
+
+/// Load `<stem>.elf` (and `<stem>-advice.elf`) from `dir`, or compile the
+/// program with `compile` from the source workspace.
+pub fn load_program(
+    dir: Option<&Path>,
+    stem: &str,
+    compile: fn(&str) -> jolt_sdk::host::Program,
+) -> Result<GuestElf, String> {
     if let Some(dir) = dir {
-        let read = |name: &str| std::fs::read(dir.join(name));
-        let elf = read("guest.elf").map_err(|e| format!("{}/guest.elf: {e}", dir.display()))?;
+        let read = |name: String| std::fs::read(dir.join(name));
+        let elf = read(format!("{stem}.elf"))
+            .map_err(|e| format!("{}/{stem}.elf: {e}", dir.display()))?;
         return Ok(GuestElf {
             elf,
-            elf_compute_advice: read("guest-advice.elf").ok(),
+            elf_compute_advice: read(format!("{stem}-advice.elf")).ok(),
         });
     }
     let workspace = source_workspace().ok_or(
@@ -83,14 +94,14 @@ pub fn load_guest(dir: Option<&Path>) -> Result<GuestElf, String> {
     )?;
     let previous = std::env::current_dir().map_err(|e| e.to_string())?;
     std::env::set_current_dir(&workspace).map_err(|e| format!("{}: {e}", workspace.display()))?;
-    let compiled =
-        std::panic::catch_unwind(|| guest::compile_prove_append(GUEST_TARGET_DIR_DEFAULT));
+    let compiled = std::panic::catch_unwind(|| compile(GUEST_TARGET_DIR_DEFAULT));
     std::env::set_current_dir(&previous).map_err(|e| e.to_string())?;
-    let program = compiled.map_err(|_| "compiling the guest failed; is the jolt CLI installed?")?;
+    let program = compiled
+        .map_err(|_| format!("compiling the {stem} program failed; is the jolt CLI installed?"))?;
     Ok(GuestElf {
         elf: program
             .get_elf_contents()
-            .ok_or("the guest build produced no ELF")?,
+            .ok_or(format!("the {stem} build produced no ELF"))?,
         elf_compute_advice: program.get_elf_compute_advice_contents(),
     })
 }
@@ -137,16 +148,31 @@ struct OperatorState {
     salt: Hash,
 }
 
-fn load_state(path: &Path, log: &str, policy_id: &Hash) -> Result<Option<OperatorState>, String> {
-    if !path.exists() {
-        return Ok(None);
-    }
+fn read_state_file(path: &Path) -> Result<StateFile, String> {
     let text = std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
     let file: StateFile = serde_json::from_str(&text)
         .map_err(|e| format!("{}: not an operator state file: {e}", path.display()))?;
     if file.format != STATE_FORMAT || file.version != STATE_VERSION {
         return Err(format!("{}: unsupported state file", path.display()));
     }
+    Ok(file)
+}
+
+/// The policy state's canonical encoding and the salt it is committed
+/// under, as of the operator's last proven batch. Private.
+pub fn read_policy_state(path: &Path) -> Result<(Vec<u8>, Hash), String> {
+    let file = read_state_file(path)?;
+    let state = unhex(&file.policy_state).ok_or("state is not hex")?;
+    State::decode(&state).map_err(|e| format!("policy state: {e:?}"))?;
+    let salt = unhex_hash(&file.salt).ok_or("salt is not a hex hash")?;
+    Ok((state, salt))
+}
+
+fn load_state(path: &Path, log: &str, policy_id: &Hash) -> Result<Option<OperatorState>, String> {
+    if !path.exists() {
+        return Ok(None);
+    }
+    let file = read_state_file(path)?;
     if file.log != log {
         return Err(format!(
             "{} belongs to log {}, not {log}",
@@ -272,29 +298,10 @@ pub struct ProveOptions {
 /// and proving leaves commitments the operator can still open: rerun with
 /// `--no-submit` and the same nonces are used.
 fn batch_nonces(entries_path: &Path, count: usize) -> Result<Vec<Nonce>, String> {
-    let path = PathBuf::from(format!("{}.nonces", entries_path.display()));
-    if path.exists() {
-        let text =
-            std::fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))?;
-        let mut nonces = Vec::with_capacity(count);
-        for line in text
-            .lines()
-            .filter(|l| !l.trim().is_empty())
-            .take(count + 1)
-        {
-            nonces.push(
-                unhex_hash(line.trim()).ok_or(format!("{}: not hex nonces", path.display()))?,
-            );
-        }
-        if nonces.len() != count {
-            return Err(format!(
-                "{} has {} nonces for {count} entries",
-                path.display(),
-                nonces.len()
-            ));
-        }
+    if let Some(nonces) = read_nonces(entries_path, count)? {
         return Ok(nonces);
     }
+    let path = nonces_path(entries_path);
     let mut nonces = Vec::with_capacity(count);
     let mut text = String::with_capacity(count * 65);
     for _ in 0..count {
@@ -305,6 +312,35 @@ fn batch_nonces(entries_path: &Path, count: usize) -> Result<Vec<Nonce>, String>
     }
     write_private(&path, text.as_bytes())?;
     Ok(nonces)
+}
+
+fn nonces_path(entries_path: &Path) -> PathBuf {
+    PathBuf::from(format!("{}.nonces", entries_path.display()))
+}
+
+/// The nonces `arbor prove` drew for a batch file, or `None` if it has none.
+pub fn read_nonces(entries_path: &Path, count: usize) -> Result<Option<Vec<Nonce>>, String> {
+    let path = nonces_path(entries_path);
+    if !path.exists() {
+        return Ok(None);
+    }
+    let text = std::fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let mut nonces = Vec::with_capacity(count);
+    for line in text
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .take(count + 1)
+    {
+        nonces.push(unhex_hash(line.trim()).ok_or(format!("{}: not hex nonces", path.display()))?);
+    }
+    if nonces.len() != count {
+        return Err(format!(
+            "{} has {} nonces for {count} entries",
+            path.display(),
+            nonces.len()
+        ));
+    }
+    Ok(Some(nonces))
 }
 
 pub async fn prove(options: &ProveOptions) -> Result<PathBuf, String> {

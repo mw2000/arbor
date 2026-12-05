@@ -4,8 +4,16 @@ version = "0.1.0"
 edition = "2021"
 description = "The portable, versioned Arbor proof and receipt file formats (JSON). No Jolt dependency."
 
+[features]
+# The disclosure file (`arbor-disclosure`). Pulls in the disclosure guest's
+# statement types, and with them Jolt.
+disclosure = ["dep:arbor-disclosure", "dep:jolt"]
+
 [dependencies]
 arbor-core = { path = "../core" }
+arbor-disclosure = { path = "../disclosure", optional = true }
+# The disclosure guest builds on a host only with these Jolt features.
+jolt = { workspace = true, features = ["host", "zk"], optional = true }
 base64 = "0.22"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

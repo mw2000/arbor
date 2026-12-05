@@ -66,6 +66,9 @@ pub struct StartReport {
 #[derive(Clone, Debug, Serialize)]
 pub struct BatchReport {
     pub file: String,
+    /// The verified statement, for checks built on the audit (disclosures).
+    #[serde(skip)]
+    pub statement: AppendStatement,
     pub tree_size_old: u64,
     pub tree_size_new: u64,
     pub entries: u64,
@@ -302,6 +305,7 @@ fn check_batch(
     );
     let batch = BatchReport {
         file: path.display().to_string(),
+        statement: *statement,
         tree_size_old: statement.tree_size_old,
         tree_size_new: statement.tree_size_new,
         entries: statement.leaves_appended_count(),

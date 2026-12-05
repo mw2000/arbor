@@ -11,9 +11,10 @@ path = "src/main.rs"
 [dependencies]
 arbor-chain = { path = "../chain" }
 arbor-core = { path = "../core" }
+arbor-disclosure = { path = "../disclosure" }
 arbor-log = { path = "../log" }
 arbor-policy = { path = "../policy" }
-arbor-proof-file = { path = "../proof-file" }
+arbor-proof-file = { path = "../proof-file", features = ["disclosure"] }
 arbor-server = { path = "../server" }
 arbor-tiles = { path = "../tiles" }
 arbor-trillian = { path = "../trillian" }

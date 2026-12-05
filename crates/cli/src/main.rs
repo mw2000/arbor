@@ -18,6 +18,7 @@ extern crate jolt_inlines_sha2;
 
 mod audit;
 mod check;
+mod disclose;
 mod evidence;
 mod keys;
 mod log;
@@ -69,6 +70,13 @@ enum Command {
     Audit(AuditArgs),
     /// Check an entry owner's receipt for their own entry.
     Receipt(ReceiptArgs),
+    /// Prove one fact about the private log (a balance, or totals over a range).
+    Disclose {
+        #[command(subcommand)]
+        command: DiscloseCommand,
+    },
+    /// Audit a chain, then verify a disclosure and link it to that chain.
+    VerifyDisclosure(VerifyDisclosureArgs),
     /// Send signed entries to an Arbor service, which commits, appends, and proves them.
     Submit {
         /// The service's gRPC endpoint, such as http://localhost:50051.
@@ -142,6 +150,99 @@ struct SignArgs {
     postings: Vec<String>,
 }
 
+#[derive(Subcommand)]
+enum DiscloseCommand {
+    /// "Account A's balance is exactly B" or "at least B", after the latest batch.
+    Balance {
+        /// The operator state file (`arbor prove --state`): its balances are disclosed.
+        #[arg(long, default_value = "arbor-operator-state.json")]
+        state: PathBuf,
+        /// The proof file of the operator's latest batch, which left that state.
+        #[arg(long)]
+        proof: PathBuf,
+        #[arg(long)]
+        account: u64,
+        /// Prove the balance is exactly this (reveals it).
+        #[arg(long, group = "bound", allow_hyphen_values = true)]
+        exact: Option<i64>,
+        /// Prove the balance is at least this (reveals only the threshold).
+        #[arg(long, group = "bound", allow_hyphen_values = true)]
+        at_least: Option<i64>,
+        #[command(flatten)]
+        common: DiscloseCommon,
+    },
+    /// Count and total the entries a filter matches, over every leaf of consecutive batches.
+    Range {
+        /// Proof files of consecutive batches, in order; the range is all their leaves.
+        #[arg(long = "proof", required = true)]
+        proofs: Vec<PathBuf>,
+        /// The batch file each proof appended, in the same order (with its .nonces file).
+        #[arg(long = "batch", required = true)]
+        batches: Vec<PathBuf>,
+        #[command(flatten)]
+        log: LogArgs,
+        /// Only entries with timestamps at or after this (Unix seconds).
+        #[arg(long, default_value_t = 0)]
+        since: u64,
+        /// Only entries with timestamps at or before this (Unix seconds).
+        #[arg(long, default_value_t = u64::MAX)]
+        until: u64,
+        /// Only entries signed by this key (public key or key file).
+        #[arg(long)]
+        signer: Option<String>,
+        /// Only entries whose field TAG is exactly VALUE (ASCII).
+        #[arg(long, value_name = "TAG=VALUE")]
+        field: Option<String>,
+        /// Total ledger postings read from this field tag.
+        #[arg(long)]
+        ledger_tag: Option<u16>,
+        /// With --ledger-tag: only transactions touching this account, and only its postings.
+        #[arg(long, requires = "ledger_tag")]
+        account: Option<u64>,
+        #[command(flatten)]
+        common: DiscloseCommon,
+    },
+}
+
+#[derive(clap::Args)]
+struct DiscloseCommon {
+    /// Where to write the disclosure file.
+    #[arg(long)]
+    out: PathBuf,
+    /// Directory with a pre-compiled disclosure.elf (skips the jolt CLI).
+    #[arg(long)]
+    guest_elf: Option<PathBuf>,
+}
+
+#[derive(clap::Args)]
+struct VerifyDisclosureArgs {
+    /// The disclosure file (`arbor disclose`).
+    disclosure: PathBuf,
+    /// The chain the claim is about: proof files or directories, in any order.
+    #[arg(required = true)]
+    proofs: Vec<PathBuf>,
+    /// The published disclosure verifier key (`arbor setup --disclosure-key-out`).
+    #[arg(long)]
+    disclosure_key: PathBuf,
+    /// The published append verifier key the chain is audited with.
+    #[arg(long)]
+    verifier_key: PathBuf,
+    #[command(flatten)]
+    trust: Trust,
+    #[command(flatten)]
+    accept: Accept,
+    #[command(flatten)]
+    log: LogArgs,
+    /// Pass even when nothing ties the chain's head to the log.
+    #[arg(long)]
+    allow_unanchored: bool,
+    /// Also write the JSON report to this file.
+    #[arg(long)]
+    report: Option<PathBuf>,
+    #[arg(long)]
+    json: bool,
+}
+
 #[derive(clap::Args)]
 struct SetupArgs {
     /// Where to write the verifier key.
@@ -153,6 +254,12 @@ struct SetupArgs {
     /// Also write the guest ELFs here, for `--guest-elf` on machines without the source.
     #[arg(long)]
     guest_elf_out: Option<PathBuf>,
+    /// Also write the disclosure verifier key here (`arbor disclose`, `verify-disclosure`).
+    #[arg(long)]
+    disclosure_key_out: Option<PathBuf>,
+    /// Directory with a pre-compiled disclosure.elf. Default: compile it.
+    #[arg(long, requires = "disclosure_key_out")]
+    disclosure_elf: Option<PathBuf>,
 }
 
 #[derive(clap::Args)]
@@ -334,6 +441,8 @@ async fn run(args: Args) -> Result<bool, String> {
         Command::Verify(args) => verify(&args).await,
         Command::Audit(args) => audit_command(&args).await,
         Command::Receipt(args) => receipt(&args).await,
+        Command::Disclose { command } => disclose_command(command).await.map(|()| true),
+        Command::VerifyDisclosure(args) => verify_disclosure(&args).await,
         Command::Submit { server, entries } => {
             let entries = prove::read_entries(&entries)?;
             let job = server::submit(&server, entries)
@@ -440,6 +549,25 @@ fn setup(args: &SetupArgs) -> Result<(), String> {
         "Wrote {}. Publish it and its key ID (above) to your auditors.",
         args.verifier_key_out.display()
     );
+    if let Some(out) = &args.disclosure_key_out {
+        let program = disclose::load_program(args.disclosure_elf.as_deref())?;
+        if let Some(dir) = &args.guest_elf_out {
+            std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+            std::fs::write(dir.join("disclosure.elf"), &program.elf).map_err(|e| e.to_string())?;
+            if let Some(advice) = &program.elf_compute_advice {
+                std::fs::write(dir.join("disclosure-advice.elf"), advice)
+                    .map_err(|e| e.to_string())?;
+            }
+        }
+        let (_, verifier) = disclose::setup_prover(program)?;
+        std::fs::write(out, verifier.key_bytes().map_err(|e| e.to_string())?)
+            .map_err(|e| format!("{}: {e}", out.display()))?;
+        println!("{}", verifier.key_id().map_err(|e| e.to_string())?);
+        eprintln!(
+            "Wrote {} (the disclosure verifier key; key ID above).",
+            out.display()
+        );
+    }
     Ok(())
 }
 
@@ -594,27 +722,192 @@ async fn verify(args: &VerifyArgs) -> Result<bool, String> {
     Ok(report.verdict == "pass")
 }
 
-async fn audit_command(args: &AuditArgs) -> Result<bool, String> {
-    let checker = load_checker(&args.verifier_key)?;
+/// The whole audit: the chain, then the evidence about its head.
+async fn run_audit(
+    proofs: &[PathBuf],
+    verifier_key: &Path,
+    trust: &Trust,
+    accept: &Accept,
+    log: &LogArgs,
+    allow_unanchored: bool,
+) -> Result<AuditReport, String> {
+    let checker = load_checker(verifier_key)?;
     let config = AuditConfig {
-        start: trusted_start(&args.trust, &args.accept, &args.log)?,
-        expect: expect(&args.accept)?,
-        checkpoint: args.log.checkpoint_verifier()?,
-        quorum: args.log.quorum,
+        start: trusted_start(trust, accept, log)?,
+        expect: expect(accept)?,
+        checkpoint: log.checkpoint_verifier()?,
+        quorum: log.quorum,
     };
-    let mut report = audit::audit_chain(&args.proofs, &checker, &config);
-    let evidence = evidence::gather(&args.log, &report, checker.key_id()).await;
+    let mut report = audit::audit_chain(proofs, &checker, &config);
+    let evidence = evidence::gather(log, &report, checker.key_id()).await;
     let policy = audit::HeadPolicy {
         quorum: config.quorum,
-        allow_unanchored: args.allow_unanchored,
+        allow_unanchored,
     };
     audit::finish(&mut report, evidence, policy);
+    Ok(report)
+}
+
+fn write_json(path: &Path, value: &impl serde::Serialize) -> Result<(), String> {
+    let json = serde_json::to_string_pretty(value).expect("serializable") + "\n";
+    std::fs::write(path, json).map_err(|e| format!("{}: {e}", path.display()))
+}
+
+async fn audit_command(args: &AuditArgs) -> Result<bool, String> {
+    let report = run_audit(
+        &args.proofs,
+        &args.verifier_key,
+        &args.trust,
+        &args.accept,
+        &args.log,
+        args.allow_unanchored,
+    )
+    .await?;
     if let Some(path) = &args.report {
-        let json = serde_json::to_string_pretty(&report).expect("serializable") + "\n";
-        std::fs::write(path, json).map_err(|e| format!("{}: {e}", path.display()))?;
+        write_json(path, &report)?;
     }
     print_report(&report, args.json);
     Ok(report.verdict == "pass")
+}
+
+async fn verify_disclosure(args: &VerifyDisclosureArgs) -> Result<bool, String> {
+    let bytes = std::fs::read(&args.disclosure_key)
+        .map_err(|e| format!("{}: {e}", args.disclosure_key.display()))?;
+    let checker = disclose::JoltDisclosureCheck::from_key_bytes(&bytes)
+        .map_err(|e| format!("{}: {e}", args.disclosure_key.display()))?;
+    let chain = run_audit(
+        &args.proofs,
+        &args.verifier_key,
+        &args.trust,
+        &args.accept,
+        &args.log,
+        args.allow_unanchored,
+    )
+    .await?;
+    let report = disclose::report(&args.disclosure, &checker, chain);
+    if let Some(path) = &args.report {
+        write_json(path, &report)?;
+    }
+    if args.json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&report).expect("serializable")
+        );
+    } else {
+        print!("{}", disclose::render(&report));
+    }
+    Ok(report.verdict == "pass")
+}
+
+async fn disclose_command(command: DiscloseCommand) -> Result<(), String> {
+    let (witness, files, common) = match command {
+        DiscloseCommand::Balance {
+            state,
+            proof,
+            account,
+            exact,
+            at_least,
+            common,
+        } => {
+            let bound = match (exact, at_least) {
+                (Some(value), None) => arbor_disclosure::BalanceBound::Exact(value),
+                (None, Some(value)) => arbor_disclosure::BalanceBound::AtLeast(value),
+                _ => return Err("give exactly one of --exact and --at-least".into()),
+            };
+            let options = disclose::BalanceOptions {
+                state,
+                proof,
+                account,
+                bound,
+            };
+            let (witness, file) = disclose::balance_witness(&options)?;
+            (witness, vec![file], common)
+        }
+        DiscloseCommand::Range {
+            proofs,
+            batches,
+            log,
+            since,
+            until,
+            signer,
+            field,
+            ledger_tag,
+            account,
+            common,
+        } => {
+            let filter = range_filter(since, until, signer, field, ledger_tag, account)?;
+            let options = disclose::RangeOptions {
+                proofs,
+                batches,
+                log,
+                filter,
+            };
+            let (witness, files) = disclose::range_witness(&options).await?;
+            (witness, files, common)
+        }
+    };
+    let statements: Vec<_> = files.iter().map(|f| f.statement).collect();
+    let append_key_id = files[0].verifier_key_id;
+    if files.iter().any(|f| f.verifier_key_id != append_key_id) {
+        return Err("the proof files were made under different verifier keys".into());
+    }
+    let expected = disclose::check_native(&witness, &statements)?;
+    eprintln!("The claim holds and links to the proof files. Proving the disclosure...");
+    let file = disclose::prove_file(
+        witness,
+        &expected,
+        append_key_id,
+        common.guest_elf.as_deref(),
+    )?;
+    std::fs::write(&common.out, file.to_json())
+        .map_err(|e| format!("{}: {e}", common.out.display()))?;
+    println!("{}", common.out.display());
+    Ok(())
+}
+
+fn range_filter(
+    since: u64,
+    until: u64,
+    signer: Option<String>,
+    field: Option<String>,
+    ledger_tag: Option<u16>,
+    account: Option<u64>,
+) -> Result<arbor_disclosure::Filter, String> {
+    if since > until {
+        return Err(format!("--since {since} is after --until {until}"));
+    }
+    let signer = match signer {
+        Some(text) => Some(keys::parse_public_key(&log::text_or_file(&text)?)?.id()),
+        None => None,
+    };
+    let field = match field {
+        Some(text) => {
+            let (tag, value) = split_tag(&text)?;
+            if value.len() > arbor_disclosure::FILTER_VALUE_BYTES_MAX {
+                return Err(format!(
+                    "--field value is over {} bytes",
+                    arbor_disclosure::FILTER_VALUE_BYTES_MAX
+                ));
+            }
+            Some(arbor_disclosure::FieldMatch {
+                tag,
+                value: value.as_bytes().to_vec(),
+            })
+        }
+        None => None,
+    };
+    let filter = arbor_disclosure::Filter {
+        time_not_before: since,
+        time_not_after: until,
+        signer,
+        field,
+        ledger: ledger_tag.map(|postings_tag| arbor_disclosure::LedgerMatch {
+            postings_tag,
+            account,
+        }),
+    };
+    assert!(filter.is_valid());
+    Ok(filter)
 }
 
 async fn receipt(args: &ReceiptArgs) -> Result<bool, String> {

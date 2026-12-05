@@ -1,17 +1,22 @@
-# Arbor proof and receipt files
+# Arbor proof, receipt, and disclosure files
 
-Arbor writes two portable files:
+Arbor writes three portable files:
 
 - **Proof files** (`*.arbor-proof.json`) are for auditors. Each one proves a
   single batch.
 - **Receipt files** (`*.arbor-receipt.json`) are for entry owners. Each one
   covers a single entry.
+- **Disclosure files** (`*.arbor-disclosure.json`) are for regulators and
+  counterparties. Each one proves a single answer about the private log.
 
-Both are JSON documents. The Rust types are in `crates/proof-file`
-(`arbor-proof-file`), which has no Jolt dependency, so any tool can read the
-files: the `arbor` CLI, `arbor-witness`, or a script.
+All are JSON documents. The Rust types are in `crates/proof-file`
+(`arbor-proof-file`), which has no Jolt dependency for proof and receipt
+files, so any tool can read them: the `arbor` CLI, `arbor-witness`, or a
+script. The disclosure file is behind the crate's `disclosure` feature,
+because its statement type comes from the disclosure guest crate.
 
-This page is the specification. Its version is 2 for both formats. Version 2
+This page is the specification. Proof and receipt files are version 2; the
+disclosure file is version 1. Version 2
 adds `statement.leaf_mode` and the receipt `nonce`: the log stores entry
 commitments, not entries (see `docs/privacy.md`).
 
@@ -186,6 +191,55 @@ order:
    chain to be tied to the log: by a signed checkpoint anchor on the last
    batch, or by `--log`, which checks that the live log's tree extends the
    head (no rollback, no fork).
+
+## Disclosure file (`arbor-disclosure`, version 1)
+
+A disclosure file holds one zero-knowledge answer to a question about the
+private log: an account's balance (exact, or at least a bound) at a proven
+checkpoint, or totals over every entry between two proven checkpoints that a
+public filter matches. It is produced by `arbor disclose` and checked by
+`arbor verify-disclosure`, always together with the `arbor-proof` files of
+the chain it is about.
+
+```json
+{
+  "format": "arbor-disclosure",
+  "version": 1,
+  "statement": { "version": 1, "claim": { "balance": { "state": [32 numbers], "account": 5500, "bound": { "at_least": 300000 } } } },
+  "disclosure_key_id": "<64 hex: SHA-256 of the disclosure verifier key>",
+  "append_key_id": "<64 hex: SHA-256 of the append verifier key of the chain>",
+  "proof": "<standard base64 of the Jolt proof>"
+}
+```
+
+| Field | Meaning |
+| --- | --- |
+| `statement` | `arbor_disclosure::DisclosureStatement`, in that crate's own serde encoding (hashes are arrays of 32 numbers), carried unchanged so the verifier checks exactly what the guest committed. `claim` is `balance` (`state`, `account`, `bound`: `exact` or `at_least`) or `range` (`root_old`, `root_new`, `tree_size_old`, `tree_size_new`, `leaf_mode`, `filter`, `totals`). Unknown fields are rejected. A later statement version adds `query_policy_id`; `arbor verify-disclosure` prints it when present. |
+| `disclosure_key_id` | The disclosure program's verifier key. It is a different program from the append guest, so it has its own key. |
+| `append_key_id` | The append verifier key the linked chain was proven under. A disclosure links only to proof files with this `verifier_key_id`. |
+| `proof` | The Jolt BlindFold proof, at most 16 MiB decoded. |
+
+A verifier checks, in order:
+
+1. The file parses (format, version, shapes, limits).
+2. `disclosure_key_id` equals the ID of the verifier's disclosure key, and
+   `append_key_id` equals the ID of the append key the chain was audited
+   with.
+3. `statement.version` is supported.
+4. **Link.** The chain audits (every check above, from a trusted start), and
+   the claim is about it. A balance claim's `state` equals some audited
+   batch's `state_after` (`arbor_verify::link_balance`); the balance is the
+   one after that batch. A range claim starts at some audited batch's
+   `(tree_size_old, root_old)`, ends at a later or the same batch's
+   `(tree_size_new, root_new)`, and has the log's `leaf_mode`
+   (`arbor_verify::link_range`). Without a link, the claim is about a state
+   or range the operator could have made up.
+5. The zero-knowledge proof verifies under the disclosure key, with the panic
+   flag false.
+
+A range count of zero proves absence (non-membership, "no payments to
+account X") only when `totals.entries_unreadable` is 0; the report says
+whether it is.
 
 ## Versioning
 

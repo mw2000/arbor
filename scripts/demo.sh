@@ -4,8 +4,10 @@
 # A bank's payments HSM (P-256) and a branch teller (Ed25519) sign transfers.
 # Arbor proves each batch privately against a tile log, an attesting witness
 # checks the proofs and attests, a second witness cosigns, an auditor audits
-# with a 2-witness quorum, a customer checks their receipt, and an overdraft,
-# a forged transfer, and a tampered proof are all caught.
+# with a 2-witness quorum, a customer checks their receipt, a regulator gets
+# proven answers (payroll volume, no sanctioned payments, a balance bound)
+# instead of data, and an overdraft, a forged transfer, a false claim, an
+# edited answer, and a tampered proof are all caught.
 #
 # Prerequisites (from the repository root):
 #   docker compose -f etc/docker/docker-compose.examples.yml build
@@ -67,8 +69,12 @@ service=$($compose ps -q arbor 2>/dev/null || true)
 if [ -n "$service" ]; then
   docker cp -q "$service:/home/arbor/.cache/dory/dory_28.urs" home/.cache/dory/ 2>/dev/null || true
 fi
+# Keep the Rust toolchain reachable for the jolt CLI under the demo's HOME.
+export CARGO_HOME="${CARGO_HOME:-$HOME/.cargo}" RUSTUP_HOME="${RUSTUP_HOME:-$HOME/.rustup}"
 arbor() { HOME="$work/home" command arbor "$@"; }
-run arbor setup --guest-elf guest-elf --verifier-key-out arbor-verifier.key
+say "The append program (from the image), and the disclosure program (compiled here, once)."
+run arbor setup --guest-elf guest-elf --verifier-key-out arbor-verifier.key \
+  --disclosure-key-out disclosure.key --guest-elf-out guest-elf
 for _ in $(seq 1 30); do curl -fs "$log/checkpoint" >/dev/null && break; sleep 1; done
 
 scene "1. Two signers and the bank's policy"
@@ -191,7 +197,33 @@ else
   say "(Arbor service not running on localhost:50051: skipping the service receipt.)"
 fi
 
-scene "8. Someone tampers with a proof file"
+scene "8. A regulator asks questions, and gets proofs instead of data"
+say "Q1: how much payroll did the bank deposit in this chain? One proof over every entry."
+run arbor disclose range --proof proofs/000000000000-000000000003.arbor-proof.json \
+  --proof proofs/000000000003-000000000004.arbor-proof.json --batch monday.entries --batch tuesday.entries \
+  --field "1=Payroll deposit" --ledger-tag 3 --guest-elf guest-elf --out payroll.arbor-disclosure.json
+say "Q2: did anyone pay account 666, a sanctioned counterparty?"
+run arbor disclose range --proof proofs/000000000000-000000000003.arbor-proof.json \
+  --proof proofs/000000000003-000000000004.arbor-proof.json --batch monday.entries --batch tuesday.entries \
+  --ledger-tag 3 --account 666 --guest-elf guest-elf --out sanctions.arbor-disclosure.json
+say "Q3: is vendor 5500 owed at least 3,000.00? The bank proves the bound, not the balance."
+run arbor disclose balance --proof proofs/000000000003-000000000004.arbor-proof.json \
+  --account 5500 --at-least 300000 --guest-elf guest-elf --out vendor.arbor-disclosure.json
+say "The bank cannot claim account 2044 holds 1,000.00 (it holds 700.00):"
+expect_fail arbor disclose balance --proof proofs/000000000003-000000000004.arbor-proof.json \
+  --account 2044 --at-least 100000 --guest-elf guest-elf --out false.arbor-disclosure.json
+say "The regulator audits the chain, then checks each answer and links it to that chain:"
+for answer in payroll sanctions vendor; do
+  run arbor verify-disclosure "$answer.arbor-disclosure.json" proofs --disclosure-key disclosure.key \
+    --verifier-key arbor-verifier.key --genesis --policy-id "$policy_id" --log "$log" --log-key "$log_key"
+done
+say "An answer edited after proving (at least 4,000.00) does not verify:"
+python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); d["statement"]["claim"]["balance"]["bound"]={"at_least":400000}; json.dump(d,open(sys.argv[2],"w"))' \
+  vendor.arbor-disclosure.json edited.arbor-disclosure.json
+expect_fail arbor verify-disclosure edited.arbor-disclosure.json proofs --disclosure-key disclosure.key \
+  --verifier-key arbor-verifier.key --genesis --log-key "$log_key"
+
+scene "9. Someone tampers with a proof file"
 mkdir tampered
 cp proofs/000000000000-000000000003.arbor-proof.json tampered/
 say "Tuesday's proof, with its public window narrowed by one second:"

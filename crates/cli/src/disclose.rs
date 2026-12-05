@@ -1,0 +1,580 @@
+//! `arbor disclose` and `arbor verify-disclosure`: prove one fact about the
+//! private log (a balance, or totals over a range of entries), and check that
+//! fact against an audited chain.
+//!
+//! A disclosure proof alone says "this holds for the state or range named in
+//! the claim". It says something about *this* log only once the claim's
+//! state commitment or roots are ones a verified append proof published,
+//! which `arbor_verify::link_balance` and `link_range` check. So the verifier
+//! audits the chain first, then verifies and links the disclosure.
+
+use std::path::{Path, PathBuf};
+use std::time::Instant;
+
+use arbor_core::{AppendStatement, AppendWitness, CommittedEntry, EntriesNew, Hash, LeafMode};
+use arbor_disclosure::{
+    BalanceBound, BalanceClaim, BalanceWitness, Claim, DisclosureProof, DisclosureStatement,
+    DisclosureWitness, Filter, RangeClaim, RangeWitness, DISCLOSURE_STATEMENT_VERSION,
+};
+use arbor_policy::StateCommitment;
+use arbor_proof_file::{hex, unhex_hash, DisclosureFile, ProofFile};
+use arbor_verify::{link_balance, link_range, DisclosureVerifier};
+use jolt_sdk::PrivateInput;
+use serde::Serialize;
+
+use crate::audit::{self, AuditReport};
+use crate::check::CheckError;
+use crate::log::{self, LogArgs};
+use crate::prove::{self, GuestElf};
+
+pub const REPORT_FORMAT: &str = "arbor-disclosure-report";
+pub const REPORT_VERSION: u32 = 1;
+/// Most proof files one range disclosure spans; the disclosure guest's trace
+/// holds about 750 ledger entries, far fewer batches.
+pub const RANGE_BATCHES_MAX: usize = 1024;
+
+type ProveFn = Box<
+    dyn Fn(
+        PrivateInput<DisclosureWitness>,
+    ) -> (
+        DisclosureStatement,
+        jolt_sdk::RV64IMACProof,
+        jolt_sdk::JoltDevice,
+    ),
+>;
+
+/// Load the disclosure program (`disclosure.elf` in `dir`, or compiled).
+pub fn load_program(dir: Option<&Path>) -> Result<GuestElf, String> {
+    prove::load_program(
+        dir,
+        "disclosure",
+        arbor_disclosure::compile_prove_disclosure,
+    )
+}
+
+/// Preprocess the disclosure program into a prover and its verifier.
+pub fn setup_prover(mut program: GuestElf) -> Result<(ProveFn, DisclosureVerifier), String> {
+    let started = Instant::now();
+    let shared = arbor_disclosure::preprocess_shared_prove_disclosure(&mut program)
+        .map_err(|e| format!("disclosure preprocessing failed: {e}"))?;
+    let prover = arbor_disclosure::preprocess_prover_prove_disclosure(shared);
+    let verifier = DisclosureVerifier::from_preprocessing(
+        arbor_disclosure::verifier_preprocessing_from_prover_prove_disclosure(&prover),
+    );
+    let prove = arbor_disclosure::build_prover_prove_disclosure(program, prover);
+    tracing::info!(
+        seconds = started.elapsed().as_secs_f64(),
+        "disclosure prover ready"
+    );
+    Ok((Box::new(prove), verifier))
+}
+
+// ---------------------------------------------------------------------------
+// Operator: arbor disclose
+// ---------------------------------------------------------------------------
+
+pub struct BalanceOptions {
+    /// The operator state file; its policy state is the one disclosed.
+    pub state: PathBuf,
+    /// The proof file of the batch that left that state.
+    pub proof: PathBuf,
+    pub account: u64,
+    pub bound: BalanceBound,
+}
+
+pub struct RangeOptions {
+    /// Proof files of consecutive batches; the range is all of their leaves.
+    pub proofs: Vec<PathBuf>,
+    /// The batch files those proofs appended, in the same order, with the
+    /// `.nonces` files `arbor prove` wrote next to them.
+    pub batches: Vec<PathBuf>,
+    /// The log, to read the frontier when the range does not start at 0.
+    pub log: LogArgs,
+    pub filter: Filter,
+}
+
+/// The witness for a balance disclosure, checked natively against the proof
+/// file it must link to.
+pub fn balance_witness(options: &BalanceOptions) -> Result<(DisclosureWitness, ProofFile), String> {
+    let (state, salt) = prove::read_policy_state(&options.state)?;
+    let file = audit::read_proof_file(&options.proof).map_err(|e| e.to_string())?;
+    let policy = file
+        .statement
+        .policy
+        .ok_or("the proof file checked no policy, so it commits to no balances")?;
+    if StateCommitment::of_encoding(&state, &salt).0 != policy.state_after {
+        return Err(format!(
+            "{} holds the state after a different batch than {}; disclose against the \
+             operator's latest proof file",
+            options.state.display(),
+            options.proof.display()
+        ));
+    }
+    let witness = DisclosureWitness::Balance(BalanceWitness {
+        state,
+        salt,
+        account: options.account,
+        bound: options.bound,
+    });
+    Ok((witness, file))
+}
+
+/// The witness for a range disclosure over every leaf the proof files
+/// appended, rebuilt from the batch files and their nonces.
+pub async fn range_witness(
+    options: &RangeOptions,
+) -> Result<(DisclosureWitness, Vec<ProofFile>), String> {
+    if options.proofs.is_empty() || options.proofs.len() > RANGE_BATCHES_MAX {
+        return Err(format!("give 1 to {RANGE_BATCHES_MAX} proof files"));
+    }
+    if options.proofs.len() != options.batches.len() {
+        return Err("give one --batch file per proof file, in the same order".into());
+    }
+    let mut files = Vec::with_capacity(options.proofs.len());
+    for path in &options.proofs {
+        files.push(audit::read_proof_file(path).map_err(|e| e.to_string())?);
+    }
+    let mut entries = Vec::new();
+    for (index, (file, batch)) in files.iter().zip(&options.batches).enumerate() {
+        let statement = &file.statement;
+        if index > 0 && files[index - 1].statement.root_new != statement.root_old {
+            return Err(format!(
+                "{} does not continue the proof before it",
+                options.proofs[index].display()
+            ));
+        }
+        if statement.leaf_mode != LeafMode::Committed {
+            return Err("range disclosures read committed logs only".into());
+        }
+        let batch_entries = prove::read_entries(batch)?;
+        if batch_entries.len() as u64 != statement.leaves_appended_count() {
+            return Err(format!(
+                "{} has {} entries, but its proof appended {}",
+                batch.display(),
+                batch_entries.len(),
+                statement.leaves_appended_count()
+            ));
+        }
+        let nonces = prove::read_nonces(batch, batch_entries.len())?.ok_or(format!(
+            "{} has no .nonces file; was it proven with arbor prove?",
+            batch.display()
+        ))?;
+        for (nonce, entry) in nonces.into_iter().zip(batch_entries) {
+            entries.push(CommittedEntry { nonce, entry });
+        }
+    }
+    let first = files[0].statement;
+    let frontier_old = if first.tree_size_old == 0 {
+        Vec::new()
+    } else {
+        let log = log::open(&options.log).await?;
+        let range = log.frontier_at(first.tree_size_old).await?;
+        if range.root() != first.root_old {
+            return Err(
+                "the log's tree at the range start is not the first proof's root_old".into(),
+            );
+        }
+        range.frontier().to_vec()
+    };
+    let witness = DisclosureWitness::Range(RangeWitness {
+        range: AppendWitness {
+            frontier_old,
+            tree_size_old: first.tree_size_old,
+            entries_new: EntriesNew::Committed(entries),
+            policy: None,
+        },
+        filter: options.filter.clone(),
+    });
+    Ok((witness, files))
+}
+
+/// Check the witness natively and that its claim links to `statements`,
+/// so a disclosure that would not verify fails before proving.
+pub fn check_native(
+    witness: &DisclosureWitness,
+    statements: &[AppendStatement],
+) -> Result<DisclosureStatement, String> {
+    assert!(!statements.is_empty());
+    let statement = arbor_disclosure::disclose(witness).map_err(|e| match e {
+        arbor_disclosure::DisclosureError::BoundNotMet => {
+            "the balance does not meet that bound, so there is nothing true to prove".to_string()
+        }
+        other => format!("the disclosure witness is invalid: {other:?}"),
+    })?;
+    match &statement.claim {
+        Claim::Balance(claim) => {
+            link_balance(claim, statements.last().expect("non-empty")).map_err(|e| e.to_string())?
+        }
+        Claim::Range(claim) => link_range(claim, &statements[0], statements.last().unwrap())
+            .map_err(|e| e.to_string())?,
+    }
+    Ok(statement)
+}
+
+/// Prove the disclosure and build its file.
+pub fn prove_file(
+    witness: DisclosureWitness,
+    expected: &DisclosureStatement,
+    append_key_id: Hash,
+    guest_elf: Option<&Path>,
+) -> Result<DisclosureFile, String> {
+    let (prove_fn, verifier) = setup_prover(load_program(guest_elf)?)?;
+    let started = Instant::now();
+    let (statement, proof, device) = prove_fn(PrivateInput::new(witness));
+    if device.panic || statement != *expected {
+        return Err("the disclosure guest rejected a witness the native check accepted".into());
+    }
+    let proof_bytes = jolt_sdk::serialize_verifier_object(&proof).map_err(|e| e.to_string())?;
+    eprintln!(
+        "Proved in {:.1} s ({} KiB).",
+        started.elapsed().as_secs_f64(),
+        proof_bytes.len() / 1024
+    );
+    let key_id = verifier.key_id().map_err(|e| e.to_string())?;
+    Ok(DisclosureFile {
+        statement,
+        disclosure_key_id: unhex_hash(&key_id).expect("SHA-256 hex"),
+        append_key_id,
+        proof_bytes,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Verifier: arbor verify-disclosure
+// ---------------------------------------------------------------------------
+
+/// Checks the zero-knowledge proof of a disclosure statement.
+pub trait DisclosureCheck {
+    fn key_id(&self) -> Hash;
+    /// `Ok(true)` verifies, `Ok(false)` does not, `Err` is malformed.
+    fn verify(&self, proof: &DisclosureProof) -> Result<bool, String>;
+}
+
+pub struct JoltDisclosureCheck {
+    verifier: DisclosureVerifier,
+    key_id: Hash,
+}
+
+impl JoltDisclosureCheck {
+    pub fn from_key_bytes(bytes: &[u8]) -> Result<JoltDisclosureCheck, String> {
+        let verifier = DisclosureVerifier::from_key_bytes(bytes).map_err(|e| e.to_string())?;
+        let key_id = verifier.key_id().map_err(|e| e.to_string())?;
+        Ok(JoltDisclosureCheck {
+            verifier,
+            key_id: unhex_hash(&key_id).expect("SHA-256 hex"),
+        })
+    }
+}
+
+impl DisclosureCheck for JoltDisclosureCheck {
+    fn key_id(&self) -> Hash {
+        self.key_id
+    }
+    fn verify(&self, proof: &DisclosureProof) -> Result<bool, String> {
+        self.verifier.verify(proof).map_err(|e| e.to_string())
+    }
+}
+
+/// Verify `file` and link it to `batches`, the statements of an audited
+/// chain in order. Returns the positions of the batches it links to.
+/// The cheap checks (keys, version, links) run before the proof.
+pub fn check_disclosure(
+    file: &DisclosureFile,
+    checker: &dyn DisclosureCheck,
+    append_key_id: &Hash,
+    batches: &[AppendStatement],
+) -> Result<Vec<usize>, CheckError> {
+    assert!(!batches.is_empty());
+    if file.disclosure_key_id != checker.key_id() {
+        return Err(CheckError::DisclosureKeyMismatch {
+            file: hex(&file.disclosure_key_id),
+            ours: hex(&checker.key_id()),
+        });
+    }
+    if file.append_key_id != *append_key_id {
+        return Err(CheckError::DisclosureChainKeyMismatch {
+            file: hex(&file.append_key_id),
+            ours: hex(append_key_id),
+        });
+    }
+    if file.statement.version != DISCLOSURE_STATEMENT_VERSION {
+        return Err(CheckError::DisclosureVersion {
+            found: file.statement.version,
+        });
+    }
+    let linked = match &file.statement.claim {
+        Claim::Balance(claim) => vec![link_balance_in(claim, batches)?],
+        Claim::Range(claim) => link_range_in(claim, batches)?,
+    };
+    assert!(!linked.is_empty());
+    let proof = DisclosureProof {
+        statement: file.statement.clone(),
+        proof_bytes: file.proof_bytes.clone(),
+    };
+    match checker.verify(&proof) {
+        Ok(true) => Ok(linked),
+        Ok(false) => Err(CheckError::DisclosureProofInvalid),
+        Err(reason) => Err(CheckError::DisclosureProofMalformed(reason)),
+    }
+}
+
+fn link_balance_in(claim: &BalanceClaim, batches: &[AppendStatement]) -> Result<usize, CheckError> {
+    // The last match: one state commitment is one salt, so at most one batch
+    // can leave it, barring a SHA-256 collision.
+    batches
+        .iter()
+        .rposition(|batch| link_balance(claim, batch).is_ok())
+        .ok_or_else(|| {
+            CheckError::DisclosureNotLinked(format!(
+                "no audited batch left policy state {}",
+                hex(&claim.state)
+            ))
+        })
+}
+
+fn link_range_in(
+    claim: &RangeClaim,
+    batches: &[AppendStatement],
+) -> Result<Vec<usize>, CheckError> {
+    let not_linked = |what: String| CheckError::DisclosureNotLinked(what);
+    let first = batches
+        .iter()
+        .position(|b| b.tree_size_old == claim.tree_size_old && b.root_old == claim.root_old)
+        .ok_or_else(|| {
+            not_linked(format!(
+                "no audited batch starts at size {} with the claim's root_old",
+                claim.tree_size_old
+            ))
+        })?;
+    let last = batches
+        .iter()
+        .position(|b| b.tree_size_new == claim.tree_size_new && b.root_new == claim.root_new)
+        .filter(|last| *last >= first)
+        .ok_or_else(|| {
+            not_linked(format!(
+                "no audited batch ends at size {} with the claim's root_new",
+                claim.tree_size_new
+            ))
+        })?;
+    link_range(claim, &batches[first], &batches[last]).map_err(|e| not_linked(e.to_string()))?;
+    Ok((first..=last).collect())
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct DisclosureReport {
+    pub format: &'static str,
+    pub version: u32,
+    pub verdict: &'static str,
+    pub file: String,
+    pub disclosure_key_id: Option<String>,
+    /// The public statement exactly as the proof checked it.
+    pub statement: Option<serde_json::Value>,
+    /// The disclosed fact in words.
+    pub answer: Option<String>,
+    /// A range claim's filter in words.
+    pub filter: Option<String>,
+    /// Whether a count of zero proves absence (range claims only).
+    pub complete: Option<bool>,
+    /// Proof files of the audited batches the claim links to.
+    pub linked_batches: Vec<String>,
+    pub caveats: Vec<String>,
+    pub chain: AuditReport,
+    pub failure: Option<audit::FailureReport>,
+}
+
+/// Build the report: the audit, then the disclosure checked against it.
+pub fn report(path: &Path, checker: &dyn DisclosureCheck, chain: AuditReport) -> DisclosureReport {
+    let mut report = DisclosureReport {
+        format: REPORT_FORMAT,
+        version: REPORT_VERSION,
+        verdict: "fail",
+        file: path.display().to_string(),
+        disclosure_key_id: Some(hex(&checker.key_id())),
+        statement: None,
+        answer: None,
+        filter: None,
+        complete: None,
+        linked_batches: Vec::new(),
+        caveats: Vec::new(),
+        chain,
+        failure: None,
+    };
+    if report.chain.verdict != "pass" {
+        return report;
+    }
+    let fail = |report: &mut DisclosureReport, error: CheckError| {
+        report.failure = Some(audit::FailureReport {
+            file: Some(path.display().to_string()),
+            check: error.code(),
+            reason: error.to_string(),
+        });
+    };
+    let file = match audit::read_bounded(path)
+        .and_then(|bytes| DisclosureFile::from_json(&bytes).map_err(CheckError::from))
+    {
+        Ok(file) => file,
+        Err(error) => {
+            fail(&mut report, error);
+            return report;
+        }
+    };
+    report.statement = serde_json::to_value(&file.statement).ok();
+    let append_key_id = unhex_hash(&report.chain.verifier_key_id).expect("SHA-256 hex");
+    let statements: Vec<AppendStatement> =
+        report.chain.batches.iter().map(|b| b.statement).collect();
+    let linked = match check_disclosure(&file, checker, &append_key_id, &statements) {
+        Ok(linked) => linked,
+        Err(error) => {
+            fail(&mut report, error);
+            return report;
+        }
+    };
+    describe(&mut report, &file.statement.claim, &linked);
+    report.verdict = "pass";
+    report
+}
+
+fn describe(report: &mut DisclosureReport, claim: &Claim, linked: &[usize]) {
+    let batches = &report.chain.batches;
+    report.linked_batches = linked.iter().map(|i| batches[*i].file.clone()).collect();
+    match claim {
+        Claim::Balance(claim) => {
+            let batch = &batches[linked[0]];
+            let bound = match claim.bound {
+                BalanceBound::Exact(value) => format!("exactly {value}"),
+                BalanceBound::AtLeast(value) => format!("at least {value}"),
+            };
+            report.answer = Some(format!(
+                "account {}'s balance was {bound} after the batch ending at log size {} \
+                 (batch #{})",
+                claim.account,
+                batch.tree_size_new,
+                linked[0] + 1
+            ));
+        }
+        Claim::Range(claim) => {
+            report.filter = Some(describe_filter(&claim.filter));
+            let totals = claim.totals;
+            report.answer = Some(format!(
+                "of the {} entries in leaves [{}, {}), {} match the filter: debits {}, \
+                 credits {}",
+                claim.tree_size_new - claim.tree_size_old,
+                claim.tree_size_old,
+                claim.tree_size_new,
+                totals.entries_matched,
+                totals.debits,
+                totals.credits
+            ));
+            let complete = totals.entries_unreadable == 0;
+            report.complete = Some(complete);
+            if !complete {
+                report.caveats.push(format!(
+                    "{} entries could not be read by the filter, so a count of zero does not \
+                     prove absence",
+                    totals.entries_unreadable
+                ));
+            }
+        }
+    }
+}
+
+fn describe_filter(filter: &Filter) -> String {
+    let mut parts = Vec::with_capacity(4);
+    if filter.time_not_before > 0 || filter.time_not_after < u64::MAX {
+        parts.push(format!(
+            "timestamps in [{}, {}]",
+            filter.time_not_before, filter.time_not_after
+        ));
+    }
+    if let Some(signer) = &filter.signer {
+        parts.push(format!("signer {}", hex(signer)));
+    }
+    if let Some(field) = &filter.field {
+        parts.push(format!(
+            "field {} = {:?}",
+            field.tag,
+            String::from_utf8_lossy(&field.value)
+        ));
+    }
+    if let Some(ledger) = &filter.ledger {
+        parts.push(match ledger.account {
+            Some(account) => format!(
+                "postings on account {account} (field {})",
+                ledger.postings_tag
+            ),
+            None => format!("all postings (field {})", ledger.postings_tag),
+        });
+    }
+    if parts.is_empty() {
+        return "every entry".into();
+    }
+    parts.join(", ")
+}
+
+/// The human report.
+pub fn render(report: &DisclosureReport) -> String {
+    let mut out = String::new();
+    let mut line = |text: String| {
+        out.push_str(&text);
+        out.push('\n');
+    };
+    line("Arbor disclosure report".into());
+    line("=======================".into());
+    let chain = &report.chain;
+    let head = chain
+        .head
+        .as_ref()
+        .map_or("(none)".to_string(), |h| format!("size {}", h.size));
+    line(format!(
+        "Audited chain  {} ({} batches, {} entries, head {head})",
+        chain.verdict.to_uppercase(),
+        chain.batches.len(),
+        chain.entries_total
+    ));
+    if chain.verdict != "pass" {
+        line(String::new());
+        line(audit::render(chain));
+        line("FAIL: the chain did not audit, so no disclosure about it can be trusted.".into());
+        return out;
+    }
+    if let Some(key) = &report.disclosure_key_id {
+        line(format!("Disclosure key {key}"));
+    }
+    let query_policy = report
+        .statement
+        .as_ref()
+        .and_then(|s| s.get("query_policy_id"))
+        .map(|v| v.to_string());
+    if let Some(query_policy) = query_policy {
+        line(format!("Query policy   {query_policy}"));
+    }
+    if let Some(filter) = &report.filter {
+        line(format!("Filter         {filter}"));
+    }
+    for file in &report.linked_batches {
+        line(format!("Linked to      {file}"));
+    }
+    if let Some(complete) = report.complete {
+        line(format!(
+            "Complete       {}",
+            if complete {
+                "yes: every entry in the range was read, so zero counts prove absence"
+            } else {
+                "no"
+            }
+        ));
+    }
+    for caveat in &report.caveats {
+        line(format!("Caveat         {caveat}"));
+    }
+    line(String::new());
+    match (&report.failure, &report.answer) {
+        (Some(failure), _) => line(format!("FAIL: {} [{}]", failure.reason, failure.check)),
+        (None, Some(answer)) => line(format!("PASS: {answer}.")),
+        (None, None) => unreachable!("a passing report has an answer"),
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests;

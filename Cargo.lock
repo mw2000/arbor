@@ -412,6 +412,7 @@ version = "0.1.0"
 dependencies = [
  "arbor-chain",
  "arbor-core",
+ "arbor-disclosure",
  "arbor-guest",
  "arbor-log",
  "arbor-policy",
@@ -549,7 +550,9 @@ name = "arbor-proof-file"
 version = "0.1.0"
 dependencies = [
  "arbor-core",
+ "arbor-disclosure",
  "base64",
+ "jolt-sdk",
  "serde",
  "serde_json",
  "thiserror",

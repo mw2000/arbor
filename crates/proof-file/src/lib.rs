@@ -18,6 +18,11 @@
 //! signatures or proofs: `arbor-verify` checks the Jolt proof, and the `arbor`
 //! CLI (`crates/cli`) checks anchors and chains.
 
+#[cfg(feature = "disclosure")]
+mod disclosure;
+#[cfg(feature = "disclosure")]
+pub use disclosure::{DisclosureFile, DISCLOSURE_FILE_FORMAT, DISCLOSURE_FILE_VERSION};
+
 use arbor_core::{
     AppendProof, AppendStatement, EntryReceipt, Hash, InclusionProof, LeafMode, Nonce,
     PolicyStatement,

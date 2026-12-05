@@ -114,7 +114,10 @@ arbor audit proofs --verifier-key arbor-verifier.key --genesis --policy-id "$POL
   --witness "$WITNESS_VKEY" --quorum 1 --report audit.json
 ```
 
-**Pin the verifier key.** Its key ID is SHA-256 of the key `arbor setup`
+**Pin the verifier key.** *Provisional: a deterministic, reproducible Jolt
+setup is in progress. Once it lands, `arbor setup` will rebuild the key
+independently and fail unless it matches the pinned ID, and the advice below
+to take the key from the operator goes away.* Its key ID is SHA-256 of the key `arbor setup`
 writes, and it depends on three things: the guest program, Jolt's
 `max_trace_length`, and Jolt's Dory setup (`~/.cache/dory/dory_28.urs`), which
 Jolt generates at random on a machine's first use. Two machines with the same
@@ -278,3 +281,63 @@ The failure codes are `receipt_statement_mismatch`,
 `receipt_index_outside_batch`, and `receipt_inclusion_invalid`, plus the proof
 and anchor codes above. Because leaves are commitments, the sibling hashes on
 the path reveal nothing about other entries.
+
+## Regulator: private disclosures
+
+A regulator or counterparty asks a question about the private ledger and gets
+a proof of the answer, not the data. The operator proves it with
+`arbor disclose`; the regulator checks it with `arbor verify-disclosure`. The
+disclosure program is a second guest with its own verifier key, written once
+by `arbor setup --disclosure-key-out disclosure.key` (add `--guest-elf-out`
+to save `disclosure.elf` for machines without the source).
+
+```sh
+# Totals: payroll volume over every entry of two batches.
+arbor disclose range --proof proofs/000000000000-000000000003.arbor-proof.json \
+  --proof proofs/000000000003-000000000004.arbor-proof.json \
+  --batch monday.entries --batch tuesday.entries \
+  --field "1=Payroll deposit" --ledger-tag 3 --out payroll.arbor-disclosure.json
+
+# Non-membership: no posting touches account 666.
+arbor disclose range ... --ledger-tag 3 --account 666 --out sanctions.arbor-disclosure.json
+
+# A balance bound, after the operator's latest batch. Reveals only the bound.
+arbor disclose balance --proof proofs/000000000003-000000000004.arbor-proof.json \
+  --account 5500 --at-least 300000 --out vendor.arbor-disclosure.json
+
+# The regulator: audit the chain, then verify the answer and link it to it.
+arbor verify-disclosure vendor.arbor-disclosure.json proofs \
+  --disclosure-key disclosure.key --verifier-key arbor-verifier.key \
+  --genesis --policy-id "$POLICY_ID" --log http://localhost:2025/ --log-key "$LOG_VKEY"
+```
+
+- `disclose range` reads every leaf the given proof files appended, from the
+  batch files and the `.nonces` files `arbor prove` wrote next to them, so no
+  entry can be left out. Filters: `--since`/`--until` (entry timestamps),
+  `--signer KEY`, `--field TAG=VALUE` (exact, at most 64 bytes), and
+  `--ledger-tag TAG [--account N]` to total postings. A range that does not
+  start at 0 reads its starting frontier from `--log`.
+- `disclose balance` discloses the balances in the operator state file
+  (`--state`), which must be the state the given proof file left.
+- Both check the claim natively and its link to the proof files before
+  proving, so a false claim ("2044 holds at least 1,000.00" when it holds
+  700.00) fails at once and no proof is made. Proving takes 12 to 15 s.
+
+`verify-disclosure` runs the full `audit` first (every option of `audit`
+applies), and fails if the chain does not pass. It then checks the disclosure
+against the audited batches and prints the answer, the batches it links to,
+and, for range claims, whether the count is complete
+(`entries_unreadable == 0`), which a zero count needs to prove absence.
+`--report FILE` writes the JSON report (`arbor-disclosure-report`, version 1).
+
+| Code | Meaning |
+| --- | --- |
+| `disclosure_key_mismatch` | The disclosure was proven under another disclosure key. |
+| `disclosure_chain_key_mismatch` | The claim is about a chain proven under another append key. |
+| `disclosure_version` | The disclosure statement version is not supported. |
+| `disclosure_not_linked` | The claim's state is not any audited batch's `state_after`, or its range does not start and end at audited checkpoints in the log's leaf mode. |
+| `disclosure_proof_invalid`, `disclosure_proof_malformed` | The zero-knowledge proof does not verify, or does not decode. |
+
+The file format is in [proof-format.md](proof-format.md#disclosure-file-arbor-disclosure-version-1);
+what disclosures reveal and their limits (aggregates can identify individuals)
+are in [privacy.md](privacy.md#private-disclosures).

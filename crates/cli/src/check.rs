@@ -216,6 +216,18 @@ pub enum CheckError {
     ReceiptIndexOutsideBatch { index: u64, old: u64, new: u64 },
     #[error("the receipt's inclusion path does not lead from the entry to root_new")]
     ReceiptInclusionInvalid,
+    #[error("the disclosure was proven under disclosure key {file}, but yours is {ours}")]
+    DisclosureKeyMismatch { file: String, ours: String },
+    #[error("the disclosure is about a chain proven under append key {file}, but yours is {ours}")]
+    DisclosureChainKeyMismatch { file: String, ours: String },
+    #[error("disclosure statement version {found} is not supported")]
+    DisclosureVersion { found: u32 },
+    #[error("the disclosure's zero-knowledge proof does not verify")]
+    DisclosureProofInvalid,
+    #[error("the disclosure's proof is malformed: {0}")]
+    DisclosureProofMalformed(String),
+    #[error("the claim is not about the audited chain: {0}")]
+    DisclosureNotLinked(String),
 }
 
 impl CheckError {
@@ -259,6 +271,12 @@ impl CheckError {
             ReceiptStatementMismatch => "receipt_statement_mismatch",
             ReceiptIndexOutsideBatch { .. } => "receipt_index_outside_batch",
             ReceiptInclusionInvalid => "receipt_inclusion_invalid",
+            DisclosureKeyMismatch { .. } => "disclosure_key_mismatch",
+            DisclosureChainKeyMismatch { .. } => "disclosure_chain_key_mismatch",
+            DisclosureVersion { .. } => "disclosure_version",
+            DisclosureProofInvalid => "disclosure_proof_invalid",
+            DisclosureProofMalformed(_) => "disclosure_proof_malformed",
+            DisclosureNotLinked(_) => "disclosure_not_linked",
         }
     }
 }
