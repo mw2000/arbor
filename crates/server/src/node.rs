@@ -47,7 +47,7 @@ use arbor_store::{
     Checkpoint, LeafMatch, PolicyCursor, ProofJob, ProofJobState, Store, StoreError, Submission,
     SubmissionState, SyncCommit,
 };
-use tracing::{debug, error, info, instrument, warn};
+use tracing::{debug, debug_span, error, info, instrument, warn, Instrument};
 
 use crate::metrics;
 
@@ -282,6 +282,12 @@ impl<L: LogBackend, W: LogWriter, S: Store, P: Prover> Node<L, W, S, P> {
         &self.store
     }
 
+    /// Policed logs: entries of an open signed manifest at the checkpoint. A head is fully
+    /// signed only at 0 (`PolicyStatement::entries_pending`).
+    pub fn entries_pending(&self) -> Result<Option<u32>, StoreError> {
+        Ok(entries_pending(&self.checkpoint()?))
+    }
+
     /// The last verified checkpoint (the empty tree before the first sync).
     pub fn checkpoint(&self) -> Result<Checkpoint, StoreError> {
         Ok(self.store.checkpoint()?.unwrap_or_else(Checkpoint::empty))
@@ -417,13 +423,10 @@ impl<L: LogBackend, W: LogWriter, S: Store, P: Prover> Node<L, W, S, P> {
             }
         };
         queued(true);
-        match self.writer.queue_leaves(leaves).await {
+        match log_call("queue_leaves", self.writer.queue_leaves(leaves)).await {
             Ok(()) => {}
             Err(error) => {
                 queued(false);
-                metrics::LOG_ERRORS
-                    .with_label_values(&["queue_leaves"])
-                    .inc();
                 warn!(job_id = id, %error, "queueing leaves failed; will retry");
             }
         }
@@ -434,10 +437,11 @@ impl<L: LogBackend, W: LogWriter, S: Store, P: Prover> Node<L, W, S, P> {
     #[instrument(skip_all)]
     pub async fn sync_step(&self, salt_after: Salt) -> Result<SyncOutcome, NodeError> {
         let checkpoint = self.checkpoint()?;
-        let signed = self.log.latest_root().await?;
+        let signed = log_call("latest_root", self.log.latest_root()).await?;
         let local_size = checkpoint.tree_size;
         metrics::LOG_TREE_SIZE.set(signed.tree_size as i64);
         metrics::LOCAL_TREE_SIZE.set(local_size as i64);
+        metrics::SYNC_LAG_LEAVES.set(signed.tree_size.saturating_sub(local_size) as i64);
 
         if signed.tree_size < local_size {
             metrics::STALE_ROOTS.inc();
@@ -490,10 +494,11 @@ impl<L: LogBackend, W: LogWriter, S: Store, P: Prover> Node<L, W, S, P> {
                 }));
             }
         } else {
-            let proof = self
-                .log
-                .consistency_proof(size_new, signed.tree_size)
-                .await?;
+            let proof = log_call(
+                "consistency_proof",
+                self.log.consistency_proof(size_new, signed.tree_size),
+            )
+            .await?;
             if !proof.verify(&root_new, &signed.root_hash) {
                 return Ok(self.mismatch(Mismatch::InconsistentProof {
                     size_old: size_new,
@@ -561,6 +566,10 @@ impl<L: LogBackend, W: LogWriter, S: Store, P: Prover> Node<L, W, S, P> {
             self.store.commit_sync(&commit)?;
         }
         metrics::LOCAL_TREE_SIZE.set(size_new as i64);
+        metrics::SYNC_LAG_LEAVES.set((signed.tree_size - size_new) as i64);
+        if let Some(pending) = entries_pending(&commit.checkpoint) {
+            metrics::POLICY_ENTRIES_PENDING.set(i64::from(pending));
+        }
         info!(size_old = local_size, size_new, "synced and verified");
         Ok(SyncOutcome::Advanced {
             size_old: local_size,
@@ -660,7 +669,7 @@ impl<L: LogBackend, W: LogWriter, S: Store, P: Prover> Node<L, W, S, P> {
                 break;
             }
             let count = (count_max - fetched).min(LEAVES_PER_FETCH_MAX);
-            let batch = self.log.leaves(start + fetched, count).await?;
+            let batch = log_call("leaves", self.log.leaves(start + fetched, count)).await?;
             if batch.len() as u64 > count {
                 return Err(LogError::Invalid(format!(
                     "asked for {count} leaves, got {}",
@@ -995,7 +1004,7 @@ impl<L: LogBackend, W: LogWriter, S: Store, P: Prover> Node<L, W, S, P> {
             return Ok(0);
         }
         let checkpoint = self.checkpoint()?;
-        let signed = self.log.latest_root().await?;
+        let signed = log_call("latest_root", self.log.latest_root()).await?;
         if signed.tree_size < checkpoint.tree_size {
             return Ok(0);
         }
@@ -1070,6 +1079,31 @@ fn policy_apply(
         Ok(()) => Ok(state),
         Err((index, violation)) => Err(format!("entry {index}: {violation:?}")),
     }
+}
+
+fn entries_pending(checkpoint: &Checkpoint) -> Option<u32> {
+    let cursor = checkpoint.policy.as_ref()?;
+    Some(
+        State::decode(&cursor.state)
+            .expect("stored state decodes")
+            .entries_pending(),
+    )
+}
+
+/// One call to the log, in a span, timed in `log_seconds` and counted in `log_errors_total`.
+async fn log_call<T>(
+    operation: &'static str,
+    call: impl std::future::Future<Output = Result<T, LogError>>,
+) -> Result<T, LogError> {
+    let timer = metrics::LOG_SECONDS
+        .with_label_values(&[operation])
+        .start_timer();
+    let result = call.instrument(debug_span!("log", operation)).await;
+    timer.observe_duration();
+    if result.is_err() {
+        metrics::LOG_ERRORS.with_label_values(&[operation]).inc();
+    }
+    result
 }
 
 /// A proof is stored only if its statement is exactly the job's verified log transition.

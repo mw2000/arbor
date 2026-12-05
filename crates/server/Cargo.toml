@@ -23,6 +23,7 @@ thiserror = "2"
 getrandom = "0.2"
 
 [dev-dependencies]
+arbor-metrics = { path = "../metrics" }
 ed25519-dalek = { version = "2.1", default-features = false, features = ["fast"] }
 tempfile = "3"
 arbor-trillian = { path = "../trillian" }

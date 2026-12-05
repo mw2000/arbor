@@ -1,7 +1,10 @@
 //! SQLite implementation of the engine [`Store`]. Each method runs in one transaction.
 
 use std::path::Path;
-use std::sync::Mutex;
+use std::sync::{LazyLock, Mutex};
+use std::time::Instant;
+
+use arbor_metrics::prometheus::HistogramVec;
 
 use arbor_core::{AppendProof, AppendWitness, CommittedEntry, Hash};
 use rusqlite::{params, Connection, OptionalExtension, Row, Transaction};
@@ -127,22 +130,53 @@ impl SqliteStore {
 
     fn write<T>(
         &self,
+        operation: &'static str,
         body: impl FnOnce(&Transaction<'_>) -> Result<T, StoreError>,
     ) -> Result<T, StoreError> {
-        let mut conn = self.conn.lock().expect("store lock");
-        let transaction = conn.transaction()?;
-        let result = body(&transaction)?;
-        transaction.commit()?;
-        Ok(result)
+        timed(operation, || {
+            let mut conn = self.conn.lock().expect("store lock");
+            let transaction = conn.transaction()?;
+            let result = body(&transaction)?;
+            transaction.commit()?;
+            Ok(result)
+        })
     }
 
     fn read<T>(
         &self,
+        operation: &'static str,
         body: impl FnOnce(&Connection) -> Result<T, StoreError>,
     ) -> Result<T, StoreError> {
-        let conn = self.conn.lock().expect("store lock");
-        body(&conn)
+        timed(operation, || {
+            let conn = self.conn.lock().expect("store lock");
+            body(&conn)
+        })
     }
+}
+
+/// Latency of store operations, by operation and result.
+pub static STORE_SECONDS: LazyLock<HistogramVec> = LazyLock::new(|| {
+    arbor_metrics::histogram_vec(
+        "store_seconds",
+        "Engine store operation latency, by operation and result",
+        &[0.0001, 0.0005, 0.001, 0.005, 0.025, 0.1, 0.5, 2.5],
+        &["operation", "result"],
+    )
+});
+
+/// Run one store operation in a span, timed in `store_seconds`.
+fn timed<T>(
+    operation: &'static str,
+    body: impl FnOnce() -> Result<T, StoreError>,
+) -> Result<T, StoreError> {
+    let _span = tracing::debug_span!("store", operation).entered();
+    let started = Instant::now();
+    let result = body();
+    let outcome = if result.is_ok() { "ok" } else { "error" };
+    STORE_SECONDS
+        .with_label_values(&[operation, outcome])
+        .observe(started.elapsed().as_secs_f64());
+    result
 }
 
 fn encode<T: Serialize>(value: &T) -> Result<Vec<u8>, StoreError> {
@@ -403,11 +437,11 @@ fn query_submissions(
 
 impl Store for SqliteStore {
     fn checkpoint(&self) -> Result<Option<Checkpoint>, StoreError> {
-        self.read(read_checkpoint)
+        self.read("checkpoint", read_checkpoint)
     }
 
     fn commit_sync(&self, commit: &SyncCommit) -> Result<(), StoreError> {
-        self.write(|tx| {
+        self.write("commit_sync", |tx| {
             let stored = read_checkpoint(tx)?.unwrap_or_else(Checkpoint::empty);
             check_sync_commit(&stored, commit)?;
             for leaf_match in &commit.leaf_matches {
@@ -465,11 +499,13 @@ impl Store for SqliteStore {
     }
 
     fn proof_job_next_pending(&self) -> Result<Option<ProofJob>, StoreError> {
-        self.read(|conn| query_job(conn, "state = 'pending' AND id >= ?1 ORDER BY id", 0))
+        self.read("proof_job_next_pending", |conn| {
+            query_job(conn, "state = 'pending' AND id >= ?1 ORDER BY id", 0)
+        })
     }
 
     fn proof_queue_leaves(&self) -> Result<u64, StoreError> {
-        self.read(|conn| {
+        self.read("proof_queue_leaves", |conn| {
             let leaves: i64 = conn.query_row(
                 "SELECT COALESCE(SUM(size_new - size_old), 0) FROM proof_jobs
                  WHERE state = 'pending'",
@@ -481,11 +517,13 @@ impl Store for SqliteStore {
     }
 
     fn proof_job_covering(&self, log_index: u64) -> Result<Option<ProofJob>, StoreError> {
-        self.read(|conn| query_job(conn, "size_old <= ?1 AND ?1 < size_new", log_index as i64))
+        self.read("proof_job_covering", |conn| {
+            query_job(conn, "size_old <= ?1 AND ?1 < size_new", log_index as i64)
+        })
     }
 
     fn proof_job_complete(&self, id: u64, proof: &AppendProof) -> Result<(), StoreError> {
-        self.write(|tx| {
+        self.write("proof_job_complete", |tx| {
             let job = query_job(tx, "id = ?1", id as i64)?
                 .ok_or_else(|| StoreError::JobNotFound(id.to_string()))?;
             if job.state != ProofJobState::Pending {
@@ -515,7 +553,7 @@ impl Store for SqliteStore {
     }
 
     fn proof_job_fail(&self, id: u64, error: &str) -> Result<(), StoreError> {
-        self.write(|tx| {
+        self.write("proof_job_fail", |tx| {
             let updated = tx.execute(
                 "UPDATE proof_jobs SET state = 'failed', error = ?1
                  WHERE id = ?2 AND state = 'pending'",
@@ -532,7 +570,7 @@ impl Store for SqliteStore {
         entries: &[CommittedEntry],
     ) -> Result<(), StoreError> {
         check_submission(submission, entries);
-        self.write(|tx| {
+        self.write("submission_create", |tx| {
             let exists: bool = tx.query_row(
                 "SELECT EXISTS (SELECT 1 FROM submissions WHERE id = ?1)",
                 [&submission.id],
@@ -585,7 +623,7 @@ impl Store for SqliteStore {
     }
 
     fn submission_entries(&self, submission_index: u64) -> Result<Vec<CommittedEntry>, StoreError> {
-        self.read(|conn| {
+        self.read("submission_entries", |conn| {
             let sql = format!(
                 "SELECT nonce, entry FROM submission_entries WHERE submission_idx = ?1
                  ORDER BY ordinal LIMIT {SUBMISSION_LEAVES_MAX}"
@@ -606,17 +644,21 @@ impl Store for SqliteStore {
     }
 
     fn submissions_open(&self) -> Result<Vec<Submission>, StoreError> {
-        self.read(|conn| query_submissions(conn, "open = ?1", &1i64, SUBMISSIONS_OPEN_MAX))
+        self.read("submissions_open", |conn| {
+            query_submissions(conn, "open = ?1", &1i64, SUBMISSIONS_OPEN_MAX)
+        })
     }
 
     fn submission(&self, id: &str) -> Result<Option<Submission>, StoreError> {
         let id = id.to_string();
-        self.read(|conn| Ok(query_submissions(conn, "id = ?1", &id, 1)?.pop()))
+        self.read("submission", |conn| {
+            Ok(query_submissions(conn, "id = ?1", &id, 1)?.pop())
+        })
     }
 
     fn submission_settle(&self, id: &str, settled: &SubmissionState) -> Result<(), StoreError> {
         assert!(settled.is_terminal());
-        self.write(|tx| {
+        self.write("submission_settle", |tx| {
             let updated = tx.execute(
                 "UPDATE submissions SET state = ?1, open = 0 WHERE id = ?2 AND open = 1",
                 params![encode(&SubmissionStateRecord::from(settled))?, id],
@@ -636,7 +678,7 @@ impl Store for SqliteStore {
     }
 
     fn proof(&self, size_old: u64, size_new: u64) -> Result<Option<AppendProof>, StoreError> {
-        self.read(|conn| {
+        self.read("proof", |conn| {
             let bytes: Option<Vec<u8>> = conn
                 .query_row(
                     "SELECT proof FROM proofs WHERE size_old = ?1 AND size_new = ?2",
@@ -649,7 +691,7 @@ impl Store for SqliteStore {
     }
 
     fn proofs(&self) -> Result<Vec<ProofListing>, StoreError> {
-        self.read(|conn| {
+        self.read("proofs", |conn| {
             let sql = format!(
                 "SELECT size_old, size_new, root_old, root_new, proof_bytes_len FROM proofs
                  ORDER BY size_new, size_old LIMIT {PROOFS_LIST_MAX}"

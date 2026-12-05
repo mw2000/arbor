@@ -106,6 +106,8 @@ pub struct Health {
     log_misbehaved: AtomicBool,
     /// Why a policed log halted, if it did.
     incident: std::sync::Mutex<Option<String>>,
+    /// Policed logs: open-manifest entries at the checkpoint, plus one (0 when unpoliced).
+    entries_pending_plus_one: AtomicU64,
 }
 
 impl Health {
@@ -128,6 +130,20 @@ impl Health {
             return Err(format!("last successful sync {age_ms} ms ago"));
         }
         Ok(())
+    }
+
+    /// Facts `/healthz` prints after its verdict, one `name value` per line.
+    pub fn details(&self) -> String {
+        let mut details = format!(
+            "sync_lag_leaves {}\n",
+            metrics::SYNC_LAG_LEAVES.get().max(0)
+        );
+        let pending = self.entries_pending_plus_one.load(Ordering::Relaxed);
+        if pending > 0 {
+            // A policed head counts as fully signed only at 0.
+            details.push_str(&format!("policy_entries_pending {}\n", pending - 1));
+        }
+        details
     }
 }
 
@@ -179,6 +195,16 @@ where
             Err(error) => step_failed("sync", &error),
         }
         break;
+    }
+    match node.entries_pending() {
+        Ok(Some(pending)) => {
+            metrics::POLICY_ENTRIES_PENDING.set(i64::from(pending));
+            health
+                .entries_pending_plus_one
+                .store(u64::from(pending) + 1, Ordering::Relaxed);
+        }
+        Ok(None) => {}
+        Err(error) => step_failed("entries_pending", &NodeError::Store(error)),
     }
     match node.store().proof_queue_leaves() {
         Ok(leaves) => metrics::PROOF_QUEUE_DEPTH.set(leaves as i64),

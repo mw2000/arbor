@@ -659,6 +659,7 @@ name = "arbor-store"
 version = "0.1.0"
 dependencies = [
  "arbor-core",
+ "arbor-metrics",
  "rusqlite",
  "serde",
  "serde_json",

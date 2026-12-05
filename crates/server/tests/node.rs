@@ -557,6 +557,19 @@ mod policy {
         let proven =
             arbor_policy::State::decode(&checkpoint.policy.as_ref().unwrap().state).unwrap();
         assert_eq!(node.speculative_state().unwrap(), Some(proven));
+        assert_eq!(node.entries_pending().unwrap(), Some(0), "no open manifest");
+
+        // Observability: log calls, store operations, and lag are exported by name.
+        let exported = arbor_metrics::encode();
+        for series in [
+            "arbor_log_seconds_count{operation=\"latest_root\"}",
+            "arbor_log_seconds_count{operation=\"queue_leaves\"}",
+            "arbor_store_seconds_count{operation=\"commit_sync\",result=\"ok\"}",
+            "arbor_sync_lag_leaves ",
+            "arbor_policy_entries_pending ",
+        ] {
+            assert!(exported.contains(series), "missing {series}");
+        }
 
         // An auditor accepts the whole chain, across the restart.
         let head = check_links(&ChainHead::genesis(), &rules(&policy), &statements(&node))

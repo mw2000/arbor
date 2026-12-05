@@ -363,8 +363,11 @@ fn hex(bytes: &[u8]) -> String {
 
 async fn healthz(State(health): State<Arc<Health>>) -> (StatusCode, String) {
     match health.check(now_ms()) {
-        Ok(()) => (StatusCode::OK, "ok\n".into()),
-        Err(reason) => (StatusCode::SERVICE_UNAVAILABLE, format!("{reason}\n")),
+        Ok(()) => (StatusCode::OK, format!("ok\n{}", health.details())),
+        Err(reason) => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            format!("{reason}\n{}", health.details()),
+        ),
     }
 }
 

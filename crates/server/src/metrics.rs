@@ -9,6 +9,7 @@ use arbor_metrics::{counter, counter_vec, gauge, histogram, histogram_vec};
 /// Proving takes from about a second (small batches, stub) to minutes (large Jolt traces).
 const PROOF_SECONDS_BUCKETS: &[f64] = &[0.1, 0.5, 1.0, 2.5, 5.0, 10.0, 30.0, 60.0, 120.0, 300.0];
 const RPC_SECONDS_BUCKETS: &[f64] = &[0.001, 0.005, 0.025, 0.1, 0.5, 1.0, 5.0, 30.0, 120.0];
+const LOG_SECONDS_BUCKETS: &[f64] = &[0.001, 0.005, 0.025, 0.1, 0.25, 1.0, 2.5, 10.0, 30.0];
 
 pub static PROOF_SECONDS: LazyLock<Histogram> = LazyLock::new(|| {
     histogram(
@@ -50,6 +51,29 @@ pub static LOCAL_TREE_SIZE: LazyLock<IntGauge> = LazyLock::new(|| {
     gauge(
         "local_tree_size",
         "Tree size of the last verified checkpoint",
+    )
+});
+
+pub static SYNC_LAG_LEAVES: LazyLock<IntGauge> = LazyLock::new(|| {
+    gauge(
+        "sync_lag_leaves",
+        "Leaves in the log's latest signed root not yet verified and committed locally",
+    )
+});
+
+pub static POLICY_ENTRIES_PENDING: LazyLock<IntGauge> = LazyLock::new(|| {
+    gauge(
+        "policy_entries_pending",
+        "Entries of an open signed manifest at the checkpoint; the head is fully signed at 0",
+    )
+});
+
+pub static LOG_SECONDS: LazyLock<HistogramVec> = LazyLock::new(|| {
+    histogram_vec(
+        "log_seconds",
+        "Latency of calls to the log, by operation",
+        LOG_SECONDS_BUCKETS,
+        &["operation"],
     )
 });
 
@@ -124,4 +148,8 @@ pub fn init() {
     LazyLock::force(&LOG_ERRORS);
     LazyLock::force(&STEP_ERRORS);
     LazyLock::force(&RPC_SECONDS);
+    LazyLock::force(&SYNC_LAG_LEAVES);
+    LazyLock::force(&POLICY_ENTRIES_PENDING);
+    LazyLock::force(&LOG_SECONDS);
+    LazyLock::force(&arbor_store::STORE_SECONDS);
 }
