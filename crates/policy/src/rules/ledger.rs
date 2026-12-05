@@ -19,9 +19,9 @@
 use alloc::vec::Vec;
 
 use super::Violation;
+use crate::balances::{Halt, PolicyState};
 use crate::entry::Entry;
 use crate::policy::LedgerRule;
-use crate::state::State;
 use crate::{LEDGER_POSTINGS_MAX, STATE_ACCOUNTS_MAX};
 
 /// Bytes of one encoded posting.
@@ -95,7 +95,11 @@ pub fn parse_postings(value: &[u8]) -> Result<(Postings, usize), Violation> {
 
 /// Checks the entry's transaction and applies it to `state`. On error the
 /// state is unchanged.
-pub fn check(rule: &LedgerRule, state: &mut State, entry: &Entry<'_>) -> Result<(), Violation> {
+pub fn check<S: PolicyState>(
+    rule: &LedgerRule,
+    state: &mut S,
+    entry: &Entry<'_>,
+) -> Result<(), Halt> {
     plan(rule, state, entry)?.apply(state);
     Ok(())
 }
@@ -115,7 +119,7 @@ impl Changes {
     }
 
     /// Sets every planned balance. Cannot fail: [`plan`] checked the limits.
-    pub fn apply(&self, state: &mut State) {
+    pub fn apply<S: PolicyState>(&self, state: &mut S) {
         assert!(self.count <= LEDGER_POSTINGS_MAX as usize);
         // Zeros first, so a removal frees room before an insertion needs it.
         for zeros in [true, false] {
@@ -123,7 +127,7 @@ impl Changes {
                 if (balance == 0) == zeros {
                     state
                         .set_balance(account, balance)
-                        .expect("plan checked STATE_ACCOUNTS_MAX");
+                        .expect("plan read, so opened, every account it changes");
                 }
             }
         }
@@ -131,7 +135,15 @@ impl Changes {
 }
 
 /// Checks the entry's transaction against `state` and returns the balances it sets.
-pub fn plan(rule: &LedgerRule, state: &State, entry: &Entry<'_>) -> Result<Changes, Violation> {
+///
+/// Every account it changes is read here first, so a partial state that does
+/// not open one fails with [`StateError::NotOpened`](crate::StateError) before
+/// anything changes.
+pub fn plan<S: PolicyState>(
+    rule: &LedgerRule,
+    state: &S,
+    entry: &Entry<'_>,
+) -> Result<Changes, Halt> {
     let value = entry
         .field(rule.postings_tag)
         .ok_or(Violation::PostingsMalformed)?;
@@ -148,7 +160,7 @@ pub fn plan(rule: &LedgerRule, state: &State, entry: &Entry<'_>) -> Result<Chang
         }
     }
     if debits != credits {
-        return Err(Violation::Unbalanced);
+        return Err(Violation::Unbalanced.into());
     }
     assert!(
         debits > 0,
@@ -162,14 +174,15 @@ pub fn plan(rule: &LedgerRule, state: &State, entry: &Entry<'_>) -> Result<Chang
     };
     let (mut added, mut removed) = (0usize, 0usize);
     for (slot, &(account, net)) in changes.balances.iter_mut().zip(&nets[..net_count]) {
-        let before = state.balance(account);
+        let before = state.balance(account)?;
         let after = next_balance(rule, before, account, net)?;
         added += usize::from(before == 0 && after != 0);
         removed += usize::from(before != 0 && after == 0);
         *slot = (account, after);
     }
-    if state.balances().len() - removed + added > STATE_ACCOUNTS_MAX as usize {
-        return Err(Violation::AccountsTooMany);
+    assert!(removed <= state.account_count());
+    if state.account_count() - removed + added > STATE_ACCOUNTS_MAX as usize {
+        return Err(Violation::AccountsTooMany.into());
     }
     Ok(changes)
 }

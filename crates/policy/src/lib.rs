@@ -30,6 +30,7 @@
 
 extern crate alloc;
 
+mod balances;
 mod batch;
 mod codec;
 mod entry;
@@ -39,6 +40,7 @@ mod policy;
 pub mod rules;
 mod state;
 
+pub use balances::{Halt, PolicyState, StateError};
 pub use batch::{
     check_batch, check_batch_metered, Checker, CommittedLeaf, Leaf, Meter, NoMeter, Rejection,
     Statement, Window,

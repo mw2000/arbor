@@ -118,7 +118,7 @@ fn advance(
 
 fn rejection_index(rejection: &Rejection) -> usize {
     match rejection {
-        Rejection::Entry { index, .. } => *index as usize,
+        Rejection::Entry { index, .. } | Rejection::StateMissing { index, .. } => *index as usize,
         _ => 0,
     }
 }

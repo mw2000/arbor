@@ -23,9 +23,11 @@ use arbor_core::{commit_entry, CommittedEntry};
 use arbor_policy::rules::ledger::{encode_postings, Posting, Side};
 use arbor_policy::{
     build_manifest, check_batch, Checker, EntryBuilder, LedgerRule, ManifestRule, Policy,
-    Rejection, SignerKey, SignerRule, State, TimeRule, Violation, Window,
+    PolicyState, Rejection, Salt, SignerKey, SignerRule, State, StateCommitment, StateError,
+    Statement, TimeRule, Violation, Window,
 };
 use ed25519_dalek::{Signer, SigningKey};
+use std::cell::RefCell;
 
 /// Every leaf is opened with the same nonce.
 const NONCE: [u8; 32] = [5; 32];
@@ -346,4 +348,176 @@ fn admitted_leaves_always_prove() {
             "seed {seed}"
         );
     }
+}
+
+/// A partial state: the full state, but reading or writing an account outside
+/// `opened` fails, as a sparse Merkle multiproof that left it out would. It
+/// records every account the rules read, in order.
+struct Partial {
+    full: State,
+    opened: Option<u64>,
+    reads: RefCell<Vec<u64>>,
+}
+
+impl Partial {
+    /// Opens every account except `hidden`.
+    fn new(full: State, hidden: Option<u64>) -> Partial {
+        Partial {
+            full,
+            opened: hidden,
+            reads: RefCell::new(Vec::new()),
+        }
+    }
+
+    fn check(&self, account: u64) -> Result<(), StateError> {
+        if self.opened == Some(account) {
+            return Err(StateError::NotOpened { account });
+        }
+        Ok(())
+    }
+}
+
+impl PolicyState for Partial {
+    fn meta(&self) -> &State {
+        &self.full
+    }
+
+    fn meta_mut(&mut self) -> &mut State {
+        &mut self.full
+    }
+
+    fn balance(&self, account: u64) -> Result<i64, StateError> {
+        self.check(account)?;
+        self.reads.borrow_mut().push(account);
+        Ok(self.full.balance(account))
+    }
+
+    fn set_balance(&mut self, account: u64, balance: i64) -> Result<(), StateError> {
+        self.check(account)?;
+        self.full.set_balance(account, balance).unwrap();
+        Ok(())
+    }
+
+    fn account_count(&self) -> usize {
+        self.full.balances().len()
+    }
+
+    fn commit(&self, salt: &Salt) -> StateCommitment {
+        self.full.commit(salt)
+    }
+}
+
+fn batch_partial(
+    world: &World,
+    state: Partial,
+    leaves: &[Vec<u8>],
+) -> Result<(Statement, Partial), Rejection> {
+    check_batch(
+        &world.bytes,
+        state,
+        &[3; 32],
+        &[4; 32],
+        WINDOW,
+        &committed(leaves),
+    )
+}
+
+#[test]
+fn partial_states_match_the_full_state_or_halt_on_the_missing_account() {
+    // The guest will check batches against a partial state that opens only
+    // the accounts a batch touches. With every touched account opened it must
+    // reach the full state's verdict and commitment. With one left out it
+    // must halt as StateMissing at the first leaf that reads it, never read
+    // it as zero, and never call that a policy violation.
+    let world = world();
+    let (mut halted, mut hidden_unread) = (0, 0);
+    for seed in 1..=SEQUENCES {
+        let mut rng = Rng(seed.wrapping_mul(0xA076_1D64_78BD_642F));
+        let leaves = sequence(&world, &mut rng);
+        let full = check_batch(
+            &world.bytes,
+            State::default(),
+            &[3; 32],
+            &[4; 32],
+            WINDOW,
+            &committed(&leaves),
+        );
+        let partial = batch_partial(&world, Partial::new(State::default(), None), &leaves);
+        assert_eq!(
+            partial.as_ref().map(|(statement, p)| (statement, &p.full)),
+            full.as_ref().map(|(statement, s)| (statement, s)),
+            "seed {seed}"
+        );
+        let first_failure = match &full {
+            Ok(_) => leaves.len(),
+            Err(Rejection::Entry { index, .. }) => *index as usize,
+            Err(other) => panic!("seed {seed}: {other:?}"),
+        };
+
+        // The leaf at which each account is first read, one leaf at a time.
+        let mut checker = Checker::new(&world.bytes, WINDOW).unwrap();
+        let mut state = Partial::new(State::default(), None);
+        let mut first_read: Vec<(u64, usize)> = Vec::new();
+        for (index, leaf) in leaves.iter().enumerate() {
+            let result = checker.apply_partial(&mut state, &opened(leaf));
+            for account in state.reads.take() {
+                if !first_read.iter().any(|&(a, _)| a == account) {
+                    first_read.push((account, index));
+                }
+            }
+            if result.is_err() {
+                break;
+            }
+        }
+
+        for hidden in 0..=5u64 {
+            let read_at = first_read
+                .iter()
+                .find(|&&(a, _)| a == hidden)
+                .map(|&(_, index)| index);
+            let result = batch_partial(
+                &world,
+                Partial::new(State::default(), Some(hidden)),
+                &leaves,
+            );
+            match read_at {
+                Some(index) => {
+                    assert!(index <= first_failure, "seed {seed}");
+                    halted += 1;
+                    assert_eq!(
+                        result.map(|(statement, _)| statement),
+                        Err(Rejection::StateMissing {
+                            index: index as u32,
+                            error: StateError::NotOpened { account: hidden },
+                        }),
+                        "seed {seed} hidden {hidden}"
+                    );
+                }
+                None => {
+                    // Never read, so never needed: the verdict is unchanged.
+                    hidden_unread += 1;
+                    assert_eq!(
+                        result.map(|(statement, p)| (statement, p.full)),
+                        full.clone(),
+                        "seed {seed} hidden {hidden}"
+                    );
+                }
+            }
+
+            // A halt leaves the state untouched, like a rejection.
+            let mut checker = Checker::new(&world.bytes, WINDOW).unwrap();
+            let mut state = Partial::new(State::default(), Some(hidden));
+            for leaf in &leaves {
+                let before = state.full.clone();
+                if let Err(halt) = checker.apply_partial(&mut state, &opened(leaf)) {
+                    assert_eq!(state.full, before, "seed {seed} hidden {hidden}: {halt:?}");
+                    break;
+                }
+            }
+        }
+    }
+    assert!(
+        halted >= 200 && hidden_unread >= 200,
+        "{halted} halted, {hidden_unread} unread"
+    );
 }

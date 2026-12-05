@@ -5,6 +5,7 @@ use serde::{Deserialize, Serialize};
 use alloc::vec::Vec;
 use arbor_core::CommittedEntry;
 
+use crate::balances::{Halt, PolicyState, StateError};
 use crate::codec::DecodeError;
 use crate::entry::{Entry, SIGNATURE_BYTES};
 use crate::hash::Hash;
@@ -60,6 +61,24 @@ pub enum Rejection {
     BatchTooLarge,
     /// Entry `index` broke a rule.
     Entry { index: u32, violation: Violation },
+    /// The state lacks data leaf `index` needs (an account a partial state does
+    /// not open). The witness is bad, not the entry.
+    StateMissing { index: u32, error: StateError },
+}
+
+fn rejection(index: u32, halt: Halt) -> Rejection {
+    match halt {
+        Halt::Violation(violation) => Rejection::Entry { index, violation },
+        Halt::State(error) => Rejection::StateMissing { index, error },
+    }
+}
+
+/// A full [`State`] opens every account, so it never halts on missing data.
+fn full(halt: Halt) -> Violation {
+    match halt {
+        Halt::Violation(violation) => violation,
+        Halt::State(error) => panic!("a full State reported {error:?}"),
+    }
 }
 
 /// A log leaf as the policy sees it: the entry (or manifest) bytes, and, in a
@@ -160,14 +179,14 @@ impl Meter for NoMeter {
 /// so batches compose: checking A and then B from the carried state accepts
 /// or rejects exactly as checking A ++ B does, and ends in the same state,
 /// for every split point, including one inside an open manifest.
-pub fn check_batch<E: Leaf>(
+pub fn check_batch<E: Leaf, S: PolicyState>(
     policy_bytes: &[u8],
-    state: State,
+    state: S,
     salt_before: &Salt,
     salt_after: &Salt,
     window: Window,
     entries: &[E],
-) -> Result<(Statement, State), Rejection> {
+) -> Result<(Statement, S), Rejection> {
     check_batch_metered(
         policy_bytes,
         state,
@@ -181,15 +200,15 @@ pub fn check_batch<E: Leaf>(
 
 /// [`check_batch`] with cycle marks around policy decoding, each rule, and
 /// state commitments.
-pub fn check_batch_metered<E: Leaf>(
+pub fn check_batch_metered<E: Leaf, S: PolicyState>(
     policy_bytes: &[u8],
-    mut state: State,
+    mut state: S,
     salt_before: &Salt,
     salt_after: &Salt,
     window: Window,
     entries: &[E],
     meter: &mut impl Meter,
-) -> Result<(Statement, State), Rejection> {
+) -> Result<(Statement, S), Rejection> {
     if entries.len() > BATCH_ENTRIES_MAX as usize {
         return Err(Rejection::BatchTooLarge);
     }
@@ -205,8 +224,8 @@ pub fn check_batch_metered<E: Leaf>(
     for (index, leaf) in entries.iter().enumerate() {
         let index = u32::try_from(index).expect("bounded by BATCH_ENTRIES_MAX");
         checker
-            .apply_metered(&mut state, leaf, meter)
-            .map_err(|violation| Rejection::Entry { index, violation })?;
+            .apply_partial_metered(&mut state, leaf, meter)
+            .map_err(|halt| rejection(index, halt))?;
     }
 
     meter.start("state_commit");
@@ -219,7 +238,7 @@ pub fn check_batch_metered<E: Leaf>(
         state_after,
         window,
         entry_count: u32::try_from(entries.len()).expect("bounded by BATCH_ENTRIES_MAX"),
-        entries_pending: state.entries_pending(),
+        entries_pending: state.meta().entries_pending(),
     };
     Ok((statement, state))
 }
@@ -298,19 +317,7 @@ impl Checker {
         state: &mut State,
         leaf: &L,
     ) -> Result<(), Violation> {
-        self.apply_metered(state, leaf, &mut NoMeter)
-    }
-
-    /// [`Checker::apply`] with cycle marks around each rule.
-    pub fn apply_metered<L: Leaf + ?Sized>(
-        &mut self,
-        state: &mut State,
-        leaf: &L,
-        meter: &mut impl Meter,
-    ) -> Result<(), Violation> {
-        let step = self.plan(state, leaf, meter)?;
-        commit(state, step);
-        Ok(())
+        self.apply_partial(state, leaf).map_err(full)
     }
 
     /// Applies every leaf, or none: on error `state` is unchanged and the
@@ -320,16 +327,49 @@ impl Checker {
         state: &mut State,
         leaves: &[E],
     ) -> Result<(), (usize, Violation)> {
+        self.apply_all_partial(state, leaves)
+            .map_err(|(index, halt)| (index, full(halt)))
+    }
+
+    /// [`Checker::apply`] on any [`PolicyState`], such as a partial state that
+    /// opens only some accounts. Reading an account it does not open halts
+    /// with [`Halt::State`], before anything changes.
+    pub fn apply_partial<S: PolicyState, L: Leaf + ?Sized>(
+        &mut self,
+        state: &mut S,
+        leaf: &L,
+    ) -> Result<(), Halt> {
+        self.apply_partial_metered(state, leaf, &mut NoMeter)
+    }
+
+    /// [`Checker::apply_partial`] with cycle marks around each rule.
+    pub fn apply_partial_metered<S: PolicyState, L: Leaf + ?Sized>(
+        &mut self,
+        state: &mut S,
+        leaf: &L,
+        meter: &mut impl Meter,
+    ) -> Result<(), Halt> {
+        let step = self.plan(state, leaf, meter)?;
+        commit(state, step);
+        Ok(())
+    }
+
+    /// [`Checker::apply_all`] on any [`PolicyState`].
+    pub fn apply_all_partial<S: PolicyState, E: Leaf>(
+        &mut self,
+        state: &mut S,
+        leaves: &[E],
+    ) -> Result<(), (usize, Halt)> {
         let mut undos: Vec<Undo> = Vec::with_capacity(leaves.len());
         for (index, leaf) in leaves.iter().enumerate() {
             match self.plan(state, leaf, &mut NoMeter) {
                 Ok(step) => undos.push(commit(state, step)),
-                Err(violation) => {
+                Err(halt) => {
                     // Undo in reverse: each undo restores the state its leaf saw.
                     while let Some(undo) = undos.pop() {
                         rollback(state, undo);
                     }
-                    return Err((index, violation));
+                    return Err((index, halt));
                 }
             }
         }
@@ -338,16 +378,17 @@ impl Checker {
     }
 
     /// Every check for one leaf, with no change to `state`.
-    fn plan<L: Leaf + ?Sized>(
+    fn plan<S: PolicyState, L: Leaf + ?Sized>(
         &mut self,
-        state: &State,
+        state: &S,
         leaf: &L,
         meter: &mut impl Meter,
-    ) -> Result<Step, Violation> {
+    ) -> Result<Step, Halt> {
+        let meta = state.meta();
         let commitment = leaf.commitment();
         let leaf = leaf.entry();
-        if state.open.is_none() && self.policy.manifest.is_some() && Manifest::is_manifest(leaf) {
-            return self.plan_manifest(state, leaf, meter);
+        if meta.open.is_none() && self.policy.manifest.is_some() && Manifest::is_manifest(leaf) {
+            return Ok(self.plan_manifest(meta, leaf, meter)?);
         }
 
         meter.start("entry_parse");
@@ -355,7 +396,7 @@ impl Checker {
         meter.end("entry_parse");
         let entry = entry?;
 
-        let open = match state.open {
+        let open = match meta.open {
             Some(open) => self.plan_covered(open, &entry, commitment.as_ref(), meter)?,
             None => {
                 if let Some(keys) = self.signer_keys.as_mut() {
@@ -376,7 +417,7 @@ impl Checker {
         if let Some(rule) = &self.policy.time {
             meter.start("rule_time");
             let result =
-                rules::time::check(rule, &self.window, state.last_timestamp, entry.timestamp);
+                rules::time::check(rule, &self.window, meta.last_timestamp, entry.timestamp);
             meter.end("rule_time");
             result?;
         }
@@ -490,21 +531,22 @@ impl Checker {
 }
 
 /// Applies a planned step and returns how to undo it.
-fn commit(state: &mut State, step: Step) -> Undo {
+fn commit<S: PolicyState>(state: &mut S, step: Step) -> Undo {
+    let meta = state.meta();
     let mut undo = Undo {
-        last_timestamp: state.last_timestamp,
-        open: state.open,
+        last_timestamp: meta.last_timestamp,
+        open: meta.open,
         seq: None,
         balances: [(0, 0); LEDGER_POSTINGS_MAX as usize],
         balance_count: 0,
     };
     match step {
         Step::Open { seq, open } => {
-            undo.seq = Some((open.signer, state.seq(&open.signer)));
-            state
-                .set_seq(&open.signer, seq)
+            let meta = state.meta_mut();
+            undo.seq = Some((open.signer, meta.seq(&open.signer)));
+            meta.set_seq(&open.signer, seq)
                 .expect("plan checked STATE_SIGNERS_MAX");
-            state.open = Some(open);
+            meta.open = Some(open);
         }
         Step::Entry {
             timestamp,
@@ -513,25 +555,30 @@ fn commit(state: &mut State, step: Step) -> Undo {
         } => {
             if let Some(changes) = ledger {
                 for (slot, account) in undo.balances.iter_mut().zip(changes.accounts()) {
-                    *slot = (account, state.balance(account));
+                    let balance = state
+                        .balance(account)
+                        .expect("plan read, so opened, every account it changes");
+                    *slot = (account, balance);
                     undo.balance_count += 1;
                 }
                 changes.apply(state);
             }
-            state.open = open;
+            let meta = state.meta_mut();
+            meta.open = open;
             // Recorded whether or not a time rule is active, so adding one
             // later continues from the true last timestamp.
-            state.last_timestamp = Some(timestamp);
+            meta.last_timestamp = Some(timestamp);
         }
     }
     undo
 }
 
-fn rollback(state: &mut State, undo: Undo) {
-    state.last_timestamp = undo.last_timestamp;
-    state.open = undo.open;
+fn rollback<S: PolicyState>(state: &mut S, undo: Undo) {
+    let meta = state.meta_mut();
+    meta.last_timestamp = undo.last_timestamp;
+    meta.open = undo.open;
     if let Some((signer, seq)) = undo.seq {
-        state.remove_or_set_seq(&signer, seq);
+        meta.remove_or_set_seq(&signer, seq);
     }
     let balances = &undo.balances[..undo.balance_count];
     // Zeros first, so a removal frees room before an insertion needs it.
