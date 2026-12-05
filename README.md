@@ -2,106 +2,241 @@
 
 # Arbor
 
-Zero-knowledge proofs for [Trillian](https://github.com/google/trillian) log updates using [Jolt](https://github.com/a16z/jolt) zkVM.
+**A private, provable audit log.** You append sensitive records (ledger
+entries, access events, releases) to a transparency log. Arbor gives your
+auditors a small zero-knowledge proof that the log **only grew** and that
+**every new entry followed your rules**, without showing them a single entry.
 
-Arbor syncs leaves from a Trillian log, rebuilds the append-only Merkle tree locally, and generates a zero-knowledge Jolt proof that the update was correct. An auditor checks one statement without seeing any entry:
+> The log with root R_old and N entries grew to root R_new and N+K entries.
+> Every new entry was signed by an approved key, matched the schema, fell in
+> the time window, and kept the ledger balanced. Here is the proof.
 
-> "The log with root R_old and size N grew, by appending K entries, to root R_new and size N+K (and, if a policy is named, every new entry satisfied it)."
+## Who it is for
 
-## Architecture
+- **Operators** of logs that must be auditable but cannot be public: payment
+  ledgers, privileged-access logs, KYC and health-record access, internal
+  release approvals. You keep every entry. The log itself stores only salted
+  commitments, so reading the log reveals nothing.
+- **Auditors, regulators, and partners**, who verify that nothing was
+  rewritten, dropped, or slipped in outside the policy. They need only proof
+  files, a verifier key, and the log's public key.
+- **Entry owners**, who get a receipt proving their own entry is in the log.
+  The receipt shows them nothing about anyone else's entries.
 
-```
-arbor/
-  crates/
-    core/       -- no_std Merkle tree, RFC 6962 hashing, append statement/witness, receipts
-    guest/      -- Jolt guest program: proves append operations inside the zkVM
-    policy/     -- no_std policy engine the guest runs over private entries
-    log/        -- LogBackend / LogWriter traits
-    trillian/   -- Trillian gRPC client: syncs log leaves, verifies roots
-    tiles/      -- C2SP tlog-tiles client (Tessera, Sunlight, Rekor v2): checkpoints, witnesses, proofs
-    witness/    -- C2SP tlog-witness: cosigns checkpoints of Tessera, Rekor v2, and CT logs
-    server/     -- gRPC service layer (library)
-    store/      -- Proof + job storage (SQLite)
-    verify/     -- Standalone verifier for all proof types
-    bench/      -- Criterion benchmarks and the proving benchmark
-  bin/
-    service/    -- Server binary (arbor-service-bin)
-    witness/    -- Witness server binary (arbor-witness)
-  examples/     -- Rust examples (bank-ledger, audit-log, supply-chain, CT)
-  etc/
-    docker/     -- Dockerfile and docker-compose
-    sql/        -- Trillian MySQL schema
-```
+Arbor works with [Trillian](https://github.com/google/trillian) and with C2SP
+tile logs ([Tessera](https://github.com/transparency-dev/tessera), Sunlight,
+Static CT, Rekor v2), including witness cosignatures. Proofs come from the
+[Jolt](https://github.com/a16z/jolt) zkVM in zero-knowledge (BlindFold) mode.
 
-### How it works
+## What is public and what stays private
 
-1. **Sync**: `TrillianSyncer` fetches new leaves from a Trillian log server and appends them to a local `CompactRange` (frontier). The locally computed root is checked against Trillian's signed root.
-
-2. **Prove**: the old frontier and the new entries with their nonces (an `AppendWitness`) go to the guest `prove_append` as a Jolt `PrivateInput`. The guest recomputes `root_old` from the private frontier, appends the leaves, optionally checks them against a policy, and outputs only the public `AppendStatement`. Proofs use Jolt's BlindFold zero-knowledge mode (`jolt-sdk` feature `zk`).
-
-3. **Verify**: an auditor runs `arbor_verify::Verifier::verify_append` on an `AppendProof`, which holds only the statement and the proof bytes. The auditor needs the verifier key for the guest program, not the entries.
-
-4. **Receipts**: the operator hands the owner of each new entry an `EntryReceipt` (inclusion proof against `root_new` plus that entry's nonce), built locally with `BatchTree::receipt`. The owner checks it with `verify_receipt` and their own entry bytes.
-
-### Append proof format (statement v3)
-
-By default the log stores only commitments: each leaf is `commit_entry(nonce, entry) = SHA-256("arbor/leaf/v1" || nonce || entry)` with a fresh random 32-byte nonce, so readers of the log, witnesses, and monitors learn nothing about entries. `LeafMode::Plain` (leaf = entry) is an explicit opt-in for logs whose leaves are public anyway.
-
-| Public (`AppendStatement`) | Private (`AppendWitness`, never sent to verifiers or written to the log) |
+| The auditor sees | Only the operator sees |
 | --- | --- |
-| `version` (= 3), `leaf_mode` (`committed` or `plain`) | `frontier_old`: subtree roots of the old tree |
-| `root_old`, `tree_size_old` | `tree_size_old` |
-| `root_new`, `tree_size_new` | `entries_new`: every appended entry, with its nonce in committed mode |
-| `policy`: `None`, or `policy_id`, `state_before`, `state_after` (salted commitments), the timestamp window, `entry_count` | `policy`: policy bytes, policy state, and salts |
+| Old and new root, old and new size | Every entry, and the nonce that hides it in the log |
+| The policy (signers, schema, time, ledger rules) and its `policy_id` | Who signed each entry, amounts, balances |
+| Salted commitments to the policy state, chained batch to batch | The policy state itself and its salts |
+| The batch's timestamp window and entry count | The exact timestamps |
+| The log's signed checkpoint and witness cosignatures | |
 
-What the proof does and does not guarantee:
+The [threat model](docs/privacy.md) covers the rest.
 
-- In committed mode the guest recomputes every leaf from `(nonce, entry)` and runs the policy over the same entry bytes.
-- `root_old` is computed inside the guest from the private frontier, so a prover cannot claim an append onto a history it invented: a verifier who compares `root_old` with the log's previous checkpoint rejects it.
-- A verifier must check `root_old` against a root it already trusts (the previous proof's `root_new`, or a signed checkpoint). The proof alone says only that some log with that root grew.
-- Older statements (v1 carried leaves in plain text, v2 had no `leaf_mode`) no longer parse.
-- The verifier rejects proofs made without zero knowledge.
-- Batch size, `tree_size_new - tree_size_old`, is public.
+## Quickstart (5 minutes)
 
-See [`docs/privacy.md`](docs/privacy.md) for the threat model and [`docs/benchmarks.md`](docs/benchmarks.md) for proving cost (committed mode: 1 entry 5.4 s; 992 entries 120 s, 4.4 GiB; proofs under 100 KB, verified in 0.3 s).
+You need [Rust 1.99.1](rust-toolchain.toml), [Docker](https://docs.docker.com/get-docker/),
+and the `jolt` CLI, which compiles the guest program:
 
-## Quick start
-
-Requires [Rust 1.99.1](rust-toolchain.toml), [Docker](https://docs.docker.com/get-docker/), and [just](https://github.com/casey/just).
-
-```bash
-# Start the full stack: Trillian + Arbor, Tessera + Arbor, and a witness
-docker compose -f etc/docker/docker-compose.examples.yml up -d
-
-# Run an example (against Arbor on Trillian)
-just example bank-ledger
-
-# The same against Arbor on the Tessera tile log
-ARBOR_ENDPOINT=http://localhost:50052 cargo run --example software-supply-chain
+```sh
+rustup target add riscv64imac-unknown-none-elf
+GIT_SHORT_HASH=00df7b67 GIT_DATE=unknown cargo install --locked jolt --bin jolt \
+  --git https://github.com/a16z/jolt --rev 00df7b6712cb5a79ecbdb4fb4c52ae9f4b050b8d
 ```
 
-`arbor-service-bin --tiles-url URL --tiles-vkey VKEY` runs Arbor on any C2SP tlog-tiles log
-instead of Trillian; add `--tiles-add-url` to write with Tessera's `POST /add`, and
-`--witness-vkey` (repeatable) with `--witness-quorum` to require witness cosignatures.
+Start a local Tessera tile log and build the CLI:
 
-See [`examples/README.md`](examples/README.md) for all available examples.
+```sh
+docker compose -f etc/docker/docker-compose.examples.yml up -d --wait tessera
+cargo build --release -p arbor-cli && export PATH="$PWD/target/release:$PATH"
+LOG=http://localhost:2025/
+LOG_KEY=example.com/log/testdata+33d7b496+AeHTu4Q3hEIMHNqc6fASMsq3rKNx280NI+oO5xCFkkSx   # Tessera's demo key
+```
+
+**1. Keys and a policy.** The bank signs with an HSM key (P-256) or a
+teller's key (Ed25519). The policy requires an approved signer, a memo and
+postings field, timestamps in order, and balanced postings. Only account 0,
+external cash, may go negative.
+
+```sh
+arbor keys generate --scheme p256 --out hsm.key
+arbor keys generate --scheme ed25519 --out teller.key
+arbor policy create --out bank.policy --signer hsm.key.pub --signer teller.key.pub \
+  --field 1:ascii:1:64 --field 3:bytes:1:273 --time strict --ledger-tag 3 --issuer 0
+```
+
+**2. Sign a batch and prove it.**
+
+```sh
+T=$(date +%s)
+arbor sign --key hsm.key --entries day1.entries --timestamp $T \
+  --field "1=Payroll deposit" --postings-tag 3 --posting 0:debit:500000 --posting 1001:credit:500000
+arbor sign --key teller.key --entries day1.entries --timestamp $((T+60)) \
+  --field "1=Invoice 1028" --postings-tag 3 --posting 1001:debit:150000 --posting 2044:credit:150000
+arbor prove --log $LOG --log-key $LOG_KEY --policy bank.policy --entries day1.entries
+```
+
+`prove` checks the batch against the policy and writes one commitment per
+entry to the log. It reads the commitments back and proves the batch in
+about 20 s. It writes `proofs/<old>-<new>.arbor-proof.json`, anchored to the
+log's signed checkpoint, and one receipt per entry under `receipts/`. A batch
+that breaks the policy never gets a proof:
+
+```text
+error: the batch breaks the policy: Entry { index: 0, violation: Overdraft { account: 1001 } }
+```
+
+**3. Audit.** The auditor needs the verifier key, which the operator
+publishes once, and the proof files:
+
+```sh
+arbor setup --verifier-key-out arbor-verifier.key
+arbor audit proofs --verifier-key arbor-verifier.key --genesis \
+  --log $LOG --log-key $LOG_KEY --report audit.json
+```
+
+**4. An entry owner checks their receipt.**
+
+```sh
+arbor receipt receipts/000000000000.arbor-receipt.json \
+  --proof proofs/000000000000-000000000002.arbor-proof.json \
+  --verifier-key arbor-verifier.key --log-key $LOG_KEY
+```
+
+[`scripts/quickstart.sh`](scripts/quickstart.sh) runs all of this, plus a
+second batch, a rejected overdraft, and a tampered proof, in a scratch
+directory.
+
+### With Trillian and the full Docker stack
+
+`docker compose -f etc/docker/docker-compose.examples.yml up -d` starts the
+whole stack:
+
+- MySQL and Trillian, with the Arbor gRPC service on them (port 50051).
+- Tessera, with a second Arbor service on it (port 50052).
+- A tlog-witness (port 7380) that follows and cosigns the Tessera log.
+
+`arbor-service-bin --tiles-url URL --tiles-vkey VKEY` runs the service on any
+C2SP tile log; `--witness-vkey` with `--witness-quorum` requires witness
+cosignatures. The CLI works against either log. A log should have a single
+writer, so `arbor prove` stops if another writer appends mid-batch. Point the
+CLI at a Trillian tree instead of Tessera:
+
+```sh
+LOG=$(arbor log create-trillian-tree --endpoint localhost:8090)   # trillian://localhost:8090/<id>
+arbor prove --log $LOG --policy bank.policy --entries day1.entries
+arbor audit proofs --verifier-key arbor-verifier.key --genesis --log $LOG
+```
+
+Trillian no longer signs its roots, so the audit anchors the head by
+checking the live log (`--log`). The Rust examples (`just example
+bank-ledger`, `audit-log`, `tessera-tiles`) show the same flows as library
+code; see [examples/README.md](examples/README.md).
+
+## Reading an audit report
+
+```text
+Arbor audit report
+==================
+Verifier key   36621f64d83b75837df5309033a5ddf9a97beba8a2205cdf012e2899b8aeb000
+Policy         b119cf013ae3ed4468f66428ede3d884f4d43f42b5a3339d903f930ae1266bcb
+Trusted start  size 0, root e3b0c442…7852b855  [genesis (empty log, genesis policy state)]
+
+Batches (2 verified)
+  #1   0 -> 3 (+3 entries), window [1796428800, 1796515199], zk proof ok
+        file proofs/000000000000-000000000003.arbor-proof.json
+        root_new 0c6d592e…ebc45468
+        anchor checkpoint at size 3 (signature verified), consistent
+        witnesses: none
+  #2   3 -> 4 (+1 entries), window [1796428800, 1796515199], zk proof ok
+        ...
+
+Head           size 4, root 89af8c00…080de3c3
+Anchored by    anchor + live_log
+Live log       http://localhost:2025/ at size 4, root 89af8c00…080de3c3: consistent with the head
+               witnesses: none
+
+PASS: 4 entries in 2 batches were appended under the policy, from the trusted start to the head.
+```
+
+Read it from top to bottom:
+
+- **Verifier key and policy**: compare both with what the operator published.
+  The key names the guest program; the policy is the exact rule set every
+  entry satisfied. Print the rules with `arbor policy show`.
+- **Trusted start**: where your trust begins. `arbor` refuses to run without
+  one (`--genesis`, `--trusted-root`, `--after`, or `--checkpoint`). A proof
+  that starts from a root you do not already trust could start from a
+  made-up history.
+- **Each batch**: the zero-knowledge proof verified. The batch starts exactly
+  where the previous one ended, both the tree and the hidden policy state, so
+  there are no gaps, replays, or reset balances. Its public window is shown,
+  and its anchor shows the log signed a tree head containing it, with the
+  witnesses that cosigned that head.
+- **Head and Anchored by**: what ties the result to the real log. A signed
+  checkpoint (`anchor`), the live log (`live_log`, which also rules out a
+  later rollback or fork), or both. `NOT anchored` means "internally
+  consistent, but you have not seen the log commit to it."
+- **Verdict**: `PASS`, or `FAIL` naming the file and a stable check code such
+  as `root_old_untrusted`, `state_not_chained`, `zk_proof_invalid`, or
+  `anchor_witness_quorum`. `--report audit.json` writes the same report as
+  JSON for scripts.
+
+The full guide to commands, trust options, and every failure code is in
+[docs/cli.md](docs/cli.md). The proof and receipt file formats are specified
+in [docs/proof-format.md](docs/proof-format.md).
+
+## Limits
+
+- One proof covers about 1,280 committed leaves, or about 35 P-256-signed
+  policy entries. Longer histories are chains of proof files, which
+  `arbor audit` verifies one file at a time.
+- Proving 1 to 35 signed entries takes about 13 to 25 s, and proofs are about
+  85 KiB. Verifying takes well under a second. See
+  [docs/benchmarks.md](docs/benchmarks.md).
+- Batch size and the timestamp window are public.
+- The verifier key commits to the guest program. Publish its ID
+  (`arbor setup` prints it) so auditors check proofs against the right
+  program.
+
+## Repository layout
+
+```
+crates/
+  cli/         arbor: keys, policy, sign, prove, verify, audit, receipt
+  proof-file/  the versioned proof and receipt file formats (no Jolt dependency)
+  core/        no_std Merkle tree, append statement and witness, receipts
+  guest/       Jolt guest: proves an append and its policy check
+  policy/      no_std policy engine (signers, schema, time, ledger)
+  verify/      proof verification
+  log/         LogBackend and LogWriter traits
+  trillian/    Trillian backend
+  tiles/       C2SP tlog-tiles backend: checkpoints, witnesses, tiles
+  witness/     C2SP tlog-witness
+  server/      gRPC service and engine; store/ and metrics/ support it
+  bench/       benchmarks
+bin/
+  service/     arbor-service-bin (gRPC server)
+  witness/     arbor-witness (witness server)
+examples/      Rust examples (bank-ledger, audit-log, tessera-tiles, ...)
+etc/docker/    Dockerfile and docker-compose
+docs/          cli.md, proof-format.md, privacy.md, benchmarks.md
+```
 
 ## Development
 
-```bash
-just fmt        # format
-just lint       # clippy
-just check      # type-check
-just test       # run tests
-just ci         # all of the above
+```sh
+just ci          # fmt, clippy, check, test
+just dst         # deterministic simulation seed sweep
+scripts/quickstart.sh   # the quickstart end to end (needs the tessera service)
 ```
 
-## Testing
-
-```bash
-# Unit tests (no external deps)
-just test-core
-
-# All workspace tests
-just test
-```
+Contributor rules (TigerStyle, DST, observability) are in
+[AGENTS.md](AGENTS.md).
