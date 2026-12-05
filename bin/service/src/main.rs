@@ -70,7 +70,8 @@ struct Args {
     #[arg(long)]
     log_id: Option<i64>,
 
-    /// Create a new Trillian log tree on startup instead of using --log-id.
+    /// Create a new Trillian log tree on first start instead of using --log-id. Idempotent: a
+    /// store already bound to a tree reuses it, so restarts keep the same log.
     #[arg(long, default_value_t = false)]
     create_tree: bool,
 
@@ -165,10 +166,17 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     metrics::init();
 
     let args = Args::parse();
+    let store = SqliteStore::open(&args.store_path)
+        .map_err(|e| format!("failed to open store {}: {e}", args.store_path))?;
+    let bound_log = store.bound_log()?;
     let (backend, writer, log_identity) = match &args.tiles_url {
         Some(url) => connect_tiles(&args, url).await?,
-        None => connect_trillian(&args).await?,
+        None => connect_trillian(&args, bound_log.as_deref()).await?,
     };
+    store
+        .bind_log(&log_identity)
+        .map_err(|e| format!("refusing to start: {e}"))?;
+    info!(path = args.store_path, log = log_identity, "store ready");
 
     // Jolt prover and verifier (expensive one-time preprocessing).
     let (jolt_prover, verifier) = match &args.precompiled_elf {
@@ -222,13 +230,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     };
     info!(?config, "engine limits");
 
-    let store = SqliteStore::open(&args.store_path)
-        .map_err(|e| format!("failed to open store {}: {e}", args.store_path))?;
-    store
-        .bind_log(&log_identity)
-        .map_err(|e| format!("refusing to start: {e}"))?;
-    info!(path = args.store_path, log = log_identity, "store ready");
-
     let node = Arc::new(Node::new(
         backend,
         writer,
@@ -266,9 +267,33 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 /// A backend, its writer, and the log identity the store is bound to.
 type Connected = (Backend, Writer, String);
 
-async fn connect_trillian(args: &Args) -> Result<Connected, Box<dyn std::error::Error>> {
+/// `bound_log` is the log the store already belongs to. With --create-tree, a store bound to a
+/// Trillian tree reuses that tree (checking it still serves a signed root), so restarting with
+/// the same flags is idempotent; only a fresh store gets a new tree.
+async fn connect_trillian(
+    args: &Args,
+    bound_log: Option<&str>,
+) -> Result<Connected, Box<dyn std::error::Error>> {
+    let bound_tree = bound_log
+        .and_then(|identity| identity.strip_prefix("trillian:"))
+        .map(|id| id.parse::<i64>())
+        .transpose()
+        .map_err(|e| format!("store's bound Trillian tree ID: {e}"))?;
     let backend = match (args.create_tree, args.log_id) {
-        (true, _) => TrillianBackend::create_tree(&args.trillian_endpoint).await?,
+        (true, _) => match bound_tree {
+            Some(log_id) => {
+                let backend = TrillianBackend::connect(&args.trillian_endpoint, log_id).await?;
+                arbor_log::LogBackend::latest_root(&backend).await.map_err(|e| {
+                    format!(
+                        "refusing to start: the store belongs to Trillian tree {log_id}, which \
+                         this Trillian no longer serves ({e}); use a new --store-path for a new tree"
+                    )
+                })?;
+                info!(log_id, "--create-tree: reusing the store's tree");
+                backend
+            }
+            None => TrillianBackend::create_tree(&args.trillian_endpoint).await?,
+        },
         (false, Some(log_id)) => TrillianBackend::connect(&args.trillian_endpoint, log_id).await?,
         (false, None) => {
             return Err("one of --log-id, --create-tree, or --tiles-url must be specified".into())

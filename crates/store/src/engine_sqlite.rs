@@ -133,6 +133,17 @@ impl SqliteStore {
         })
     }
 
+    /// The identity of the log this store is bound to, or `None` for a fresh store.
+    pub fn bound_log(&self) -> Result<Option<String>, StoreError> {
+        self.read("bound_log", |conn| {
+            Ok(conn
+                .query_row("SELECT identity FROM log_binding WHERE id = 0", [], |row| {
+                    row.get(0)
+                })
+                .optional()?)
+        })
+    }
+
     /// Bind this store to the log named `identity` (such as `trillian:<tree id>` or
     /// `tlog-tiles:<verifier key>`), or check that it is already bound to it. A store's
     /// checkpoint and proofs describe one log; syncing them against another would stall or
@@ -809,6 +820,7 @@ mod tests {
         let bound = SqliteStore::open(schema.with_extension("bound")).unwrap();
         bound.bind_log("trillian:1").unwrap();
         bound.bind_log("trillian:1").unwrap();
+        assert_eq!(bound.bound_log().unwrap().as_deref(), Some("trillian:1"));
         let error = bound.bind_log("trillian:2").unwrap_err().to_string();
         assert!(error.contains("store belongs to log trillian:1"), "{error}");
 
