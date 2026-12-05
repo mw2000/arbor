@@ -70,12 +70,19 @@ See [`docs/privacy.md`](docs/privacy.md) for the threat model and [`docs/benchma
 Requires [Rust 1.99.1](rust-toolchain.toml), [Docker](https://docs.docker.com/get-docker/), and [just](https://github.com/casey/just).
 
 ```bash
-# Start the full stack (MySQL + Trillian + Arbor)
+# Start the full stack: Trillian + Arbor, Tessera + Arbor, and a witness
 docker compose -f etc/docker/docker-compose.examples.yml up -d
 
-# Run an example
+# Run an example (against Arbor on Trillian)
 just example bank-ledger
+
+# The same against Arbor on the Tessera tile log
+ARBOR_ENDPOINT=http://localhost:50052 cargo run --example software-supply-chain
 ```
+
+`arbor-service-bin --tiles-url URL --tiles-vkey VKEY` runs Arbor on any C2SP tlog-tiles log
+instead of Trillian; add `--tiles-add-url` to write with Tessera's `POST /add`, and
+`--witness-vkey` (repeatable) with `--witness-quorum` to require witness cosignatures.
 
 See [`examples/README.md`](examples/README.md) for all available examples.
 

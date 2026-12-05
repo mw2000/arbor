@@ -1,7 +1,9 @@
 # Full stack for running Arbor examples.
 #
-# Starts MySQL, Trillian (log server + signer), and the Arbor service.
-# Arbor is built from the Dockerfile in this directory.
+# Starts MySQL, Trillian (log server + signer), and the Arbor service on Trillian; a Tessera
+# POSIX tile log, a second Arbor service on it (`arbor-tiles`, gRPC on 50052), and a witness
+# that follows and cosigns the Tessera log in pull mode (`witness`, on 7380).
+# Arbor and the witness are built from the Dockerfile in this directory.
 #
 # Usage (from the repository root):
 #   docker compose -f etc/docker/docker-compose.examples.yml up -d
@@ -12,6 +14,10 @@
 #   cargo run --example software-supply-chain
 #   cargo run --example certificate-transparency
 #   cargo run --example tessera-tiles      # needs only the tessera service
+#   ARBOR_ENDPOINT=http://localhost:50052 cargo run --example software-supply-chain  # on Tessera
+#
+# The witness's cosigned checkpoint of the Tessera log:
+#   curl localhost:7380/$(printf %s example.com/log/testdata | sha256sum | cut -c1-64)/checkpoint
 #
 # Tear down:
 #   docker compose -f etc/docker/docker-compose.examples.yml down -v
@@ -89,6 +95,8 @@ services:
       retries: 30
 
   arbor:
+    # arbor-tiles and witness reuse this image.
+    image: arbor:local
     build:
       context: ../..
       dockerfile: etc/docker/Dockerfile
@@ -130,7 +138,78 @@ services:
       - --precompiled-elf
       - /opt/arbor/guest-elf
 
+  # Arbor on the Tessera tile log: syncs from /checkpoint and /tile/, writes with POST /add.
+  arbor-tiles:
+    image: arbor:local
+    ports:
+      - "50052:50051"
+      - "9092:9090"
+    volumes:
+      - arbor_tiles_data:/data
+    depends_on:
+      tessera:
+        condition: service_healthy
+    restart: on-failure
+    healthcheck:
+      test:
+        - CMD
+        - bash
+        - -c
+        - exec 3<>/dev/tcp/localhost/9090 && printf 'GET /healthz HTTP/1.0\r\n\r\n' >&3 && head -1 <&3 | grep -q ' 200 '
+      interval: 5s
+      timeout: 5s
+      retries: 60
+      start_period: 30s
+    command:
+      - --listen
+      - "[::]:50051"
+      - --tiles-url
+      - http://tessera:2025/
+      - --tiles-add-url
+      - http://tessera:2025/
+      - --tiles-vkey
+      - example.com/log/testdata+33d7b496+AeHTu4Q3hEIMHNqc6fASMsq3rKNx280NI+oO5xCFkkSx
+      - --store-path
+      - /data/arbor.db
+      - --http-listen
+      - "[::]:9090"
+      - --precompiled-elf
+      - /opt/arbor/guest-elf
+
+  # A tlog-witness following the Tessera log in pull mode. Creates its key on first start.
+  witness:
+    image: arbor:local
+    ports:
+      - "7380:7380"
+    volumes:
+      - witness_data:/data
+    depends_on:
+      tessera:
+        condition: service_healthy
+    restart: on-failure
+    entrypoint:
+      - bash
+      - -c
+      - |
+        mkdir -p /data/state
+        [ -f /data/witness.key ] || arbor-witness keygen /data/witness.key --name example.com/witness
+        exec arbor-witness serve --name example.com/witness --key /data/witness.key \
+          --store /data/state --listen '[::]:7380' --follow-interval-s 5 \
+          --log-vkey example.com/log/testdata+33d7b496+AeHTu4Q3hEIMHNqc6fASMsq3rKNx280NI+oO5xCFkkSx \
+          --follow example.com/log/testdata=http://tessera:2025/
+    healthcheck:
+      test:
+        - CMD
+        - bash
+        - -c
+        - exec 3<>/dev/tcp/localhost/7380 && printf 'GET /metrics HTTP/1.0\r\n\r\n' >&3 && head -1 <&3 | grep -q ' 200 '
+      interval: 5s
+      timeout: 5s
+      retries: 30
+
 volumes:
   tessera_data:
   mysql_data:
   arbor_data:
+  arbor_tiles_data:
+  witness_data:

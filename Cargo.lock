@@ -518,9 +518,11 @@ name = "arbor-service"
 version = "0.1.0"
 dependencies = [
  "arbor-guest",
+ "arbor-log",
  "arbor-metrics",
  "arbor-server",
  "arbor-store",
+ "arbor-tiles",
  "arbor-trillian",
  "arbor-verify",
  "axum",

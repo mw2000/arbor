@@ -9,10 +9,19 @@
 //!
 //! # Create a new Trillian log tree on startup:
 //! arbor-service-bin --trillian-endpoint http://localhost:8090 --create-tree
+//!
+//! # Follow a C2SP tile log (Tessera, Sunlight, Rekor v2) and write to it with Tessera's /add:
+//! arbor-service-bin --tiles-url http://localhost:2025/ --tiles-add-url http://localhost:2025/ \
+//!   --tiles-vkey 'example.com/log/testdata+33d7b496+AeHTu4Q3hEIMHNqc6fASMsq3rKNx280NI+oO5xCFkkSx'
 //! ```
+//!
+//! With `--tiles-url`, every checkpoint must carry the log's signature and, with
+//! `--witness-vkey`, cosignatures from `--witness-quorum` of the listed witnesses.
 //!
 //! `GET /healthz` on `--http-listen` returns 200 when the last sync succeeded recently and the
 //! log never contradicted verified history, else 503. `GET /metrics` serves Prometheus text.
+
+mod backend;
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -22,11 +31,16 @@ use arbor_server::node::Node;
 use arbor_server::proto::arbor_server::ArborServer;
 use arbor_server::{metrics, now_ms, run_worker, ArborService, Health, JoltProver};
 use arbor_store::SqliteStore;
+use arbor_tiles::{
+    CheckpointVerifier, EntryFormat, HttpFetcher, TesseraWriter, TileLog, VerifierKey,
+    WitnessPolicy,
+};
 use arbor_trillian::TrillianBackend;
 use arbor_verify::Verifier;
 use axum::extract::State;
 use axum::http::StatusCode;
 use axum::routing::get;
+use backend::{Backend, Writer};
 use clap::Parser;
 use tonic::transport::Server;
 use tracing::info;
@@ -56,6 +70,27 @@ struct Args {
     /// Create a new Trillian log tree on startup instead of using --log-id.
     #[arg(long, default_value_t = false)]
     create_tree: bool,
+
+    /// Follow a C2SP tlog-tiles log at this monitoring URL prefix instead of Trillian.
+    #[arg(long, requires = "tiles_vkey", conflicts_with_all = ["log_id", "create_tree"])]
+    tiles_url: Option<String>,
+
+    /// The tile log's Ed25519 note verifier key. Its key name is the log's origin.
+    #[arg(long)]
+    tiles_vkey: Option<String>,
+
+    /// Submit leaves with Tessera's `POST <url>/add`. Without it the tile log is read-only.
+    #[arg(long, requires = "tiles_url")]
+    tiles_add_url: Option<String>,
+
+    /// A witness cosigner vkey (Ed25519 or ML-DSA-44) whose cosignatures count toward
+    /// --witness-quorum. Repeatable.
+    #[arg(long = "witness-vkey", requires = "tiles_url")]
+    witness_vkeys: Vec<String>,
+
+    /// How many of the --witness-vkey witnesses must cosign each checkpoint. Default: all.
+    #[arg(long, requires = "tiles_url")]
+    witness_quorum: Option<usize>,
 
     /// Directory for caching the compiled Jolt guest binary.
     /// Used when --precompiled-elf is not set (local development).
@@ -94,16 +129,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     metrics::init();
 
     let args = Args::parse();
-    let backend = match (args.create_tree, args.log_id) {
-        (true, _) => TrillianBackend::create_tree(&args.trillian_endpoint).await?,
-        (false, Some(log_id)) => TrillianBackend::connect(&args.trillian_endpoint, log_id).await?,
-        (false, None) => return Err("either --log-id or --create-tree must be specified".into()),
+    let (backend, writer) = match &args.tiles_url {
+        Some(url) => connect_tiles(&args, url)?,
+        None => connect_trillian(&args).await?,
     };
-    info!(
-        log_id = backend.log_id(),
-        endpoint = args.trillian_endpoint,
-        "connected to Trillian"
-    );
 
     // Jolt prover and verifier (expensive one-time preprocessing).
     let (jolt_prover, verifier) = match &args.precompiled_elf {
@@ -126,8 +155,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     info!(path = args.store_path, "store ready");
 
     let node = Arc::new(Node::new(
-        backend.clone(),
         backend,
+        writer,
         store,
         JoltProver::new(jolt_prover),
     ));
@@ -154,6 +183,63 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .serve(addr)
         .await?;
     Ok(())
+}
+
+async fn connect_trillian(args: &Args) -> Result<(Backend, Writer), Box<dyn std::error::Error>> {
+    let backend = match (args.create_tree, args.log_id) {
+        (true, _) => TrillianBackend::create_tree(&args.trillian_endpoint).await?,
+        (false, Some(log_id)) => TrillianBackend::connect(&args.trillian_endpoint, log_id).await?,
+        (false, None) => {
+            return Err("one of --log-id, --create-tree, or --tiles-url must be specified".into())
+        }
+    };
+    info!(
+        log_id = backend.log_id(),
+        endpoint = args.trillian_endpoint,
+        "connected to Trillian"
+    );
+    Ok((
+        Backend::Trillian(backend.clone()),
+        Writer::Trillian(backend),
+    ))
+}
+
+fn connect_tiles(args: &Args, url: &str) -> Result<(Backend, Writer), Box<dyn std::error::Error>> {
+    let vkey = args
+        .tiles_vkey
+        .as_deref()
+        .expect("clap requires --tiles-vkey");
+    let log_key = VerifierKey::parse_vkey(vkey).map_err(|e| format!("--tiles-vkey: {e}"))?;
+    if log_key.is_cosigner() {
+        return Err("--tiles-vkey is a witness cosigner key, not a log key".into());
+    }
+    let mut witnesses = Vec::with_capacity(args.witness_vkeys.len());
+    for vkey in &args.witness_vkeys {
+        witnesses.push(VerifierKey::parse_vkey(vkey).map_err(|e| format!("--witness-vkey: {e}"))?);
+    }
+    let quorum = args.witness_quorum.unwrap_or(witnesses.len());
+    if quorum == 0 && !witnesses.is_empty() {
+        return Err("--witness-quorum 0 would ignore every --witness-vkey".into());
+    }
+    let policy =
+        WitnessPolicy::new(witnesses, quorum).map_err(|e| format!("witness policy: {e}"))?;
+    let origin = log_key.name.clone();
+    let verifier = CheckpointVerifier::new(&origin, vec![log_key], policy)
+        .map_err(|e| format!("checkpoint verifier: {e}"))?;
+    let log = TileLog::new(HttpFetcher::new(url)?, verifier, EntryFormat::TlogTiles);
+    let writer = match &args.tiles_add_url {
+        Some(add_url) => Writer::Tessera(TesseraWriter::new(add_url)?),
+        None => Writer::ReadOnly,
+    };
+    info!(
+        origin,
+        url,
+        add_url = args.tiles_add_url.as_deref().unwrap_or("(read-only)"),
+        witnesses = args.witness_vkeys.len(),
+        quorum,
+        "following tile log"
+    );
+    Ok((Backend::Tiles(std::sync::Arc::new(log)), writer))
 }
 
 async fn healthz(State(health): State<Arc<Health>>) -> (StatusCode, String) {

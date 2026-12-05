@@ -8,8 +8,10 @@ name = "arbor-service-bin"
 path = "src/main.rs"
 
 [dependencies]
+arbor-log = { path = "../../crates/log" }
 arbor-metrics = { path = "../../crates/metrics" }
 arbor-server = { path = "../../crates/server" }
+arbor-tiles = { path = "../../crates/tiles" }
 arbor-trillian = { path = "../../crates/trillian" }
 arbor-store = { path = "../../crates/store" }
 arbor-verify = { path = "../../crates/verify" }

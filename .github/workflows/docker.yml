@@ -11,6 +11,9 @@ on:
       - "rust-toolchain.toml"
       - "crates/guest/**"
       - "bin/service/**"
+      - "bin/witness/**"
+      - "crates/tiles/**"
+      - "crates/witness/**"
       - ".github/workflows/docker.yml"
   workflow_dispatch:
 
@@ -34,7 +37,7 @@ jobs:
         with:
           context: .
           file: etc/docker/Dockerfile
-          tags: docker-arbor:latest
+          tags: arbor:local
           load: true
           cache-from: type=gha
           cache-to: type=gha,mode=max
@@ -47,6 +50,20 @@ jobs:
       # bank-ledger and audit-log prove in process and need no server.
       - name: Run an example against the stack
         run: cargo run --example software-supply-chain
+      # The same flow on the Tessera tile log: submit with POST /add, sync from tiles, prove.
+      - name: Run an example against Arbor on Tessera
+        run: ARBOR_ENDPOINT=http://localhost:50052 cargo run --example software-supply-chain
+      - name: Check the witness cosigned the Tessera log
+        run: |
+          origin_hash=$(printf %s example.com/log/testdata | sha256sum | cut -c1-64)
+          for _ in $(seq 30); do
+            if curl -fsS "localhost:7380/$origin_hash/checkpoint" | tee /tmp/cosigned | grep -q '^— example.com/witness '; then
+              cat /tmp/cosigned
+              exit 0
+            fi
+            sleep 2
+          done
+          echo "no cosigned checkpoint"; exit 1
       - name: Stack logs
         if: failure()
         run: docker compose -f etc/docker/docker-compose.examples.yml logs --tail 100
