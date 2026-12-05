@@ -7,7 +7,8 @@
 //! rule_count  u8       at most 4
 //! rules       rule_count x { kind: u8, body }, kinds strictly increasing
 //!
-//! kind 1, signer:  scheme u8 (1 = Ed25519), key_count u16, keys [32] x key_count (strictly increasing)
+//! kind 1, signer:  key_count u16, keys x { scheme u8, key }, key IDs strictly increasing
+//!                  scheme 1 = Ed25519 (key 32 bytes), scheme 2 = ECDSA P-256 (key 64 bytes, x || y)
 //! kind 2, schema:  max_entry_bytes u32, allow_unknown bool, field_count u8,
 //!                  fields x { tag u16, required bool, kind u8, min_len u16, max_len u16 } (tags strictly increasing)
 //! kind 3, time:    strict bool
@@ -39,19 +40,44 @@ const KIND_LEDGER: u8 = 4;
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct PolicyId(pub Hash);
 
-/// Signature schemes the signer rule accepts.
+const P256_KEY_ID_DOMAIN: &[u8] = b"arbor/p256-key/v1";
+
+/// An allowlisted public key.
+///
+/// Entries name their signer by a 32-byte key ID: the public key itself for
+/// Ed25519, and `SHA-256("arbor/p256-key/v1" || x || y)` for P-256, whose
+/// keys do not fit 32 bytes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum SignatureScheme {
+pub enum SignerKey {
     /// Ed25519 with strict verification (canonical `s`, no small-order keys or `R`).
-    Ed25519,
+    Ed25519([u8; 32]),
+    /// ECDSA P-256 over SHA-256 with low `s`; the key is `x || y`, big-endian.
+    P256([u8; 64]),
+}
+
+impl SignerKey {
+    /// The ID entries carry in their signer field.
+    pub fn id(&self) -> [u8; 32] {
+        match self {
+            SignerKey::Ed25519(key) => *key,
+            SignerKey::P256(key) => sha256(&[P256_KEY_ID_DOMAIN, key]),
+        }
+    }
 }
 
 /// Every entry is signed by a key in `keys`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SignerRule {
-    pub scheme: SignatureScheme,
-    /// Allowed public keys, strictly increasing.
-    pub keys: Vec<[u8; 32]>,
+    /// Allowed keys, strictly increasing by [`SignerKey::id`].
+    pub keys: Vec<SignerKey>,
+}
+
+impl SignerRule {
+    /// Builds a rule from keys in any order. Duplicates fail validation later.
+    pub fn new(mut keys: Vec<SignerKey>) -> Self {
+        keys.sort_by_key(SignerKey::id);
+        Self { keys }
+    }
 }
 
 /// How a field's bytes must look, beyond their length.
@@ -198,7 +224,7 @@ impl Policy {
     /// Checks limits and orderings that make the encoding canonical.
     pub fn validate(&self) -> Result<(), DecodeError> {
         if let Some(rule) = &self.signer {
-            check_list(&rule.keys, SIGNER_KEYS_MAX, |key| *key)?;
+            check_list(&rule.keys, SIGNER_KEYS_MAX, SignerKey::id)?;
             if rule.keys.is_empty() {
                 return Err(DecodeError::Invalid);
             }
@@ -233,33 +259,41 @@ fn check_list<T, K: Ord>(items: &[T], max: u32, key: impl Fn(&T) -> K) -> Result
     Ok(())
 }
 
+const SCHEME_ED25519: u8 = 1;
+const SCHEME_P256: u8 = 2;
+
 fn encode_signer(out: &mut Vec<u8>, rule: &SignerRule) {
-    match rule.scheme {
-        SignatureScheme::Ed25519 => put_u8(out, 1),
-    }
-    put_u16(
-        out,
-        u16::try_from(rule.keys.len()).expect("bounded by SIGNER_KEYS_MAX"),
-    );
+    let key_count = u16::try_from(rule.keys.len()).expect("bounded by SIGNER_KEYS_MAX");
+    put_u16(out, key_count);
     for key in &rule.keys {
-        out.extend_from_slice(key);
+        match key {
+            SignerKey::Ed25519(bytes) => {
+                put_u8(out, SCHEME_ED25519);
+                out.extend_from_slice(bytes);
+            }
+            SignerKey::P256(bytes) => {
+                put_u8(out, SCHEME_P256);
+                out.extend_from_slice(bytes);
+            }
+        }
     }
 }
 
 fn decode_signer(reader: &mut Reader<'_>) -> Result<SignerRule, DecodeError> {
-    let scheme = match reader.u8()? {
-        1 => SignatureScheme::Ed25519,
-        _ => return Err(DecodeError::BadTag),
-    };
     let key_count = u32::from(reader.u16()?);
     if key_count > SIGNER_KEYS_MAX {
         return Err(DecodeError::TooLarge);
     }
     let mut keys = Vec::with_capacity(key_count as usize);
     for _ in 0..key_count {
-        keys.push(reader.array::<32>()?);
+        let key = match reader.u8()? {
+            SCHEME_ED25519 => SignerKey::Ed25519(reader.array()?),
+            SCHEME_P256 => SignerKey::P256(reader.array()?),
+            _ => return Err(DecodeError::BadTag),
+        };
+        keys.push(key);
     }
-    Ok(SignerRule { scheme, keys })
+    Ok(SignerRule { keys })
 }
 
 fn encode_schema(out: &mut Vec<u8>, rule: &SchemaRule) {
@@ -331,10 +365,10 @@ mod tests {
 
     pub(crate) fn full_policy() -> Policy {
         Policy {
-            signer: Some(SignerRule {
-                scheme: SignatureScheme::Ed25519,
-                keys: vec![[1; 32], [2; 32]],
-            }),
+            signer: Some(SignerRule::new(vec![
+                SignerKey::Ed25519([1; 32]),
+                SignerKey::P256([2; 64]),
+            ])),
             schema: Some(SchemaRule {
                 max_entry_bytes: 1024,
                 allow_unknown: false,
@@ -379,7 +413,14 @@ mod tests {
         let base = full_policy();
         let mut variants = vec![];
         let mut p = base.clone();
-        p.signer.as_mut().unwrap().keys[1] = [3; 32];
+        p.signer.as_mut().unwrap().keys[0] = SignerKey::Ed25519([3; 32]);
+        variants.push(p);
+        // Same key bytes, different scheme.
+        let mut p = base.clone();
+        p.signer = Some(SignerRule::new(vec![SignerKey::Ed25519([2; 32])]));
+        let mut q = base.clone();
+        q.signer = Some(SignerRule::new(vec![SignerKey::P256([2; 64])]));
+        assert_ne!(p.id(), q.id());
         variants.push(p);
         let mut p = base.clone();
         p.schema.as_mut().unwrap().fields[0].max_len = 33;
@@ -412,6 +453,10 @@ mod tests {
         // Unsorted allowlist.
         let mut p = full_policy();
         p.signer.as_mut().unwrap().keys.reverse();
+        assert_eq!(p.validate(), Err(DecodeError::NotCanonical));
+        // The same key twice.
+        let mut p = full_policy();
+        p.signer = Some(SignerRule::new(vec![SignerKey::P256([2; 64]); 2]));
         assert_eq!(p.validate(), Err(DecodeError::NotCanonical));
         // Duplicate issuer.
         let mut p = full_policy();

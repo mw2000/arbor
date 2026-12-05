@@ -420,6 +420,7 @@ version = "0.1.0"
 dependencies = [
  "arbor-core",
  "arbor-policy",
+ "jolt-inlines-p256",
  "jolt-sdk",
  "serde",
 ]
@@ -437,9 +438,27 @@ name = "arbor-policy"
 version = "0.1.0"
 dependencies = [
  "ed25519-dalek",
+ "jolt-inlines-p256",
  "jolt-inlines-sha2",
+ "p256",
  "serde",
  "sha2",
+]
+
+[[package]]
+name = "arbor-policy-guest"
+version = "0.1.0"
+dependencies = [
+ "arbor-core",
+ "arbor-policy",
+ "ed25519-dalek",
+ "jolt-inlines-p256",
+ "jolt-inlines-sha2",
+ "jolt-sdk",
+ "p256",
+ "serde",
+ "tracing",
+ "tracing-subscriber",
 ]
 
 [[package]]
@@ -630,6 +649,16 @@ dependencies = [
  "educe",
  "fnv",
  "hashbrown 0.15.5",
+]
+
+[[package]]
+name = "ark-secp256r1"
+version = "0.5.0"
+source = "git+https://github.com/a16z/arkworks-algebra?branch=dev%2Ftwist-shout#b8f0f5129501c42c8a934f4832746d335c8f8ca1"
+dependencies = [
+ "ark-ec",
+ "ark-ff",
+ "ark-std",
 ]
 
 [[package]]
@@ -1482,7 +1511,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "39cab71617ae0d63f51a36d69f866391735b51691dbda63cf6f96d042b63efeb"
 dependencies = [
  "libc",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -2064,7 +2093,7 @@ checksum = "3640c1c38b8e4e43584d8df18be5fc6b0aa314ce6ebf51b53313d4306cca8e46"
 dependencies = [
  "hermit-abi",
  "libc",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -2292,6 +2321,19 @@ dependencies = [
  "thiserror",
  "tracer",
  "tracing",
+]
+
+[[package]]
+name = "jolt-inlines-p256"
+version = "0.1.0"
+source = "git+https://github.com/a16z/jolt?rev=00df7b6712cb5a79ecbdb4fb4c52ae9f4b050b8d#00df7b6712cb5a79ecbdb4fb4c52ae9f4b050b8d"
+dependencies = [
+ "ark-ec",
+ "ark-ff",
+ "ark-secp256r1",
+ "jolt-inlines-sdk",
+ "num-bigint",
+ "serde",
 ]
 
 [[package]]
@@ -3166,7 +3208,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "be769465445e8c1474e9c5dac2018218498557af32d9ed057325ec9a41ae81bf"
 dependencies = [
  "heck",
- "itertools 0.13.0",
+ "itertools 0.10.5",
  "log",
  "multimap",
  "once_cell",
@@ -3186,7 +3228,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "8a56d757972c98b346a9b766e3f02746cde6dd1cd1d1d563472929fdd74bec4d"
 dependencies = [
  "anyhow",
- "itertools 0.13.0",
+ "itertools 0.10.5",
  "proc-macro2",
  "quote",
  "syn 2.0.117",
@@ -3254,7 +3296,7 @@ dependencies = [
  "once_cell",
  "socket2 0.6.3",
  "tracing",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -3527,7 +3569,7 @@ dependencies = [
  "errno",
  "libc",
  "linux-raw-sys",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -3923,7 +3965,7 @@ dependencies = [
  "getrandom 0.4.2",
  "once_cell",
  "rustix",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -4548,7 +4590,7 @@ version = "0.1.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c2a7b1c03c876122aa43f3020e6c3c3ee5c05081c9a00739faf7503aeba10d22"
 dependencies = [
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]

@@ -39,8 +39,7 @@ pub use codec::DecodeError;
 pub use entry::{Entry, EntryBuilder, Field};
 pub use hash::{sha256, Hash};
 pub use policy::{
-    FieldKind, FieldRule, LedgerRule, Policy, PolicyId, SchemaRule, SignatureScheme, SignerRule,
-    TimeRule,
+    FieldKind, FieldRule, LedgerRule, Policy, PolicyId, SchemaRule, SignerKey, SignerRule, TimeRule,
 };
 pub use rules::Violation;
 pub use state::{Salt, State, StateCommitment};

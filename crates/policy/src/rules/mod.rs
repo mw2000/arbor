@@ -4,6 +4,7 @@
 //! [`crate::check_batch`]. They are public so benchmarks can time each one.
 
 pub mod ledger;
+pub mod p256;
 pub mod schema;
 pub mod signer;
 pub mod time;

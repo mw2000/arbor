@@ -18,6 +18,9 @@
 //! witness the statement's `policy` is `None`.
 
 extern crate alloc;
+// Registers the P-256 inlines on hosts; see Cargo.toml.
+#[cfg(not(any(target_arch = "riscv32", target_arch = "riscv64")))]
+extern crate jolt_inlines_p256;
 
 pub use arbor_core::{
     apply_append, AppendProof, AppendStatement, AppendWitness, PolicyStatement, PolicyWitness,

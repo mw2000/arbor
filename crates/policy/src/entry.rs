@@ -5,7 +5,7 @@
 //! ```text
 //! magic        8 bytes   "arbor/e1"
 //! timestamp    u64       seconds (or any unit the policy's window uses)
-//! signer       32 bytes  public key of the signing scheme
+//! signer       32 bytes  key ID: the Ed25519 public key, or a hash of a P-256 key
 //! field_count  u8        at most ENTRY_FIELDS_MAX
 //! fields       field_count x { tag: u16, len: u16, value: [u8; len] }, tags strictly increasing
 //! signature    64 bytes  over every byte before it, magic included
@@ -23,7 +23,7 @@ use crate::{ENTRY_BYTES_MAX, ENTRY_FIELDS_MAX};
 
 /// First bytes of every entry envelope, and the signature domain separator.
 pub const ENTRY_MAGIC: [u8; 8] = *b"arbor/e1";
-/// Bytes of a signer public key (Ed25519).
+/// Bytes of a signer key ID. See `SignerKey::id`.
 pub const SIGNER_BYTES: usize = 32;
 /// Bytes of a signature.
 pub const SIGNATURE_BYTES: usize = 64;

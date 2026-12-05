@@ -5,7 +5,7 @@
 use arbor_policy::rules::ledger::{encode_postings, Posting, Side};
 use arbor_policy::{
     check_batch, EntryBuilder, FieldKind, FieldRule, LedgerRule, Policy, Rejection, SchemaRule,
-    SignatureScheme, SignerRule, State, TimeRule, Violation, Window,
+    SignerKey, SignerRule, State, TimeRule, Violation, Window,
 };
 use ed25519_dalek::{Signer, SigningKey};
 
@@ -27,12 +27,7 @@ fn sign(key: &SigningKey, builder: &EntryBuilder) -> Vec<u8> {
 }
 
 fn allowlist(keys: &[&SigningKey]) -> SignerRule {
-    let mut keys: Vec<[u8; 32]> = keys.iter().map(|k| public(k)).collect();
-    keys.sort();
-    SignerRule {
-        scheme: SignatureScheme::Ed25519,
-        keys,
-    }
+    SignerRule::new(keys.iter().map(|k| SignerKey::Ed25519(public(k))).collect())
 }
 
 fn schema() -> SchemaRule {
@@ -193,12 +188,7 @@ fn signer_rejects_weak_key_universal_forgery() {
     // every message, so a careless operator allowlisting it would let anyone sign.
     let mut identity = [0u8; 32];
     identity[0] = 1;
-    let policy = only(|p| {
-        p.signer = Some(SignerRule {
-            scheme: SignatureScheme::Ed25519,
-            keys: vec![identity],
-        })
-    });
+    let policy = only(|p| p.signer = Some(SignerRule::new(vec![SignerKey::Ed25519(identity)])));
     let builder = EntryBuilder::new(1).field(TAG_MEMO, b"anything".to_vec());
     let forged = builder.build(&identity, |_| {
         let mut signature = [0u8; 64];
@@ -219,6 +209,139 @@ fn signer_rejects_weak_key_universal_forgery() {
     assert_eq!(
         run(&policy, State::default(), Window::ANY, &[forged]).unwrap_err(),
         Violation::SignatureInvalid
+    );
+}
+
+// ---------------------------------------------------------------- signer, P-256
+
+fn p256_key(seed: u8) -> p256::ecdsa::SigningKey {
+    let mut secret = [0u8; 32];
+    secret[31] = seed;
+    secret[0] = 0x11;
+    p256::ecdsa::SigningKey::from_bytes(&secret.into()).unwrap()
+}
+
+fn p256_public(key: &p256::ecdsa::SigningKey) -> SignerKey {
+    let point = key.verifying_key().to_encoded_point(false);
+    let mut xy = [0u8; 64];
+    xy.copy_from_slice(&point.as_bytes()[1..]);
+    SignerKey::P256(xy)
+}
+
+/// Signs like a KMS would (RFC 6979, SHA-256), then normalizes `s` as operators must.
+fn p256_sign(key: &p256::ecdsa::SigningKey, builder: &EntryBuilder) -> Vec<u8> {
+    use p256::ecdsa::signature::Signer as _;
+    builder.build(&p256_public(key).id(), |message| {
+        let signature: p256::ecdsa::Signature = key.sign(message);
+        p256_rule::normalize_s(&signature.to_bytes().into())
+    })
+}
+
+use arbor_policy::rules::p256 as p256_rule;
+
+#[test]
+fn p256_signer_accepts_kms_style_signatures_in_mixed_allowlist() {
+    let (hsm, laptop) = (p256_key(1), key(9));
+    let policy = only(|p| {
+        p.signer = Some(SignerRule::new(vec![
+            p256_public(&hsm),
+            SignerKey::Ed25519(public(&laptop)),
+        ]))
+    });
+    let entries: Vec<Vec<u8>> = (0..8u64)
+        .map(|t| {
+            let builder = EntryBuilder::new(t).field(TAG_MEMO, format!("e{t}").into_bytes());
+            if t % 2 == 0 {
+                p256_sign(&hsm, &builder)
+            } else {
+                sign(&laptop, &builder)
+            }
+        })
+        .collect();
+    assert!(run(&policy, State::default(), Window::ANY, &entries).is_ok());
+}
+
+#[test]
+fn p256_signer_rejects_forgeries_and_high_s() {
+    // Catches: accepting both (r, s) and (r, n - s); checking the key ID but
+    // verifying under another key; skipping the hash of the full message.
+    let (hsm, other) = (p256_key(1), p256_key(2));
+    let policy = only(|p| {
+        p.signer = Some(SignerRule::new(vec![
+            p256_public(&hsm),
+            p256_public(&other),
+        ]))
+    });
+    let builder = EntryBuilder::new(3).field(TAG_MEMO, b"wire $1M".to_vec());
+    let good = p256_sign(&hsm, &builder);
+    let signature_start = good.len() - 64;
+    assert!(run(
+        &policy,
+        State::default(),
+        Window::ANY,
+        std::slice::from_ref(&good)
+    )
+    .is_ok());
+
+    let mut high_s = good.clone();
+    let signature: [u8; 64] = good[signature_start..].try_into().unwrap();
+    high_s[signature_start..].copy_from_slice(&p256_rule::negate_s(&signature));
+    let mut flipped_body = good.clone();
+    flipped_body[signature_start - 1] ^= 1;
+    let mut flipped_r = good.clone();
+    flipped_r[signature_start + 31] ^= 1;
+    // The HSM's signature presented under the other allowlisted key's ID.
+    let mut swapped = builder.message(&p256_public(&other).id());
+    swapped.extend_from_slice(&good[signature_start..]);
+    let zero_r = {
+        let mut e = good.clone();
+        e[signature_start..signature_start + 32].fill(0);
+        e
+    };
+    let zero_s = {
+        let mut e = good.clone();
+        e[signature_start + 32..].fill(0);
+        e
+    };
+
+    for forged in [high_s, flipped_body, flipped_r, swapped, zero_r, zero_s] {
+        assert_eq!(
+            run(&policy, State::default(), Window::ANY, &[forged]).unwrap_err(),
+            Violation::SignatureInvalid
+        );
+    }
+}
+
+#[test]
+fn p256_key_id_is_not_a_key() {
+    // Catches: treating an entry's 32-byte signer field as an Ed25519 key when
+    // it is a P-256 key ID. An attacker who knows the ID (it is a public hash)
+    // must not be able to sign under it with Ed25519.
+    let hsm = p256_key(1);
+    let policy = only(|p| p.signer = Some(SignerRule::new(vec![p256_public(&hsm)])));
+    let attacker = key(4);
+    let builder = EntryBuilder::new(1).field(TAG_MEMO, b"x".to_vec());
+    let forged = builder.build(&p256_public(&hsm).id(), |message| {
+        attacker.sign(message).to_bytes()
+    });
+    assert_eq!(
+        run(&policy, State::default(), Window::ANY, &[forged]).unwrap_err(),
+        Violation::SignatureInvalid
+    );
+}
+
+#[test]
+fn p256_off_curve_key_is_reported() {
+    // A key not on the curve can never verify; flag the policy error clearly.
+    let mut bad = [0u8; 64];
+    bad[31] = 1;
+    bad[63] = 1;
+    let bad = SignerKey::P256(bad);
+    let policy = only(|p| p.signer = Some(SignerRule::new(vec![bad])));
+    let entry = EntryBuilder::new(1).build(&bad.id(), |_| [1; 64]);
+    assert_eq!(
+        run(&policy, State::default(), Window::ANY, &[entry]).unwrap_err(),
+        Violation::SignerKeyInvalid
     );
 }
 
