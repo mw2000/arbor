@@ -105,9 +105,6 @@ pub struct Health {
     /// Fail when a signed manifest stays open longer than this: its signer likely died mid-batch
     /// and the head will never be fully signed. `None` never fails on it.
     manifest_open_max_ms: Option<u64>,
-    /// The open manifest's first log index, and when this process first saw it pending. In
-    /// memory, so the age restarts from 0 when the service restarts.
-    manifest_open: std::sync::Mutex<Option<(u64, u64)>>,
     manifest_age_ms: AtomicU64,
     last_sync_ok_ms: AtomicU64,
     log_misbehaved: AtomicBool,
@@ -127,25 +124,12 @@ impl Health {
     }
 
     /// Record the checkpoint's open manifest (policed logs) and return how long its oldest
-    /// entry has been pending.
+    /// entry has been pending. The open time is durable (stored with the checkpoint), so the
+    /// age survives restarts.
     pub fn observe_manifest(&self, manifest: Option<OpenManifest>, now_ms: u64) -> u64 {
-        let mut open = self.manifest_open.lock().expect("health lock");
-        let pending = manifest.filter(|manifest| manifest.entries_pending > 0);
-        let age_ms = match (pending, *open) {
-            (None, _) => {
-                *open = None;
-                0
-            }
-            // The same manifest is still open, perhaps with more entries.
-            (Some(manifest), Some((first, since_ms))) if first == manifest.first_log_index => {
-                now_ms.saturating_sub(since_ms)
-            }
-            // A new manifest opened (or this process just started).
-            (Some(manifest), _) => {
-                *open = Some((manifest.first_log_index, now_ms));
-                0
-            }
-        };
+        let age_ms = manifest
+            .and_then(|manifest| manifest.opened_ms)
+            .map_or(0, |opened_ms| now_ms.saturating_sub(opened_ms));
         if let Some(manifest) = manifest {
             self.entries_pending_plus_one
                 .store(u64::from(manifest.entries_pending) + 1, Ordering::Relaxed);
@@ -734,23 +718,22 @@ where
 mod tests {
     use super::*;
 
-    fn open(entries_pending: u32, first_log_index: u64) -> Option<OpenManifest> {
+    fn open(entries_pending: u32, opened_ms: Option<u64>) -> Option<OpenManifest> {
         Some(OpenManifest {
             entries_pending,
-            first_log_index,
+            opened_ms,
         })
     }
 
     #[test]
     fn a_manifest_open_past_the_limit_degrades_health() {
         let health = Health::new(Some(60_000));
-        health.last_sync_ok_ms.store(1, Ordering::Relaxed);
-        assert_eq!(health.observe_manifest(open(2, 10), 1), 0);
-        // More entries join the same manifest: its age keeps counting from the first.
-        assert_eq!(health.observe_manifest(open(5, 10), 50_001), 50_000);
+        assert_eq!(health.observe_manifest(open(2, Some(1)), 50_001), 50_000);
         health.last_sync_ok_ms.store(50_001, Ordering::Relaxed);
         assert!(health.check(50_001).is_ok());
-        assert_eq!(health.observe_manifest(open(5, 10), 60_002), 60_001);
+        // A fresh process (as after a crash) sees the same durable open time.
+        let health = Health::new(Some(60_000));
+        assert_eq!(health.observe_manifest(open(5, Some(1)), 60_002), 60_001);
         health.last_sync_ok_ms.store(60_002, Ordering::Relaxed);
         let error = health.check(60_002).unwrap_err();
         assert!(
@@ -760,18 +743,14 @@ mod tests {
         assert!(health
             .details()
             .contains("policy_pending_oldest_seconds 60\n"));
-
-        // It closed and a new one opened at a later index: the clock restarts.
-        assert_eq!(health.observe_manifest(open(1, 15), 70_000), 0);
-        health.last_sync_ok_ms.store(70_000, Ordering::Relaxed);
-        assert!(health.check(70_000).is_ok());
         // Fully signed: nothing pending, no age.
-        assert_eq!(health.observe_manifest(open(0, 16), 200_000), 0);
+        assert_eq!(health.observe_manifest(open(0, None), 200_000), 0);
+        health.last_sync_ok_ms.store(200_000, Ordering::Relaxed);
+        assert!(health.check(200_000).is_ok());
 
         // Without the flag, age never fails the check.
         let health = Health::new(None);
-        health.observe_manifest(open(1, 0), 0);
-        health.observe_manifest(open(1, 0), 10_000_000);
+        health.observe_manifest(open(1, Some(0)), 10_000_000);
         health.last_sync_ok_ms.store(10_000_000, Ordering::Relaxed);
         assert!(health.check(10_000_000).is_ok());
     }

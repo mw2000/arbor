@@ -44,8 +44,8 @@ use arbor_log::{LogBackend, LogError, LogWriter, LEAF_BYTES_MAX, LEAVES_PER_FETC
 use arbor_policy::{Checker, Policy, Salt, State, Window};
 use arbor_store::engine::SUBMISSION_LEAVES_MAX;
 use arbor_store::{
-    Checkpoint, LeafMatch, PolicyCursor, ProofJob, ProofJobState, Store, StoreError, Submission,
-    SubmissionState, SyncCommit,
+    Checkpoint, LeafMatch, ManifestOpen, PolicyCursor, ProofJob, ProofJobState, Store, StoreError,
+    Submission, SubmissionState, SyncCommit,
 };
 use tracing::{debug, debug_span, error, info, instrument, warn, Instrument};
 
@@ -136,11 +136,12 @@ struct PolicyStep {
 }
 
 /// The manifest a policed checkpoint ends inside: its covered entries so far are the last
-/// `entries_pending` leaves, from `first_log_index`.
+/// `entries_pending` leaves.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct OpenManifest {
     pub entries_pending: u32,
-    pub first_log_index: u64,
+    /// When the manifest's first entry was admitted; `None` when nothing is pending.
+    pub opened_ms: Option<u64>,
 }
 
 /// Generates the append proof for a witness.
@@ -298,9 +299,12 @@ impl<L: LogBackend, W: LogWriter, S: Store, P: Prover> Node<L, W, S, P> {
             return Ok(None);
         };
         assert!(u64::from(entries_pending) <= checkpoint.tree_size);
+        let opened = checkpoint.policy.as_ref().and_then(|c| c.manifest_open);
+        // An open time is recorded only while entries are pending.
+        assert!(opened.is_none() || entries_pending > 0);
         Ok(Some(OpenManifest {
             entries_pending,
-            first_log_index: checkpoint.tree_size - u64::from(entries_pending),
+            opened_ms: opened.map(|open| open.opened_ms),
         }))
     }
 
@@ -552,13 +556,17 @@ impl<L: LogBackend, W: LogWriter, S: Store, P: Prover> Node<L, W, S, P> {
             self.halt(incident.clone());
             return Ok(SyncOutcome::Halted(incident));
         }
+        let mut cursor_after = policy_step.cursor_after;
+        if let Some(cursor) = cursor_after.as_mut() {
+            cursor.manifest_open = self.manifest_open(&checkpoint, cursor, size_new, &owners)?;
+        }
         let commit = SyncCommit {
             checkpoint_size_old: local_size,
             checkpoint: Checkpoint {
                 tree_size: size_new,
                 root: root_new,
                 frontier: compact.frontier().to_vec(),
-                policy: policy_step.cursor_after,
+                policy: cursor_after,
             },
             proof_job: ProofJob {
                 id: 0,
@@ -651,6 +659,8 @@ impl<L: LogBackend, W: LogWriter, S: Store, P: Prover> Node<L, W, S, P> {
                         commitment: after.state.commit(&after.salt).0,
                         state: after.state.encode(),
                         salt: after.salt,
+                        // Set by `Node::manifest_open` once the job's leaves are known.
+                        manifest_open: None,
                     }),
                     rejection: None,
                 }
@@ -663,6 +673,44 @@ impl<L: LogBackend, W: LogWriter, S: Store, P: Prover> Node<L, W, S, P> {
             },
             Err(PlanError::ChunkSize) => unreachable!("a job has 1..=PROOF_JOB_LEAVES_MAX leaves"),
         }
+    }
+
+    /// The manifest `cursor_after`'s state ends inside: the same one as at the checkpoint (keep
+    /// its open time), or one whose first pending entry is among this job's leaves (`owners`,
+    /// from `checkpoint.tree_size`), opened when that entry's submission was admitted.
+    fn manifest_open(
+        &self,
+        checkpoint: &Checkpoint,
+        cursor_after: &PolicyCursor,
+        size_new: u64,
+        owners: &[Option<(u64, u32)>],
+    ) -> Result<Option<ManifestOpen>, NodeError> {
+        let pending = State::decode(&cursor_after.state)
+            .expect("planned state decodes")
+            .entries_pending();
+        if pending == 0 {
+            return Ok(None);
+        }
+        assert!(u64::from(pending) <= size_new);
+        let first_log_index = size_new - u64::from(pending);
+        let before = checkpoint.policy.as_ref().and_then(|c| c.manifest_open);
+        if let Some(open) = before.filter(|open| open.first_log_index == first_log_index) {
+            return Ok(Some(open));
+        }
+        // A store written before open times were recorded: count from this job's first leaf.
+        let offset = first_log_index.saturating_sub(checkpoint.tree_size) as usize;
+        let (submission_index, _) = owners[offset].expect("a policed job is all ours");
+        let opened_ms = self
+            .store
+            .submissions_open()?
+            .iter()
+            .find(|submission| submission.index == submission_index)
+            .expect("a leaf matched this step belongs to an open submission")
+            .created_ms;
+        Ok(Some(ManifestOpen {
+            first_log_index,
+            opened_ms,
+        }))
     }
 
     fn mismatch(&self, mismatch: Mismatch) -> SyncOutcome {

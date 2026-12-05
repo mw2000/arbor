@@ -19,17 +19,20 @@ use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll, Waker};
 
 use arbor_chain::{check_links, ChainHead, ChainRules, PolicyRequirement};
-use arbor_core::{AppendProof, AppendWitness, LeafMode};
+use arbor_core::{commit_entry, AppendProof, AppendWitness, LeafMode, Nonce};
 use arbor_log::LogError;
 use arbor_policy::rules::ledger::{encode_postings, Posting, Side};
 use arbor_policy::{
-    EntryBuilder, LedgerRule, Policy, SignerKey, SignerRule, State, TimeRule, Window,
+    build_manifest, EntryBuilder, LedgerRule, ManifestRule, Policy, SignerKey, SignerRule, State,
+    TimeRule, Window,
 };
 use arbor_server::node::{
     Incident, Node, NodeConfig, NodeError, PolicyConfig, ProveOutcome, Prover, SyncOutcome,
     REQUEUE_INTERVAL_MS,
 };
-use arbor_store::{Checkpoint, MemoryStore, ProofJobState, Submission, SubmissionState};
+use arbor_store::{
+    Checkpoint, ManifestOpen, MemoryStore, ProofJobState, Submission, SubmissionState,
+};
 use ed25519_dalek::{Signer, SigningKey};
 
 use crate::log::{LogFaults, SimLog, View};
@@ -147,6 +150,8 @@ pub struct Summary {
     pub incident: Option<&'static str>,
     pub tree_size: u64,
     pub proofs: u64,
+    /// Checkpoints seen ending inside a signed manifest.
+    pub manifests_open_seen: u64,
 }
 
 impl std::fmt::Display for Summary {
@@ -154,7 +159,8 @@ impl std::fmt::Display for Summary {
         write!(
             f,
             "seed {} {}: {} steps, {} submitted, {} rejected, {} crashes ({} refused prover starts), {} store faults, \
-             {} log faults, {} mismatches detected, incident {:?}, tree {}, {} proofs",
+             {} log faults, {} mismatches detected, incident {:?}, tree {}, {} proofs, \
+             {} checks inside an open manifest",
             self.seed,
             if self.policed { "policed" } else { "open" },
             self.steps,
@@ -168,6 +174,7 @@ impl std::fmt::Display for Summary {
             self.incident,
             self.tree_size,
             self.proofs,
+            self.manifests_open_seen,
         )
     }
 }
@@ -227,11 +234,38 @@ enum Told {
     Unknown,
 }
 
-/// The policed workload: signed ledger transfers.
+/// Most entries one simulated manifest covers.
+const MANIFEST_ENTRIES_MAX: u64 = 6;
+
+fn postings(from: u64, to: u64, amount: u64) -> Vec<u8> {
+    let posting = |account, side| Posting {
+        account,
+        side,
+        amount,
+    };
+    encode_postings(&[posting(from, Side::Debit), posting(to, Side::Credit)])
+}
+
+/// The policed workload: signed ledger transfers and signed manifests.
 struct Ledger {
     key: SigningKey,
     policy: Policy,
     timestamp: u64,
+    /// Sequence number of the last admitted manifest.
+    manifest_seq: u64,
+    /// Covered entries of the admitted, open manifest not yet admitted, with their nonces.
+    covered: Vec<(Vec<u8>, Nonce)>,
+}
+
+/// One policed submission, and what admitting it changes in the workload.
+struct Batch {
+    entries: Vec<Vec<u8>>,
+    nonces: Vec<Nonce>,
+    /// Admitting this opens a manifest whose covered entries this batch does not hold.
+    covered_rest: Vec<(Vec<u8>, Nonce)>,
+    /// Covered entries of the open manifest this batch admits.
+    covered_taken: usize,
+    opens_manifest: bool,
 }
 
 impl Ledger {
@@ -247,12 +281,87 @@ impl Ledger {
                 postings_tag: TAG_POSTINGS,
                 issuers: vec![ISSUER],
             }),
-            manifest: None,
+            manifest: Some(ManifestRule {
+                entries_max: MANIFEST_ENTRIES_MAX as u16,
+            }),
         };
         Ledger {
             key,
             policy,
             timestamp: 1,
+            manifest_seq: 0,
+            covered: Vec::new(),
+        }
+    }
+
+    /// The next policed submission. While a manifest is open, only its covered entries; else
+    /// sometimes a new signed manifest (with its first covered entries), else transfers.
+    fn batch(&mut self, prng: &mut Prng) -> Batch {
+        if !self.covered.is_empty() {
+            let take = prng.range(1, self.covered.len() as u64) as usize;
+            return Batch {
+                entries: self.covered[..take].iter().map(|c| c.0.clone()).collect(),
+                nonces: self.covered[..take].iter().map(|c| c.1).collect(),
+                covered_rest: Vec::new(),
+                covered_taken: take,
+                opens_manifest: false,
+            };
+        }
+        if prng.chance(150) {
+            // Issuer payouts never overdraw and have increasing timestamps: the policy admits
+            // every covered entry, so a manifest never stays open for a policy reason.
+            let count = prng.range(1, MANIFEST_ENTRIES_MAX);
+            let signer = self.key.verifying_key().to_bytes();
+            let covered: Vec<(Vec<u8>, Nonce)> = (0..count)
+                .map(|_| {
+                    self.timestamp += 1;
+                    let to = prng.range(1, ACCOUNTS - 1);
+                    let entry = EntryBuilder::new(self.timestamp)
+                        .field(TAG_POSTINGS, postings(ISSUER, to, prng.range(1, 30)))
+                        .build(&signer, |_| [0; 64]);
+                    (entry, prng.bytes32())
+                })
+                .collect();
+            let commitments: Vec<_> = covered.iter().map(|(e, n)| commit_entry(n, e)).collect();
+            let manifest = build_manifest(
+                &self.policy.id(),
+                &signer,
+                self.manifest_seq + 1,
+                self.timestamp,
+                &commitments,
+                |message| self.key.sign(message).to_bytes(),
+            );
+            let take = prng.below(count + 1) as usize;
+            let mut entries = vec![manifest];
+            let mut nonces = vec![prng.bytes32()];
+            entries.extend(covered[..take].iter().map(|c| c.0.clone()));
+            nonces.extend(covered[..take].iter().map(|c| c.1));
+            return Batch {
+                entries,
+                nonces,
+                covered_rest: covered[take..].to_vec(),
+                covered_taken: 0,
+                opens_manifest: true,
+            };
+        }
+        let count = prng.range(1, SUBMISSION_ENTRIES_MAX);
+        let entries: Vec<Vec<u8>> = (0..count).map(|_| self.transfer(prng)).collect();
+        let nonces = (0..count).map(|_| prng.bytes32()).collect();
+        Batch {
+            entries,
+            nonces,
+            covered_rest: Vec::new(),
+            covered_taken: 0,
+            opens_manifest: false,
+        }
+    }
+
+    fn admitted(&mut self, batch: Batch) {
+        self.covered.drain(..batch.covered_taken);
+        if batch.opens_manifest {
+            assert!(self.covered.is_empty());
+            self.manifest_seq += 1;
+            self.covered = batch.covered_rest;
         }
     }
 
@@ -267,16 +376,8 @@ impl Ledger {
             self.timestamp += 1;
             self.timestamp
         };
-        let posting = |account, side| Posting {
-            account,
-            side,
-            amount,
-        };
         EntryBuilder::new(timestamp)
-            .field(
-                TAG_POSTINGS,
-                encode_postings(&[posting(from, Side::Debit), posting(to, Side::Credit)]),
-            )
+            .field(TAG_POSTINGS, postings(from, to, amount))
             .build(&self.key.verifying_key().to_bytes(), |m| {
                 self.key.sign(m).to_bytes()
             })
@@ -308,6 +409,8 @@ struct Sim {
     adopted: Option<View>,
     /// The incident the scenario provoked, with the first log index it applies to.
     provoked_at: Option<u64>,
+    /// The open manifest at the last checked checkpoint.
+    manifest_open: Option<ManifestOpen>,
     summary: Summary,
 }
 
@@ -385,6 +488,7 @@ impl Sim {
             checkpoint_size: 0,
             adopted: None,
             provoked_at: None,
+            manifest_open: None,
         }
     }
 
@@ -499,25 +603,60 @@ impl Sim {
         } else {
             format!("job-{}", self.told.len())
         };
-        let count = self.prng.range(1, SUBMISSION_ENTRIES_MAX);
-        let mut entries = Vec::with_capacity(count as usize);
-        let mut nonces = Vec::with_capacity(count as usize);
-        for _ in 0..count {
-            let entry = match &mut self.ledger {
-                Some(ledger) => ledger.transfer(&mut self.prng),
-                None => {
-                    let len = self.prng.range(1, 48);
-                    (0..len).map(|_| self.prng.below(256) as u8).collect()
+        let mut batch = None;
+        let (entries, nonces) = match &mut self.ledger {
+            Some(ledger) if !duplicate => {
+                let next = ledger.batch(&mut self.prng);
+                let drawn = (next.entries.clone(), next.nonces.clone());
+                batch = Some(next);
+                drawn
+            }
+            _ => {
+                let count = self.prng.range(1, SUBMISSION_ENTRIES_MAX);
+                let mut entries = Vec::with_capacity(count as usize);
+                let mut nonces = Vec::with_capacity(count as usize);
+                for _ in 0..count {
+                    let entry = match &mut self.ledger {
+                        Some(ledger) => ledger.transfer(&mut self.prng),
+                        None => {
+                            let len = self.prng.range(1, 48);
+                            (0..len).map(|_| self.prng.below(256) as u8).collect()
+                        }
+                    };
+                    entries.push(entry);
+                    nonces.push(self.prng.bytes32());
                 }
-            };
-            let nonce = self.prng.bytes32();
+                (entries, nonces)
+            }
+        };
+        {
             let mut log = self.log.state();
-            log.forbidden.insert(entry.clone());
-            log.forbidden.insert(nonce.to_vec());
-            entries.push(entry);
-            nonces.push(nonce);
+            for (entry, nonce) in entries.iter().zip(&nonces) {
+                log.forbidden.insert(entry.clone());
+                log.forbidden.insert(nonce.to_vec());
+            }
         }
+        let manifest_work = batch
+            .as_ref()
+            .is_some_and(|batch| batch.opens_manifest || batch.covered_taken > 0);
         let result = ready(self.node.submit(&id, entries, nonces, self.clock_ms));
+        if let Some(batch) = batch {
+            // A store fault leaves admission unknown to the client; the durable store decides.
+            use arbor_store::Store;
+            let stored = self
+                .store
+                .inner
+                .submission(&id)
+                .expect("memory store reads");
+            if manifest_work && matches!(result, Err(NodeError::PolicyRejected(_))) {
+                self.fail(format!(
+                    "admission rejected valid manifest work {id}: {result:?}"
+                ));
+            }
+            if stored.is_some() {
+                self.ledger.as_mut().expect("policed").admitted(batch);
+            }
+        }
         if duplicate {
             if result.is_ok() {
                 self.fail(format!("duplicate ID {id} was accepted"));
@@ -666,6 +805,7 @@ impl Sim {
         if !honest && !fork {
             self.fail(format!("checkpoint at {size} is on no history the log has"));
         }
+        self.check_manifest_open(&checkpoint);
         if past_fork {
             let side = if honest { View::Honest } else { View::Fork };
             if self.adopted.is_some_and(|adopted| adopted != side) {
@@ -673,6 +813,51 @@ impl Sim {
             }
             self.adopted = Some(side);
         }
+    }
+
+    /// A policed checkpoint records an open time exactly while manifest entries are pending; it
+    /// is the admission time of the submission holding the first pending entry, and it never
+    /// changes while that manifest stays open, across any crash and restart.
+    fn check_manifest_open(&mut self, checkpoint: &Checkpoint) {
+        let Some(cursor) = &checkpoint.policy else {
+            return;
+        };
+        let pending = State::decode(&cursor.state)
+            .expect("stored state decodes")
+            .entries_pending();
+        let Some(open) = cursor.manifest_open else {
+            if pending > 0 {
+                self.fail(format!(
+                    "{pending} manifest entries pending with no open time"
+                ));
+            }
+            self.manifest_open = None;
+            return;
+        };
+        if pending == 0 || open.first_log_index != checkpoint.tree_size - u64::from(pending) {
+            self.fail(format!(
+                "open time {open:?} does not match {pending} pending entries"
+            ));
+        }
+        if let Some(previous) = self.manifest_open {
+            if previous.first_log_index == open.first_log_index && previous != open {
+                self.fail(format!(
+                    "manifest open time moved from {previous:?} to {open:?}"
+                ));
+            }
+        }
+        let admitted_ms = self
+            .store
+            .inner
+            .submissions()
+            .iter()
+            .find(|s| s.log_indexes.contains(&Some(open.first_log_index)))
+            .map(|s| s.created_ms);
+        if admitted_ms != Some(open.opened_ms) {
+            self.fail(format!("open time {open:?}, admitted at {admitted_ms:?}"));
+        }
+        self.manifest_open = Some(open);
+        self.summary.manifests_open_seen += 1;
     }
 
     /// Proof jobs tile `0..checkpoint` with no gap or overlap; a terminal job stays terminal;

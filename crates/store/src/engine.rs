@@ -58,6 +58,18 @@ pub struct PolicyCursor {
     pub salt: Hash,
     /// Public salted commitment to `state`.
     pub commitment: Hash,
+    /// The signed manifest `state` ends inside, if any; `None` when the head is fully signed.
+    pub manifest_open: Option<ManifestOpen>,
+}
+
+/// When the open manifest's first entry was admitted. Stored with the checkpoint, so its age
+/// survives restarts: a crash-looping service cannot hide a signer that died mid-batch.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct ManifestOpen {
+    /// Log index of the manifest's first pending entry; identifies the manifest.
+    pub first_log_index: u64,
+    /// Admission time of the submission holding that entry.
+    pub opened_ms: u64,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

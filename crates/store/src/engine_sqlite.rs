@@ -12,8 +12,8 @@ use serde::de::DeserializeOwned;
 use serde::Serialize;
 
 use crate::engine::{
-    check_submission, check_sync_commit, Checkpoint, PolicyCursor, ProofJob, ProofJobState,
-    ProofListing, Store, Submission, SubmissionState, SyncCommit, PROOFS_LIST_MAX,
+    check_submission, check_sync_commit, Checkpoint, ManifestOpen, PolicyCursor, ProofJob,
+    ProofJobState, ProofListing, Store, Submission, SubmissionState, SyncCommit, PROOFS_LIST_MAX,
     SUBMISSIONS_OPEN_MAX, SUBMISSION_LEAVES_MAX,
 };
 use crate::StoreError;
@@ -225,6 +225,9 @@ struct PolicyCursorRecord {
     state: Vec<u8>,
     salt: Hash,
     commitment: Hash,
+    /// Absent in stores written before it existed.
+    #[serde(default)]
+    manifest_open: Option<ManifestOpen>,
 }
 
 #[derive(serde::Serialize, serde::Deserialize)]
@@ -343,6 +346,7 @@ fn read_checkpoint(conn: &Connection) -> Result<Option<Checkpoint>, StoreError> 
                 state: record.state,
                 salt: record.salt,
                 commitment: record.commitment,
+                manifest_open: record.manifest_open,
             })
         }
         None => None,
@@ -466,6 +470,7 @@ impl Store for SqliteStore {
                     state: cursor.state.clone(),
                     salt: cursor.salt,
                     commitment: cursor.commitment,
+                    manifest_open: cursor.manifest_open,
                 })?),
                 None => None,
             };

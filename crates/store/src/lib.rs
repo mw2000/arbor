@@ -12,8 +12,8 @@ mod engine_sqlite;
 mod sqlite;
 
 pub use engine::{
-    Checkpoint, LeafMatch, MemoryStore, PolicyCursor, ProofJob, ProofJobState, ProofListing, Store,
-    Submission, SubmissionState, SyncCommit,
+    Checkpoint, LeafMatch, ManifestOpen, MemoryStore, PolicyCursor, ProofJob, ProofJobState,
+    ProofListing, Store, Submission, SubmissionState, SyncCommit,
 };
 pub use engine_sqlite::{SqliteStore, STORE_SCHEMA_VERSION, STORE_SECONDS, WITNESS_VERSION};
 pub use sqlite::SqliteProofStore;
