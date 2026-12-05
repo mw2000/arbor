@@ -191,18 +191,30 @@ impl Health {
     }
 }
 
-/// Run the engine steps forever: sync, prove, settle, requeue, then sleep `poll`.
+/// Most concurrent prove loops (one per remote prover).
+pub const PROVE_LOOPS_MAX: u64 = 256;
+
+/// Run the engine steps forever: sync, settle, and requeue every `poll`, with `prove_loops`
+/// prove loops alongside. Each prove loop leases its own job ([`Node::prove_step`]), so loops
+/// prove different jobs in parallel; a loop that dies leaves its lease to expire.
 pub async fn run_worker<L, W, S, P>(
     node: Arc<Node<L, W, S, P>>,
     health: Arc<Health>,
     poll: Duration,
+    prove_loops: u64,
 ) where
     L: LogBackend + 'static,
     W: LogWriter + 'static,
     S: Store + 'static,
     P: Prover + 'static,
 {
-    info!(?poll, "engine worker started");
+    assert!(prove_loops >= 1);
+    assert!(prove_loops <= PROVE_LOOPS_MAX);
+    info!(?poll, prove_loops, "engine worker started");
+    for holder in 0..prove_loops {
+        let node = Arc::clone(&node);
+        tokio::task::spawn_blocking(move || prove_loop(&node, holder, poll));
+    }
     loop {
         worker_tick(&node, &health)
             .instrument(info_span!("worker_tick"))
@@ -254,19 +266,40 @@ where
         Ok(leaves) => metrics::PROOF_QUEUE_DEPTH.set(leaves as i64),
         Err(error) => step_failed("queue_depth", &NodeError::Store(error)),
     }
-    let prover_node = Arc::clone(node);
-    let span = tracing::Span::current();
-    match tokio::task::spawn_blocking(move || span.in_scope(|| prover_node.prove_step())).await {
-        Ok(Ok(ProveOutcome::Idle | ProveOutcome::Completed { .. })) => {}
-        Ok(Ok(ProveOutcome::Failed { .. })) => {}
-        Ok(Err(error)) => step_failed("prove", &error),
-        Err(panic) => error!(%panic, "prove step panicked"),
-    }
     if let Err(error) = node.settle_step(now_ms()) {
         step_failed("settle", &error);
     }
     if let Err(error) = node.requeue_step(now_ms()).await {
         step_failed("requeue", &error);
+    }
+}
+
+/// One prove loop, on its own blocking thread: prove jobs back to back, and sleep `poll`
+/// when none is free. A panicking prover fails nothing: the loop restarts the step and the
+/// lease it held is taken again by the same holder.
+fn prove_loop<L, W, S, P>(node: &Node<L, W, S, P>, holder: u64, poll: Duration)
+where
+    L: LogBackend,
+    W: LogWriter,
+    S: Store,
+    P: Prover,
+{
+    let span = info_span!("prove_loop", holder);
+    let _enter = span.enter();
+    loop {
+        let step = std::panic::catch_unwind(AssertUnwindSafe(|| node.prove_step(holder, now_ms)));
+        match step {
+            Ok(Ok(ProveOutcome::Idle)) => std::thread::sleep(poll),
+            Ok(Ok(_)) => {}
+            Ok(Err(error)) => {
+                step_failed("prove", &error);
+                std::thread::sleep(poll);
+            }
+            Err(_) => {
+                error!(holder, "prove step panicked");
+                std::thread::sleep(poll);
+            }
+        }
     }
 }
 

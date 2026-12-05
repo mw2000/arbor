@@ -187,14 +187,14 @@ async fn submit_sync_prove_settle<S: Store>(store: S) {
     );
     assert_eq!(node.settle_step(1).unwrap(), 0, "not proven yet");
     assert_eq!(
-        node.prove_step().unwrap(),
+        node.prove_step(0, || 0).unwrap(),
         ProveOutcome::Completed { job_id: 0 }
     );
     assert_eq!(
-        node.prove_step().unwrap(),
+        node.prove_step(0, || 0).unwrap(),
         ProveOutcome::Completed { job_id: 1 }
     );
-    assert_eq!(node.prove_step().unwrap(), ProveOutcome::Idle);
+    assert_eq!(node.prove_step(0, || 0).unwrap(), ProveOutcome::Idle);
     assert_eq!(node.settle_step(2).unwrap(), 1);
 
     let submission = node.store().submission("job-a").unwrap().unwrap();
@@ -281,6 +281,65 @@ async fn shrunk_or_reset_log_is_a_rollback_not_a_stall() {
     }
 }
 
+/// Leases on the production store: loops prove different jobs; an expired lease is taken
+/// over; the first proof wins and a late one is dropped; a prover that lost its lease cannot
+/// fail the job.
+#[tokio::test]
+async fn proof_leases_give_one_completion_per_job() {
+    let log = MemLog::default();
+    let config = NodeConfig {
+        proof_lease_ms: 1000,
+        ..NodeConfig::default()
+    };
+    let node = Node::new(
+        &log,
+        &log,
+        SqliteStore::in_memory().unwrap(),
+        StubProver,
+        config,
+    );
+    log.append_foreign(b"j0");
+    node.sync_step(SALT).await.unwrap();
+    log.append_foreign(b"j1");
+    node.sync_step(SALT).await.unwrap();
+
+    let a = node.proof_lease(1, 0).unwrap().unwrap();
+    let b = node.proof_lease(2, 0).unwrap().unwrap();
+    assert_eq!((a.id, b.id), (0, 1), "two loops lease two jobs");
+    assert!(
+        node.proof_lease(3, 500).unwrap().is_none(),
+        "both leases live"
+    );
+
+    // Loop 1 dies; at expiry loop 3 takes job 0 over and completes it.
+    let c = node.proof_lease(3, 1000).unwrap().unwrap();
+    assert_eq!(c.id, 0);
+    let proof = StubProver.prove(&c.witness);
+    assert_eq!(
+        node.proof_finish(&c, 3, 1001, proof.clone()).unwrap(),
+        ProveOutcome::Completed { job_id: 0 }
+    );
+    // Loop 1's late result is dropped, and its late failure changes nothing.
+    assert_eq!(
+        node.proof_finish(&a, 1, 1500, proof).unwrap(),
+        ProveOutcome::Superseded { job_id: 0 }
+    );
+    assert_eq!(
+        node.proof_finish(&a, 1, 1500, Err("late".into())).unwrap(),
+        ProveOutcome::Superseded { job_id: 0 }
+    );
+    // Loop 2's lease on job 1 expired: its failure is refused, and job 1 stays pending.
+    assert_eq!(
+        node.proof_finish(&b, 2, 1000, Err("boom".into())).unwrap(),
+        ProveOutcome::Superseded { job_id: 1 }
+    );
+    assert_eq!(
+        node.prove_step(4, || 2000).unwrap(),
+        ProveOutcome::Completed { job_id: 1 }
+    );
+    assert_eq!(node.prove_step(4, || 2000).unwrap(), ProveOutcome::Idle);
+}
+
 #[tokio::test]
 async fn large_jobs_split_into_chained_proofs() {
     let log = MemLog::default();
@@ -311,7 +370,7 @@ async fn large_jobs_split_into_chained_proofs() {
     assert_eq!(ranges, vec![(0, 2), (2, 4), (4, 5)]);
     for _ in 0..3 {
         assert!(matches!(
-            node.prove_step().unwrap(),
+            node.prove_step(0, || 0).unwrap(),
             ProveOutcome::Completed { .. }
         ));
     }
@@ -351,7 +410,7 @@ async fn receipt_waits_for_the_proof() {
     log.integrate();
     node.sync_step(SALT).await.unwrap();
     assert!(node.receipt("job-d", 0).is_err(), "not proven yet");
-    node.prove_step().unwrap();
+    node.prove_step(0, || 0).unwrap();
     assert!(verify_receipt(&node.receipt("job-d", 0).unwrap(), b"d"));
     assert!(node.receipt("job-d", 1).is_err(), "no such entry");
 }
@@ -374,7 +433,7 @@ async fn forged_root_is_detected_and_not_committed() {
         SyncOutcome::Mismatch(Mismatch::RootDiffers { tree_size: 1 })
     );
     assert_eq!(node.checkpoint().unwrap().tree_size, 0);
-    assert_eq!(node.prove_step().unwrap(), ProveOutcome::Idle);
+    assert_eq!(node.prove_step(0, || 0).unwrap(), ProveOutcome::Idle);
 
     // Honest again: the same leaf syncs. Then a fork at the same size is equivocation.
     *log.forged_root.lock().unwrap() = None;
@@ -507,7 +566,7 @@ mod policy {
             node.requeue_step(now_ms).await.unwrap();
             log.integrate();
             let outcome = node.sync_step([round + 1; 32]).await.unwrap();
-            while node.prove_step().unwrap() != ProveOutcome::Idle {}
+            while node.prove_step(0, || 0).unwrap() != ProveOutcome::Idle {}
             if matches!(outcome, SyncOutcome::UpToDate { .. })
                 && log.queued.lock().unwrap().is_empty()
             {

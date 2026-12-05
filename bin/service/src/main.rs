@@ -260,6 +260,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         proof_job_leaves_max,
         proof_job_witness_bytes_max: args.proof_job_witness_bytes_max,
         policy,
+        proof_lease_ms: node::PROOF_LEASE_MS_DEFAULT,
     };
     info!(?config, "engine limits");
 
@@ -274,6 +275,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         Arc::clone(&node),
         Arc::clone(&health),
         Duration::from_millis(args.worker_poll_ms),
+        1,
     ));
 
     let addr = args.listen.parse()?;

@@ -11,7 +11,9 @@
 //! - [`Node::sync_step`]: fetch new leaves, verify them against the log's signed root, and
 //!   atomically commit the new checkpoint, a proof job for the range, and which submitted
 //!   leaves appeared.
-//! - [`Node::prove_step`]: prove the oldest pending job and store the proof.
+//! - [`Node::prove_step`]: lease the oldest pending job, prove it, and store the proof. Several
+//!   prove loops (one per remote prover) run it concurrently; leases keep them on different
+//!   jobs, and the first valid proof of a job wins.
 //! - [`Node::settle_step`]: move submissions to completed or failed.
 //! - [`Node::requeue_step`]: resubmit leaves the log has not sequenced yet.
 //!
@@ -78,6 +80,9 @@ pub const REQUEUE_INTERVAL_MS: u64 = 30 * 1000;
 /// reports a rollback instead of waiting for a lagging replica (16 s at the service's default
 /// 250 ms poll, which syncs once per tick when stale).
 pub const STALE_SYNCS_ROLLBACK_MAX: u64 = 64;
+/// Default proof lease: a 2^24-cycle Jolt proof takes about two minutes on one machine, so a
+/// lease this long expires only for a prover that died or hung.
+pub const PROOF_LEASE_MS_DEFAULT: u64 = 30 * 60 * 1000;
 /// Longest client-chosen job ID, in bytes.
 pub const JOB_ID_BYTES_MAX: usize = 64;
 
@@ -103,6 +108,8 @@ pub struct NodeConfig {
     /// When set, every job of this node's own entries proves this policy, and the private
     /// policy state chains from job to job through the checkpoint.
     pub policy: Option<PolicyConfig>,
+    /// How long one prove loop may hold a job before another may take it over.
+    pub proof_lease_ms: u64,
 }
 
 impl Default for NodeConfig {
@@ -111,6 +118,7 @@ impl Default for NodeConfig {
             proof_job_leaves_max: PROOF_JOB_LEAVES_DEFAULT,
             proof_job_witness_bytes_max: PROOF_JOB_WITNESS_BYTES_DEFAULT,
             policy: None,
+            proof_lease_ms: PROOF_LEASE_MS_DEFAULT,
         }
     }
 }
@@ -120,6 +128,7 @@ impl NodeConfig {
         assert!(self.proof_job_leaves_max > 0);
         assert!(self.proof_job_leaves_max <= PROOF_JOB_LEAVES_MAX);
         assert!(self.proof_job_witness_bytes_max >= PROOF_JOB_WITNESS_BYTES_MIN);
+        assert!(self.proof_lease_ms > 0);
         if let Some(policy) = &self.policy {
             // The service validates operator input; here a bad policy is a programming error.
             assert!(
@@ -237,8 +246,18 @@ pub enum SyncOutcome {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ProveOutcome {
     Idle,
-    Completed { job_id: u64 },
-    Failed { job_id: u64, error: String },
+    Completed {
+        job_id: u64,
+    },
+    Failed {
+        job_id: u64,
+        error: String,
+    },
+    /// The prover finished after the job was completed by another prover, or failed after
+    /// losing its lease. Nothing changed.
+    Superseded {
+        job_id: u64,
+    },
 }
 
 pub struct Node<L, W, S, P> {
@@ -587,6 +606,7 @@ impl<L: LogBackend, W: LogWriter, S: Store, P: Prover> Node<L, W, S, P> {
                 },
                 state: ProofJobState::Pending,
                 error: None,
+                lease: None,
             },
             leaf_matches,
         };
@@ -937,34 +957,76 @@ impl<L: LogBackend, W: LogWriter, S: Store, P: Prover> Node<L, W, S, P> {
         Ok(receipt)
     }
 
-    /// Prove the oldest pending job. Blocking and CPU-heavy with a real prover.
-    #[instrument(skip_all)]
-    pub fn prove_step(&self) -> Result<ProveOutcome, NodeError> {
-        let Some(job) = self.store.proof_job_next_pending()? else {
-            return Ok(ProveOutcome::Idle);
-        };
-        assert_eq!(job.state, ProofJobState::Pending);
-        let span = tracing::info_span!("prove", job_id = job.id, job.size_old, job.size_new);
-        let _enter = span.enter();
-        let timer = metrics::PROOF_SECONDS.start_timer();
-        let result = self.prover.prove(&job.witness);
-        timer.observe_duration();
-        let proof = match result.and_then(|proof| check_proof_matches_job(&job, proof)) {
+    /// Lease the oldest pending job `holder` may take, until `now_ms + proof_lease_ms`.
+    pub fn proof_lease(&self, holder: u64, now_ms: u64) -> Result<Option<ProofJob>, NodeError> {
+        let job = self
+            .store
+            .proof_job_lease(holder, now_ms, self.config.proof_lease_ms)?;
+        if let Some(job) = &job {
+            assert!(job.leased_by(holder, now_ms));
+            debug!(job_id = job.id, holder, "proof job leased");
+        }
+        Ok(job)
+    }
+
+    /// Record what `holder`'s prover returned for a job it leased. A valid proof completes the
+    /// job unless another proof already did (first proof wins); an error fails the job only if
+    /// `holder` still holds the lease at `now_ms`, so a prover that lost its lease never fails a
+    /// job another prover is working on.
+    pub fn proof_finish(
+        &self,
+        job: &ProofJob,
+        holder: u64,
+        now_ms: u64,
+        result: Result<AppendProof, String>,
+    ) -> Result<ProveOutcome, NodeError> {
+        assert_eq!(job.lease.map(|lease| lease.holder), Some(holder));
+        let proof = match result.and_then(|proof| check_proof_matches_job(job, proof)) {
             Ok(proof) => proof,
             Err(error) => {
-                self.store.proof_job_fail(job.id, &error)?;
+                if !self.store.proof_job_fail(job.id, holder, now_ms, &error)? {
+                    metrics::PROOF_JOBS.with_label_values(&["superseded"]).inc();
+                    warn!(job_id = job.id, holder, %error, "proof failed after losing its lease");
+                    return Ok(ProveOutcome::Superseded { job_id: job.id });
+                }
                 metrics::PROOF_JOBS.with_label_values(&["failed"]).inc();
-                error!(job_id = job.id, %error, "proof job failed");
+                error!(job_id = job.id, holder, %error, "proof job failed");
                 return Ok(ProveOutcome::Failed {
                     job_id: job.id,
                     error,
                 });
             }
         };
-        self.store.proof_job_complete(job.id, &proof)?;
+        if !self.store.proof_job_complete(job.id, &proof)? {
+            metrics::PROOF_JOBS.with_label_values(&["superseded"]).inc();
+            info!(
+                job_id = job.id,
+                holder, "proof arrived after the job finished; dropped"
+            );
+            return Ok(ProveOutcome::Superseded { job_id: job.id });
+        }
         metrics::PROOF_JOBS.with_label_values(&["completed"]).inc();
-        info!(job_id = job.id, "proof job completed");
+        info!(job_id = job.id, holder, "proof job completed");
         Ok(ProveOutcome::Completed { job_id: job.id })
+    }
+
+    /// Lease, prove, and finish one job as prove loop `holder`. Blocking and CPU-heavy with a
+    /// real prover; `now_ms` is read when leasing and again when finishing.
+    pub fn prove_step(
+        &self,
+        holder: u64,
+        now_ms: impl Fn() -> u64,
+    ) -> Result<ProveOutcome, NodeError> {
+        let Some(job) = self.proof_lease(holder, now_ms())? else {
+            return Ok(ProveOutcome::Idle);
+        };
+        let span =
+            tracing::info_span!("prove", job_id = job.id, holder, job.size_old, job.size_new);
+        let _enter = span.enter();
+        let timer = metrics::PROOF_SECONDS.start_timer();
+        let result = self.prover.prove(&job.witness);
+        timer.observe_duration();
+        self.proof_finish(&job, holder, now_ms(), result)
     }
 
     /// Move open submissions whose outcome is known to completed or failed. Returns how many.

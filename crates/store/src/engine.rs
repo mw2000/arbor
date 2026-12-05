@@ -92,6 +92,35 @@ pub struct ProofJob {
     pub witness: AppendWitness,
     pub state: ProofJobState,
     pub error: Option<String>,
+    /// The prover working on this job, while it is pending.
+    pub lease: Option<ProofLease>,
+}
+
+/// A prover's claim on a pending job. Leases decide who proves a job and who may fail it; any
+/// valid proof completes it, since the job's statement is fixed when sync creates it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ProofLease {
+    pub holder: u64,
+    pub expires_ms: u64,
+}
+
+impl ProofJob {
+    /// Whether `holder` may lease this job at `now_ms`: pending, and unleased, already leased
+    /// to `holder` (a prove loop that restarted), or leased until no later than `now_ms`.
+    pub fn leasable(&self, holder: u64, now_ms: u64) -> bool {
+        self.state == ProofJobState::Pending
+            && self
+                .lease
+                .is_none_or(|lease| lease.holder == holder || lease.expires_ms <= now_ms)
+    }
+
+    /// Whether `holder` holds this pending job's lease at `now_ms`.
+    pub fn leased_by(&self, holder: u64, now_ms: u64) -> bool {
+        self.state == ProofJobState::Pending
+            && self
+                .lease
+                .is_some_and(|lease| lease.holder == holder && now_ms < lease.expires_ms)
+    }
 }
 
 /// One submitted leaf observed in the log.
@@ -178,8 +207,14 @@ pub trait Store: Send + Sync {
     /// Advance the checkpoint, create the proof job for the new range, and record leaf matches.
     fn commit_sync(&self, commit: &SyncCommit) -> Result<(), StoreError>;
 
-    /// The pending proof job with the lowest ID.
-    fn proof_job_next_pending(&self) -> Result<Option<ProofJob>, StoreError>;
+    /// Lease the pending job with the lowest ID that `holder` may take
+    /// ([`ProofJob::leasable`]) to `holder` until `now_ms + lease_ms`, in one transaction.
+    fn proof_job_lease(
+        &self,
+        holder: u64,
+        now_ms: u64,
+        lease_ms: u64,
+    ) -> Result<Option<ProofJob>, StoreError>;
 
     /// Leaves covered by pending proof jobs (the proof queue depth).
     fn proof_queue_leaves(&self) -> Result<u64, StoreError>;
@@ -187,11 +222,19 @@ pub trait Store: Send + Sync {
     /// The proof job whose range contains `log_index`.
     fn proof_job_covering(&self, log_index: u64) -> Result<Option<ProofJob>, StoreError>;
 
-    /// Store the job's proof and mark it completed. Completing a completed job is a no-op.
-    fn proof_job_complete(&self, id: u64, proof: &AppendProof) -> Result<(), StoreError>;
+    /// Store the job's proof and mark it completed, whoever holds its lease. Returns false,
+    /// changing nothing, when the job is already terminal: the first proof wins, once.
+    fn proof_job_complete(&self, id: u64, proof: &AppendProof) -> Result<bool, StoreError>;
 
-    /// Mark the job failed. Failing a terminal job is a no-op.
-    fn proof_job_fail(&self, id: u64, error: &str) -> Result<(), StoreError>;
+    /// Mark the job failed if `holder` holds its lease at `now_ms` ([`ProofJob::leased_by`]).
+    /// Returns whether it did; a prover that lost its lease cannot fail the job.
+    fn proof_job_fail(
+        &self,
+        id: u64,
+        holder: u64,
+        now_ms: u64,
+        error: &str,
+    ) -> Result<bool, StoreError>;
 
     /// Create a pending submission with the private openings of its leaves; `index`,
     /// `log_indexes`, and `state` are assigned by the store. Fails with
@@ -219,6 +262,12 @@ pub trait Store: Send + Sync {
     fn proofs(&self) -> Result<Vec<ProofListing>, StoreError>;
 }
 
+/// When a lease taken at `now_ms` for `lease_ms` expires; stores keep it as a SQLite integer.
+pub fn lease_expires_ms(now_ms: u64, lease_ms: u64) -> u64 {
+    assert!(lease_ms > 0);
+    now_ms.saturating_add(lease_ms).min(i64::MAX as u64)
+}
+
 /// Check a sync commit against the stored checkpoint. Shared by the implementations so they
 /// enforce the same rules.
 pub fn check_sync_commit(stored: &Checkpoint, commit: &SyncCommit) -> Result<(), StoreError> {
@@ -243,6 +292,7 @@ pub fn check_sync_commit(stored: &Checkpoint, commit: &SyncCommit) -> Result<(),
         "sync creates pending jobs"
     );
     assert!(job.error.is_none());
+    assert!(job.lease.is_none(), "sync creates unleased jobs");
     for leaf_match in &commit.leaf_matches {
         assert!(leaf_match.log_index >= job.size_old);
         assert!(leaf_match.log_index < job.size_new);
@@ -330,13 +380,27 @@ impl Store for MemoryStore {
         Ok(())
     }
 
-    fn proof_job_next_pending(&self) -> Result<Option<ProofJob>, StoreError> {
-        let state = self.state.lock().expect("store lock");
-        Ok(state
+    fn proof_job_lease(
+        &self,
+        holder: u64,
+        now_ms: u64,
+        lease_ms: u64,
+    ) -> Result<Option<ProofJob>, StoreError> {
+        assert!(lease_ms > 0);
+        let mut state = self.state.lock().expect("store lock");
+        let Some(job) = state
             .proof_jobs
-            .iter()
-            .find(|job| job.state == ProofJobState::Pending)
-            .cloned())
+            .iter_mut()
+            .find(|job| job.leasable(holder, now_ms))
+        else {
+            return Ok(None);
+        };
+        job.lease = Some(ProofLease {
+            holder,
+            expires_ms: lease_expires_ms(now_ms, lease_ms),
+        });
+        assert!(job.leased_by(holder, now_ms));
+        Ok(Some(job.clone()))
     }
 
     fn proof_queue_leaves(&self) -> Result<u64, StoreError> {
@@ -358,34 +422,42 @@ impl Store for MemoryStore {
             .cloned())
     }
 
-    fn proof_job_complete(&self, id: u64, proof: &AppendProof) -> Result<(), StoreError> {
+    fn proof_job_complete(&self, id: u64, proof: &AppendProof) -> Result<bool, StoreError> {
         let mut state = self.state.lock().expect("store lock");
         let job = state
             .proof_jobs
             .get_mut(id as usize)
             .ok_or_else(|| StoreError::JobNotFound(id.to_string()))?;
         if job.state != ProofJobState::Pending {
-            return Ok(());
+            return Ok(false);
         }
         assert_eq!(proof.statement.tree_size_old, job.size_old);
         assert_eq!(proof.statement.tree_size_new, job.size_new);
         job.state = ProofJobState::Completed;
         let key = (job.size_old, job.size_new);
-        state.proofs.insert(key, proof.clone());
-        Ok(())
+        let replaced = state.proofs.insert(key, proof.clone());
+        assert!(replaced.is_none(), "a job's proof is stored once");
+        Ok(true)
     }
 
-    fn proof_job_fail(&self, id: u64, error: &str) -> Result<(), StoreError> {
+    fn proof_job_fail(
+        &self,
+        id: u64,
+        holder: u64,
+        now_ms: u64,
+        error: &str,
+    ) -> Result<bool, StoreError> {
         let mut state = self.state.lock().expect("store lock");
         let job = state
             .proof_jobs
             .get_mut(id as usize)
             .ok_or_else(|| StoreError::JobNotFound(id.to_string()))?;
-        if job.state == ProofJobState::Pending {
-            job.state = ProofJobState::Failed;
-            job.error = Some(error.to_string());
+        if !job.leased_by(holder, now_ms) {
+            return Ok(false);
         }
-        Ok(())
+        job.state = ProofJobState::Failed;
+        job.error = Some(error.to_string());
+        Ok(true)
     }
 
     fn submission_create(

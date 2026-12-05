@@ -12,14 +12,14 @@ use serde::de::DeserializeOwned;
 use serde::Serialize;
 
 use crate::engine::{
-    check_submission, check_sync_commit, Checkpoint, ManifestOpen, PolicyCursor, ProofJob,
-    ProofJobState, ProofListing, Store, Submission, SubmissionState, SyncCommit, PROOFS_LIST_MAX,
-    SUBMISSIONS_OPEN_MAX, SUBMISSION_LEAVES_MAX,
+    check_submission, check_sync_commit, lease_expires_ms, Checkpoint, ManifestOpen, PolicyCursor,
+    ProofJob, ProofJobState, ProofLease, ProofListing, Store, Submission, SubmissionState,
+    SyncCommit, PROOFS_LIST_MAX, SUBMISSIONS_OPEN_MAX, SUBMISSION_LEAVES_MAX,
 };
 use crate::StoreError;
 
 /// Version of this file's tables. Bump on any table or column change.
-pub const STORE_SCHEMA_VERSION: u32 = 1;
+pub const STORE_SCHEMA_VERSION: u32 = 2;
 /// Version of the stored witness encoding: the append statement version, which changes
 /// whenever the witness the guest decodes changes shape.
 pub const WITNESS_VERSION: u32 = arbor_core::APPEND_STATEMENT_VERSION;
@@ -50,7 +50,10 @@ CREATE TABLE IF NOT EXISTS proof_jobs (
     root_new    BLOB NOT NULL,
     witness     BLOB NOT NULL,
     state       TEXT NOT NULL,
-    error       TEXT
+    error       TEXT,
+    -- Schema v2: the prover holding the job while it is pending.
+    lease_holder     INTEGER,
+    lease_expires_ms INTEGER
 );
 CREATE INDEX IF NOT EXISTS proof_jobs_state ON proof_jobs(state, id);
 CREATE TABLE IF NOT EXISTS proofs (
@@ -332,13 +335,22 @@ fn check_versions(tx: &Transaction<'_>) -> Result<(), StoreError> {
             |row| Ok((row.get(0)?, row.get(1)?)),
         )
         .optional()?;
-    let Some((schema_version, witness_version)) = stored else {
+    let Some((mut schema_version, witness_version)) = stored else {
         tx.execute(
             "INSERT INTO meta (id, schema_version, witness_version) VALUES (0, ?1, ?2)",
             params![STORE_SCHEMA_VERSION, WITNESS_VERSION],
         )?;
         return Ok(());
     };
+    if schema_version == 1 {
+        // v2 adds proof job leases; existing jobs start unleased.
+        tx.execute_batch(
+            "ALTER TABLE proof_jobs ADD COLUMN lease_holder INTEGER;
+             ALTER TABLE proof_jobs ADD COLUMN lease_expires_ms INTEGER;
+             UPDATE meta SET schema_version = 2 WHERE id = 0;",
+        )?;
+        schema_version = 2;
+    }
     if schema_version != STORE_SCHEMA_VERSION {
         return Err(StoreError::Schema(format!(
             "store written by schema v{schema_version}, this binary expects \
@@ -404,7 +416,8 @@ fn read_checkpoint(conn: &Connection) -> Result<Option<Checkpoint>, StoreError> 
     }))
 }
 
-const JOB_COLUMNS: &str = "id, size_old, size_new, root_old, root_new, witness, state, error";
+const JOB_COLUMNS: &str =
+    "id, size_old, size_new, root_old, root_new, witness, state, error, lease_holder, lease_expires_ms";
 
 fn read_job(row: &Row<'_>) -> rusqlite::Result<(ProofJob, Vec<u8>, String)> {
     let job = ProofJob {
@@ -421,6 +434,13 @@ fn read_job(row: &Row<'_>) -> rusqlite::Result<(ProofJob, Vec<u8>, String)> {
         },
         state: ProofJobState::Pending,
         error: row.get(7)?,
+        lease: match (row.get::<_, Option<i64>>(8)?, row.get::<_, Option<i64>>(9)?) {
+            (Some(holder), Some(expires_ms)) => Some(ProofLease {
+                holder: holder as u64,
+                expires_ms: expires_ms as u64,
+            }),
+            _ => None,
+        },
     };
     Ok((job, row.get(5)?, row.get(6)?))
 }
@@ -548,9 +568,34 @@ impl Store for SqliteStore {
         })
     }
 
-    fn proof_job_next_pending(&self) -> Result<Option<ProofJob>, StoreError> {
-        self.read("proof_job_next_pending", |conn| {
-            query_job(conn, "state = 'pending' AND id >= ?1 ORDER BY id", 0)
+    fn proof_job_lease(
+        &self,
+        holder: u64,
+        now_ms: u64,
+        lease_ms: u64,
+    ) -> Result<Option<ProofJob>, StoreError> {
+        let expires_ms = lease_expires_ms(now_ms, lease_ms);
+        self.write("proof_job_lease", |tx| {
+            // The same condition as `ProofJob::leasable`.
+            let sql = format!(
+                "SELECT {JOB_COLUMNS} FROM proof_jobs WHERE state = 'pending'
+                 AND (lease_holder IS NULL OR lease_holder = ?1 OR lease_expires_ms <= ?2)
+                 ORDER BY id LIMIT 1"
+            );
+            let parts = tx
+                .query_row(&sql, params![holder as i64, now_ms as i64], read_job)
+                .optional()?;
+            let Some(mut job) = parts.map(finish_job).transpose()? else {
+                return Ok(None);
+            };
+            assert!(job.leasable(holder, now_ms));
+            tx.execute(
+                "UPDATE proof_jobs SET lease_holder = ?1, lease_expires_ms = ?2 WHERE id = ?3",
+                params![holder as i64, expires_ms as i64, job.id as i64],
+            )?;
+            job.lease = Some(ProofLease { holder, expires_ms });
+            assert!(job.leased_by(holder, now_ms));
+            Ok(Some(job))
         })
     }
 
@@ -572,12 +617,12 @@ impl Store for SqliteStore {
         })
     }
 
-    fn proof_job_complete(&self, id: u64, proof: &AppendProof) -> Result<(), StoreError> {
+    fn proof_job_complete(&self, id: u64, proof: &AppendProof) -> Result<bool, StoreError> {
         self.write("proof_job_complete", |tx| {
             let job = query_job(tx, "id = ?1", id as i64)?
                 .ok_or_else(|| StoreError::JobNotFound(id.to_string()))?;
             if job.state != ProofJobState::Pending {
-                return Ok(());
+                return Ok(false);
             }
             assert_eq!(proof.statement.tree_size_old, job.size_old);
             assert_eq!(proof.statement.tree_size_new, job.size_new);
@@ -598,19 +643,27 @@ impl Store for SqliteStore {
                 "UPDATE proof_jobs SET state = ?1 WHERE id = ?2",
                 params![job_state_str(ProofJobState::Completed), id as i64],
             )?;
-            Ok(())
+            Ok(true)
         })
     }
 
-    fn proof_job_fail(&self, id: u64, error: &str) -> Result<(), StoreError> {
+    fn proof_job_fail(
+        &self,
+        id: u64,
+        holder: u64,
+        now_ms: u64,
+        error: &str,
+    ) -> Result<bool, StoreError> {
         self.write("proof_job_fail", |tx| {
+            // The same condition as `ProofJob::leased_by`.
             let updated = tx.execute(
                 "UPDATE proof_jobs SET state = 'failed', error = ?1
-                 WHERE id = ?2 AND state = 'pending'",
-                params![error, id as i64],
+                 WHERE id = ?2 AND state = 'pending' AND lease_holder = ?3
+                 AND lease_expires_ms > ?4",
+                params![error, id as i64, holder as i64, now_ms as i64],
             )?;
             assert!(updated <= 1);
-            Ok(())
+            Ok(updated == 1)
         })
     }
 
@@ -797,7 +850,7 @@ mod tests {
         sql(&schema, "UPDATE meta SET schema_version = 99;");
         let error = open(&schema).err().unwrap();
         assert!(
-            error.contains("store written by schema v99, this binary expects v1"),
+            error.contains("store written by schema v99, this binary expects v2"),
             "{error}"
         );
 
@@ -809,12 +862,35 @@ mod tests {
             &pending,
             &format!(
                 "UPDATE meta SET witness_version = {old};
-                 INSERT INTO proof_jobs VALUES (0, 0, 1, x'00', x'00', x'7b7d', 'pending', NULL);"
+                 INSERT INTO proof_jobs VALUES (0, 0, 1, x'00', x'00', x'7b7d', 'pending', NULL, NULL, NULL);"
             ),
         );
         let error = open(&pending).err().unwrap();
         assert!(error.contains("1 pending proof jobs"), "{error}");
         assert!(error.contains(&format!("written by v{old}")), "{error}");
+
+        // A v1 store (before proof job leases) migrates; its jobs start unleased.
+        let v1 = directory.path().join("v1.db");
+        open(&v1).unwrap();
+        sql(
+            &v1,
+            "INSERT INTO proof_jobs (id, size_old, size_new, root_old, root_new, witness, state)
+                 VALUES (0, 0, 1, x'00', x'00', x'7b7d', 'completed');
+             ALTER TABLE proof_jobs DROP COLUMN lease_holder;
+             ALTER TABLE proof_jobs DROP COLUMN lease_expires_ms;
+             UPDATE meta SET schema_version = 1;",
+        );
+        open(&v1).unwrap();
+        let (version, unleased): (u32, u32) = Connection::open(&v1)
+            .unwrap()
+            .query_row(
+                "SELECT (SELECT schema_version FROM meta),
+                        (SELECT COUNT(*) FROM proof_jobs WHERE lease_holder IS NULL)",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!((version, unleased), (2, 1));
 
         // A store is bound to one log.
         let bound = SqliteStore::open(schema.with_extension("bound")).unwrap();

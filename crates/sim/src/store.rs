@@ -87,8 +87,13 @@ impl Store for FaultyStore {
         self.write(|s| s.commit_sync(commit))
     }
 
-    fn proof_job_next_pending(&self) -> Result<Option<ProofJob>, StoreError> {
-        self.read(|s| s.proof_job_next_pending())
+    fn proof_job_lease(
+        &self,
+        holder: u64,
+        now_ms: u64,
+        lease_ms: u64,
+    ) -> Result<Option<ProofJob>, StoreError> {
+        self.write(|s| s.proof_job_lease(holder, now_ms, lease_ms))
     }
 
     fn proof_queue_leaves(&self) -> Result<u64, StoreError> {
@@ -99,12 +104,18 @@ impl Store for FaultyStore {
         self.read(|s| s.proof_job_covering(log_index))
     }
 
-    fn proof_job_complete(&self, id: u64, proof: &AppendProof) -> Result<(), StoreError> {
+    fn proof_job_complete(&self, id: u64, proof: &AppendProof) -> Result<bool, StoreError> {
         self.write(|s| s.proof_job_complete(id, proof))
     }
 
-    fn proof_job_fail(&self, id: u64, error: &str) -> Result<(), StoreError> {
-        self.write(|s| s.proof_job_fail(id, error))
+    fn proof_job_fail(
+        &self,
+        id: u64,
+        holder: u64,
+        now_ms: u64,
+        error: &str,
+    ) -> Result<bool, StoreError> {
+        self.write(|s| s.proof_job_fail(id, holder, now_ms, error))
     }
 
     fn submission_create(

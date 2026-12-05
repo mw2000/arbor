@@ -31,7 +31,7 @@ use arbor_server::node::{
     SyncOutcome, REQUEUE_INTERVAL_MS,
 };
 use arbor_store::{
-    Checkpoint, ManifestOpen, MemoryStore, ProofJobState, Submission, SubmissionState,
+    Checkpoint, ManifestOpen, MemoryStore, ProofJob, ProofJobState, Submission, SubmissionState,
 };
 use ed25519_dalek::{Signer, SigningKey};
 
@@ -52,6 +52,8 @@ const OPEN_SUBMISSIONS_MAX: usize = 64;
 const HEAL_ROUNDS_MAX: u64 = 64;
 /// Most sync steps one healing round takes to catch up.
 const HEAL_SYNCS_MAX: u64 = 4096;
+/// Most simulated prove loops.
+const PROVE_LOOPS_MAX: u64 = 4;
 /// Largest clock advance per step.
 const TICK_MS_MAX: u64 = 3000;
 
@@ -87,6 +89,11 @@ pub struct Scenario {
     /// Chance per process start that the prover's Dory cache or guest build is not the pinned
     /// one, so its verifier key differs from the pin.
     pub misconfigured_per_mille: u32,
+    /// Concurrent prove loops (remote provers), each leasing its own job.
+    pub prove_loops: u64,
+    pub proof_lease_ms: u64,
+    /// Chance per prove action that a loop holding a job dies mid-proof.
+    pub worker_crash_per_mille: u32,
     /// Unpoliced logs: chance per step that another writer appends.
     pub foreign_per_mille: u32,
     pub provoke: Option<Provoke>,
@@ -129,6 +136,10 @@ impl Scenario {
             prover_fault_per_mille: if policed { 0 } else { rate(prng, 100) },
             foreign_per_mille: if policed { 0 } else { rate(prng, 100) },
             misconfigured_per_mille: rate(prng, 300),
+            // Drawn in `Sim::new` from their own stream, so other choices replay unchanged.
+            prove_loops: 1,
+            proof_lease_ms: arbor_server::node::PROOF_LEASE_MS_DEFAULT,
+            worker_crash_per_mille: 0,
             provoke,
             fork: !policed && !calm && prng.chance(150),
             rollback: false,
@@ -153,10 +164,16 @@ pub struct Summary {
     pub incident: Option<&'static str>,
     pub tree_size: u64,
     pub proofs: u64,
+    /// Prove loops that died mid-proof, results that arrived after their lease expired, and
+    /// results dropped because another prover finished the job first.
+    pub worker_crashes: u64,
+    pub late_results: u64,
+    pub superseded: u64,
     /// Checkpoints seen ending inside a signed manifest.
     pub manifests_open_seen: u64,
     /// The log rolled back below the checkpoint, and the node reported it.
     pub rollback_detected: bool,
+    pub prove_loops: u64,
 }
 
 impl std::fmt::Display for Summary {
@@ -165,7 +182,8 @@ impl std::fmt::Display for Summary {
             f,
             "seed {} {}: {} steps, {} submitted, {} rejected, {} crashes ({} refused prover starts), {} store faults, \
              {} log faults, {} mismatches detected, incident {:?}, tree {}, {} proofs, \
-             {} checks inside an open manifest, rollback detected {}",
+             {} checks inside an open manifest, rollback detected {}, {} prove loops: \
+             {} worker crashes, {} late results, {} superseded",
             self.seed,
             if self.policed { "policed" } else { "open" },
             self.steps,
@@ -181,6 +199,10 @@ impl std::fmt::Display for Summary {
             self.proofs,
             self.manifests_open_seen,
             self.rollback_detected,
+            self.prove_loops,
+            self.worker_crashes,
+            self.late_results,
+            self.superseded,
         )
     }
 }
@@ -403,6 +425,12 @@ struct Sim {
     /// Whether the prover passed the startup pin check. Like the service and `arbor-prover`, a
     /// prover whose verifier key is not the pin refuses to start, and proves nothing.
     prover_started: bool,
+    /// The job each prove loop holds a lease on and is proving, by holder.
+    in_flight: Vec<Option<ProofJob>>,
+    /// Drives prove-loop choices, separate from the main stream.
+    prove_prng: Prng,
+    /// Completions the node reported, by job; each job completes exactly once.
+    completions: BTreeMap<u64, u64>,
     node: SimNode,
     ledger: Option<Ledger>,
     // What the simulator observed, checked against the store every step.
@@ -436,6 +464,7 @@ pub fn run(seed: u64) -> Summary {
     sim.summary.proofs = sim.proofs.len() as u64;
     sim.summary.log_faults = sim.log.state().stats.faults;
     sim.summary.rollback_detected = sim.rollback_detected;
+    sim.summary.prove_loops = sim.scenario.prove_loops;
     sim.summary
 }
 
@@ -444,13 +473,24 @@ impl Sim {
         let mut prng = Prng::new(seed);
         let mut scenario = Scenario::generate(&mut prng);
         let calm = scenario.log_faults.error == 0 && scenario.store_fault_per_mille == 0;
+        let mut lease_prng = Prng::new(seed ^ 0x6C65_6173_6573);
+        scenario.prove_loops = lease_prng.range(1, PROVE_LOOPS_MAX);
+        // Short leases (a few ticks) so expiry, re-leasing, and late results happen often.
+        scenario.proof_lease_ms = lease_prng.range(TICK_MS_MAX, 8 * TICK_MS_MAX);
+        scenario.worker_crash_per_mille = if calm {
+            0
+        } else {
+            lease_prng.below(150) as u32
+        };
         scenario.rollback = !calm
             && scenario.provoke.is_none()
             && !scenario.fork
             && Prng::new(seed ^ 0x726F_6C6C_6261_636B).chance(150);
         let ledger = scenario.policed.then(|| Ledger::new(&mut prng));
+        let prove_loops = scenario.prove_loops as usize;
         let config = NodeConfig {
             proof_job_leaves_max: scenario.proof_job_leaves_max,
+            proof_lease_ms: scenario.proof_lease_ms,
             policy: ledger.as_ref().map(|ledger| PolicyConfig {
                 policy_bytes: ledger.policy.encode(),
                 window: WINDOW,
@@ -493,6 +533,9 @@ impl Sim {
             store,
             prover,
             prover_started: true,
+            in_flight: vec![None; prove_loops],
+            prove_prng: Prng::new(seed ^ 0x7072_6F76_6573),
+            completions: BTreeMap::new(),
             node,
             ledger,
             told: BTreeMap::new(),
@@ -532,6 +575,9 @@ impl Sim {
         *self.prover.key_id.lock().expect("prover lock") = key_id;
         self.prover_started = key_id == pinned_key_id();
         self.summary.refused_starts += u64::from(!self.prover_started);
+        // Prove loops run in the service process: their in-flight work dies with it, and their
+        // leases stay until they expire or the same holder takes them back.
+        self.in_flight.iter_mut().for_each(|slot| *slot = None);
         self.node = Node::new(
             self.log.clone(),
             self.log.clone(),
@@ -780,21 +826,73 @@ impl Sim {
         }
     }
 
+    /// One action of one prove loop: lease a job, or finish (or die proving) the job it holds.
     fn prove(&mut self) {
         if !self.prover_started {
             return;
         }
-        match self.node.prove_step() {
+        let holder = self.prove_prng.below(self.scenario.prove_loops);
+        let Some(job) = self.in_flight[holder as usize].clone() else {
+            self.lease(holder);
+            return;
+        };
+        self.in_flight[holder as usize] = None;
+        if self.prove_prng.chance(self.scenario.worker_crash_per_mille) {
+            self.summary.worker_crashes += 1;
+            return;
+        }
+        let expired = job
+            .lease
+            .is_some_and(|lease| lease.expires_ms <= self.clock_ms);
+        self.summary.late_results += u64::from(expired);
+        let result = self.prover.prove(&job.witness);
+        match self.node.proof_finish(&job, holder, self.clock_ms, result) {
+            Ok(ProveOutcome::Completed { job_id }) => {
+                let count = self.completions.entry(job_id).or_insert(0);
+                *count += 1;
+                if *count > 1 {
+                    self.fail(format!("job {job_id} completed twice"));
+                }
+            }
             Ok(ProveOutcome::Failed { job_id, error }) => {
                 if self.scenario.prover_fault_per_mille == 0 {
                     self.fail(format!(
                         "job {job_id} failed with a reliable prover: {error}"
                     ));
                 }
+                if expired {
+                    self.fail(format!(
+                        "job {job_id} failed by holder {holder} after its lease expired"
+                    ));
+                }
             }
-            Ok(_) | Err(NodeError::Store(_)) => {}
+            Ok(ProveOutcome::Superseded { .. }) => self.summary.superseded += 1,
+            Ok(ProveOutcome::Idle) => self.fail("finishing a job cannot be idle"),
+            Err(NodeError::Store(_)) => {}
             Err(error) => self.fail(format!("prove failed unexpectedly: {error}")),
         }
+    }
+
+    /// `holder` leases a job. No other live prove loop may hold an unexpired lease on it.
+    fn lease(&mut self, holder: u64) {
+        let job = match self.node.proof_lease(holder, self.clock_ms) {
+            Ok(Some(job)) => job,
+            Ok(None) | Err(NodeError::Store(_)) => return,
+            Err(error) => self.fail(format!("lease failed unexpectedly: {error}")),
+        };
+        for (other, held) in self.in_flight.iter().enumerate() {
+            let Some(held) = held else { continue };
+            let live = held
+                .lease
+                .is_some_and(|lease| self.clock_ms < lease.expires_ms);
+            if held.id == job.id && live && other as u64 != holder {
+                self.fail(format!(
+                    "job {} leased to {holder} while {other} holds a live lease",
+                    job.id
+                ));
+            }
+        }
+        self.in_flight[holder as usize] = Some(job);
     }
 
     fn settle(&mut self) {
@@ -1074,9 +1172,16 @@ impl Sim {
                 }
             }
             loop {
-                match self.node.prove_step() {
+                let clock_ms = self.clock_ms;
+                match self.node.prove_step(0, || clock_ms) {
                     Ok(ProveOutcome::Idle) => break,
-                    Ok(ProveOutcome::Completed { .. }) => {}
+                    Ok(ProveOutcome::Completed { job_id }) => {
+                        let count = self.completions.entry(job_id).or_insert(0);
+                        *count += 1;
+                        if *count > 1 {
+                            self.fail(format!("job {job_id} completed twice"));
+                        }
+                    }
                     other => self.fail(format!("healed prove: {other:?}")),
                 }
             }
