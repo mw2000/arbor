@@ -649,6 +649,7 @@ dependencies = [
  "arbor-policy",
  "arbor-server",
  "arbor-store",
+ "arbor-verify",
  "ed25519-dalek",
  "jolt-inlines-sha2",
 ]

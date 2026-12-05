@@ -81,6 +81,9 @@ pub struct Scenario {
     pub store_fault_per_mille: u32,
     pub crash_per_mille: u32,
     pub prover_fault_per_mille: u32,
+    /// Chance per process start that the prover's Dory cache or guest build is not the pinned
+    /// one, so its verifier key differs from the pin.
+    pub misconfigured_per_mille: u32,
     /// Unpoliced logs: chance per step that another writer appends.
     pub foreign_per_mille: u32,
     pub provoke: Option<Provoke>,
@@ -120,6 +123,7 @@ impl Scenario {
             // seeds inject prover failures.
             prover_fault_per_mille: if policed { 0 } else { rate(prng, 100) },
             foreign_per_mille: if policed { 0 } else { rate(prng, 100) },
+            misconfigured_per_mille: rate(prng, 300),
             provoke,
             fork: !policed && !calm && prng.chance(150),
         }
@@ -135,6 +139,8 @@ pub struct Summary {
     pub submitted: u64,
     pub rejected: u64,
     pub crashes: u64,
+    /// Process starts whose prover key was not the pin, so the prover refused to start.
+    pub refused_starts: u64,
     pub store_faults: u64,
     pub log_faults: u64,
     pub mismatches: u64,
@@ -147,7 +153,7 @@ impl std::fmt::Display for Summary {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(
             f,
-            "seed {} {}: {} steps, {} submitted, {} rejected, {} crashes, {} store faults, \
+            "seed {} {}: {} steps, {} submitted, {} rejected, {} crashes ({} refused prover starts), {} store faults, \
              {} log faults, {} mismatches detected, incident {:?}, tree {}, {} proofs",
             self.seed,
             if self.policed { "policed" } else { "open" },
@@ -155,6 +161,7 @@ impl std::fmt::Display for Summary {
             self.submitted,
             self.rejected,
             self.crashes,
+            self.refused_starts,
             self.store_faults,
             self.log_faults,
             self.mismatches,
@@ -165,10 +172,23 @@ impl std::fmt::Display for Summary {
     }
 }
 
-/// Runs the guest's computation natively, failing on demand.
+/// Runs the guest's computation natively, failing on demand. Its "proof" is the verifier key
+/// ID of the Dory setup and guest it was started with, so the store shows which key made it.
 #[derive(Clone)]
 pub struct StubProver {
     faults: Arc<Mutex<(Prng, u32)>>,
+    key_id: Arc<Mutex<[u8; 32]>>,
+}
+
+/// The pinned append verifier key ID (`arbor_verify::APPEND_VERIFIER_KEY_ID`) as bytes.
+fn pinned_key_id() -> [u8; 32] {
+    let hex = arbor_verify::APPEND_VERIFIER_KEY_ID;
+    assert_eq!(hex.len(), 64);
+    let mut key = [0u8; 32];
+    for (index, byte) in key.iter_mut().enumerate() {
+        *byte = u8::from_str_radix(&hex[index * 2..index * 2 + 2], 16).expect("hex pin");
+    }
+    key
 }
 
 impl Prover for StubProver {
@@ -181,7 +201,8 @@ impl Prover for StubProver {
             }
         }
         let statement = guest::append_checked(witness).map_err(|e| format!("{e:?}"))?;
-        Ok(AppendProof::new(statement, vec![0xAB]))
+        let key_id = *self.key_id.lock().expect("prover lock");
+        Ok(AppendProof::new(statement, key_id.to_vec()))
     }
 }
 
@@ -271,6 +292,9 @@ struct Sim {
     log: SimLog,
     store: FaultyStore,
     prover: StubProver,
+    /// Whether the prover passed the startup pin check. Like the service and `arbor-prover`, a
+    /// prover whose verifier key is not the pin refuses to start, and proves nothing.
+    prover_started: bool,
     node: SimNode,
     ledger: Option<Ledger>,
     // What the simulator observed, checked against the store every step.
@@ -327,6 +351,7 @@ impl Sim {
         };
         let prover = StubProver {
             faults: Arc::new(Mutex::new((prng.fork(3), scenario.prover_fault_per_mille))),
+            key_id: Arc::new(Mutex::new(pinned_key_id())),
         };
         let node = Node::new(
             log.clone(),
@@ -349,6 +374,7 @@ impl Sim {
             log,
             store,
             prover,
+            prover_started: true,
             node,
             ledger,
             told: BTreeMap::new(),
@@ -378,6 +404,14 @@ impl Sim {
 
     fn restart(&mut self) {
         self.summary.crashes += 1;
+        let key_id = if self.prng.chance(self.scenario.misconfigured_per_mille) {
+            self.prng.bytes32()
+        } else {
+            pinned_key_id()
+        };
+        *self.prover.key_id.lock().expect("prover lock") = key_id;
+        self.prover_started = key_id == pinned_key_id();
+        self.summary.refused_starts += u64::from(!self.prover_started);
         self.node = Node::new(
             self.log.clone(),
             self.log.clone(),
@@ -572,6 +606,9 @@ impl Sim {
     }
 
     fn prove(&mut self) {
+        if !self.prover_started {
+            return;
+        }
         match self.node.prove_step() {
             Ok(ProveOutcome::Failed { job_id, error }) => {
                 if self.scenario.prover_fault_per_mille == 0 {
@@ -661,6 +698,12 @@ impl Sim {
                     let statement = &proof.statement;
                     if statement.root_old != job.root_old || statement.root_new != job.root_new {
                         self.fail(format!("job {} stored a proof of another range", job.id));
+                    }
+                    if proof.proof_bytes != pinned_key_id() {
+                        self.fail(format!(
+                            "job {}'s proof was made under an unpinned key",
+                            job.id
+                        ));
                     }
                     if recorded.is_some_and(|recorded| *recorded != proof) {
                         self.fail(format!("job {}'s proof changed", job.id));
@@ -791,6 +834,7 @@ impl Sim {
         self.log.state().faults = LogFaults::default();
         self.store.faults.lock().expect("faults").rate_per_mille = 0;
         self.prover.faults.lock().expect("prover").1 = 0;
+        self.scenario.misconfigured_per_mille = 0;
         self.restart();
         for _ in 0..HEAL_ROUNDS_MAX {
             self.clock_ms += REQUEUE_INTERVAL_MS;
