@@ -277,3 +277,255 @@ fn directory_store_survives_reopen() {
     ));
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+mod attesting {
+    use super::*;
+    use arbor_core::{AppendStatement, PolicyStatement, APPEND_STATEMENT_VERSION};
+    use arbor_proof_file::ProofFile;
+
+    const KEY_ID: [u8; 32] = [0xab; 32];
+    const POLICY: [u8; 32] = [0x50; 32];
+
+    /// Accepts every proof except those whose bytes are `b"bad"`.
+    struct FakeVerifier(String);
+
+    impl AppendVerifier for FakeVerifier {
+        fn key_id(&self) -> &str {
+            &self.0
+        }
+        fn verify(&self, proof: &arbor_core::AppendProof) -> Result<bool, String> {
+            Ok(proof.proof_bytes != b"bad")
+        }
+    }
+
+    fn genesis() -> Hash {
+        arbor_policy::State::genesis_commitment().0
+    }
+
+    fn proof(old: u64, new: u64, state_before: Hash, state_after: Hash) -> ProofFile {
+        ProofFile {
+            statement: AppendStatement {
+                version: APPEND_STATEMENT_VERSION,
+                root_old: root(&leaf_hashes(old)),
+                root_new: root(&leaf_hashes(new)),
+                tree_size_old: old,
+                tree_size_new: new,
+                leaf_mode: arbor_core::LeafMode::Committed,
+                policy: Some(PolicyStatement {
+                    policy_id: POLICY,
+                    state_before,
+                    state_after,
+                    window_not_before: NOW_S - 100,
+                    window_not_after: NOW_S - 1,
+                    entry_count: (new - old) as u32,
+                }),
+            },
+            verifier_key_id: KEY_ID,
+            proof_bytes: b"proof".to_vec(),
+            policy_bytes: None,
+            anchor: None,
+        }
+    }
+
+    fn attesting(require: bool) -> (TestLog, Witness<MemoryStore>) {
+        let (log, witness) = witness(false);
+        let config = AttestConfig {
+            verifier: Box::new(FakeVerifier(attest::hex(&KEY_ID))),
+            policies: vec![POLICY],
+            require_proof: if require {
+                vec![log.origin.clone()]
+            } else {
+                vec![]
+            },
+        };
+        (log, witness.with_attestation(config).unwrap())
+    }
+
+    /// Check the attestation note's signature with the published vkey.
+    fn attestation_text(witness: &Witness<MemoryStore>, note: &[u8]) -> String {
+        let key = witness.attestation_key().verifier_key();
+        let parsed = Note::parse(note).unwrap();
+        assert_eq!(parsed.signatures.len(), 1);
+        assert!(key.matches(&parsed.signatures[0]));
+        let arbor_tiles::note::KeyAlgorithm::Ed25519(public) = key.algorithm else {
+            panic!("attestation keys are Ed25519")
+        };
+        let signature =
+            ed25519_dalek::Signature::from_slice(&parsed.signatures[0].signature).unwrap();
+        public
+            .verify_strict(parsed.text.as_bytes(), &signature)
+            .unwrap();
+        parsed.text
+    }
+
+    #[test]
+    fn attests_a_proven_chain_and_continues_it() {
+        let (log, witness) = attesting(false);
+        let s1 = [1; 32];
+        let s2 = [2; 32];
+        let proofs = [proof(0, 5, genesis(), s1), proof(5, 9, s1, s2)];
+        let (lines, note) = witness
+            .attest(&request(&log, 0, 9), &proofs, NOW_S)
+            .unwrap();
+        client_verifies(&witness, &checkpoint(&log, 9), &lines, 1);
+        let text = attestation_text(&witness, &note);
+        assert!(text.starts_with("arbor-attestation/v1\nwitness witness.example/w\n"));
+        assert!(text.contains("\nattested-since 0\n"));
+        assert!(text.contains(&format!("\npolicy {}\n", attest::hex(&POLICY))));
+        assert!(text.contains("\nproofs 2\n"));
+        // Served to monitors, and the next batch continues from s2.
+        let served = witness
+            .monitored_attestation(&origin_hash(&log.origin))
+            .unwrap();
+        assert_eq!(served, Some(note));
+        let (_, note) = witness
+            .attest(&request(&log, 9, 12), &[proof(9, 12, s2, [3; 32])], NOW_S)
+            .unwrap();
+        let text = attestation_text(&witness, &note);
+        assert!(text.contains("\nold 9 ") && text.contains("\nnew 12 "));
+        assert!(text.contains("\nattested-since 0\n"));
+        let head = witness.state(&log.origin).unwrap().unwrap().head.unwrap();
+        assert_eq!((head.since_size, head.state_after), (0, [3; 32]));
+    }
+
+    #[test]
+    fn rejects_unproven_or_unlinked_growth() {
+        let (log, witness) = attesting(false);
+        let s1 = [1; 32];
+        let ok = |p: ProofFile| vec![proof(0, 5, genesis(), s1), p];
+        let cases: Vec<(&str, Vec<ProofFile>)> = vec![
+            ("not genesis", vec![proof(0, 9, [7; 32], s1)]),
+            ("gap", vec![proof(0, 5, genesis(), s1), proof(6, 9, s1, s1)]),
+            ("state break", ok(proof(5, 9, [8; 32], s1))),
+            ("short", vec![proof(0, 5, genesis(), s1)]),
+            (
+                "bad proof",
+                ok(ProofFile {
+                    proof_bytes: b"bad".to_vec(),
+                    ..proof(5, 9, s1, s1)
+                }),
+            ),
+            (
+                "other key",
+                ok(ProofFile {
+                    verifier_key_id: [1; 32],
+                    ..proof(5, 9, s1, s1)
+                }),
+            ),
+            ("other policy", {
+                let mut p = proof(5, 9, s1, s1);
+                p.statement.policy.as_mut().unwrap().policy_id = [9; 32];
+                ok(p)
+            }),
+            ("no policy", {
+                let mut p = proof(5, 9, s1, s1);
+                p.statement.policy = None;
+                ok(p)
+            }),
+            ("future window", {
+                let mut p = proof(5, 9, s1, s1);
+                p.statement.policy.as_mut().unwrap().window_not_after = NOW_S + 3601;
+                ok(p)
+            }),
+            ("none", vec![]),
+        ];
+        for (name, proofs) in cases {
+            let error = witness
+                .attest(&request(&log, 0, 9), &proofs, NOW_S)
+                .unwrap_err();
+            assert_eq!(error.http_status(), 422, "{name}: {error}");
+        }
+        // Nothing was stored, so the valid chain still attests.
+        assert_eq!(witness.state(&log.origin).unwrap(), None);
+        let proofs = [proof(0, 5, genesis(), s1), proof(5, 9, s1, s1)];
+        witness
+            .attest(&request(&log, 0, 9), &proofs, NOW_S)
+            .unwrap();
+    }
+
+    #[test]
+    fn required_logs_need_proofs_to_grow() {
+        let (log, witness) = attesting(true);
+        // A baseline at first contact and a same-size refresh are allowed.
+        witness.add(&request(&log, 0, 5), NOW_S).unwrap();
+        witness.add(&request(&log, 5, 5), NOW_S).unwrap();
+        let unproven = witness.add(&request(&log, 5, 9), NOW_S).unwrap_err();
+        assert_eq!(unproven.http_status(), 403);
+        // The baseline was not attested, so the chain starts at 5 with any state.
+        let (_, note) = witness
+            .attest(
+                &request(&log, 5, 9),
+                &[proof(5, 9, [4; 32], [5; 32])],
+                NOW_S,
+            )
+            .unwrap();
+        assert!(attestation_text(&witness, &note).contains("\nattested-since 5\n"));
+        assert_eq!(witness.state(&log.origin).unwrap().unwrap().size, 9);
+    }
+
+    #[test]
+    fn unproven_growth_ends_the_attested_chain() {
+        let (log, witness) = attesting(false);
+        let s1 = [1; 32];
+        witness
+            .attest(&request(&log, 0, 5), &[proof(0, 5, genesis(), s1)], NOW_S)
+            .unwrap();
+        witness.add(&request(&log, 5, 5), NOW_S).unwrap();
+        assert!(witness.state(&log.origin).unwrap().unwrap().head.is_some());
+        witness.add(&request(&log, 5, 7), NOW_S).unwrap();
+        let state = witness.state(&log.origin).unwrap().unwrap();
+        assert_eq!((state.head, state.attestation), (None, None));
+        let (_, note) = witness
+            .attest(&request(&log, 7, 9), &[proof(7, 9, [6; 32], s1)], NOW_S)
+            .unwrap();
+        assert!(attestation_text(&witness, &note).contains("\nattested-since 7\n"));
+    }
+
+    #[test]
+    fn attest_requests_round_trip_through_json() {
+        let (log, witness) = attesting(false);
+        let proofs = [proof(0, 5, genesis(), [1; 32])];
+        let body = attest_request_body(&request(&log, 0, 5), &proofs);
+        let response = witness.attest_checkpoint(&body, NOW_S).unwrap();
+        let response: AttestResponse = serde_json::from_slice(&response).unwrap();
+        attestation_text(&witness, response.attestation.as_bytes());
+        assert_eq!(response.cosignatures.lines().count(), 1);
+        for bad in [
+            &b"{}"[..],
+            b"{\"add_checkpoint\":\"x\",\"proofs\":[]}",
+            b"not json",
+        ] {
+            assert_eq!(
+                witness
+                    .attest_checkpoint(bad, NOW_S)
+                    .unwrap_err()
+                    .http_status(),
+                400
+            );
+        }
+    }
+
+    #[test]
+    fn directory_store_keeps_the_head() {
+        let dir = std::env::temp_dir().join(format!("arbor-witness-head-{}", std::process::id()));
+        let log = TestLog::new("example.com/log");
+        let mut state = LogState::from_note(checkpoint(&log, 4)).unwrap();
+        state.head = Some(AttestationHead {
+            since_size: 0,
+            policy_id: POLICY,
+            state_after: [1; 32],
+        });
+        state.attestation = Some(b"note\n".to_vec());
+        DirectoryStore::open(&dir)
+            .unwrap()
+            .compare_and_swap(&log.origin, 0, &state)
+            .unwrap();
+        let loaded = DirectoryStore::open(&dir)
+            .unwrap()
+            .load(&log.origin)
+            .unwrap()
+            .unwrap();
+        assert_eq!(loaded, state);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+}

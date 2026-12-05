@@ -4,14 +4,24 @@ version = "0.1.0"
 edition = "2021"
 description = "C2SP tlog-witness: verify consistency and cosign transparency log checkpoints"
 
+[features]
+# Verify append proofs with arbor-verify (Jolt). Off for tests and DST, which
+# use a fake AppendVerifier.
+jolt = ["dep:arbor-verify"]
+
 [dependencies]
 arbor-core = { path = "../core" }
 arbor-log = { path = "../log" }
+arbor-policy = { path = "../policy" }
+arbor-proof-file = { path = "../proof-file" }
+arbor-verify = { path = "../verify", optional = true }
 arbor-tiles = { path = "../tiles", default-features = false, features = ["ml-dsa"] }
 aws-lc-rs = "1.19"
 base64 = "0.22"
 ed25519-dalek = "2"
 sha2 = "0.10"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
 thiserror = "2"
 
 [dev-dependencies]

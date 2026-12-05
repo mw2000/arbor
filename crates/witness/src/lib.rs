@@ -12,12 +12,14 @@
 //! randomness, as FIPS 204 recommends), so leave it off in simulations that
 //! compare signature bytes.
 
+pub mod attest;
 pub mod feed;
 pub mod store;
 
 use std::collections::BTreeMap;
 
 use arbor_core::{empty_tree_root, verify_consistency, Hash};
+use arbor_proof_file::ProofFile;
 use arbor_tiles::checkpoint::{
     cosignature_message, parse_decimal, parse_hash, subtree_message, CheckpointError,
 };
@@ -31,12 +33,16 @@ use base64::engine::general_purpose::STANDARD as BASE64;
 use base64::Engine as _;
 use ed25519_dalek::{Signer as _, SigningKey};
 
+pub use attest::{AppendVerifier, AttestConfig, AttestationHead, AttestationKey};
 pub use store::{origin_hash, DirectoryStore, LogState, MemoryStore, StoreError, WitnessStore};
 
 /// Most consistency proof lines a request may carry (the spec's limit).
 pub const PROOF_LINES_MAX: usize = 63;
 /// Largest `add-checkpoint` body: the old size line, the proof, and a note.
 pub const ADD_CHECKPOINT_BYTES_MAX: usize = 32 + PROOF_LINES_MAX * 45 + 1 + NOTE_BYTES_MAX;
+/// Largest `attest-checkpoint` body: an add-checkpoint body and up to
+/// `ATTEST_PROOFS_MAX` proof files of about 100 KiB each, with headroom.
+pub const ATTEST_REQUEST_BYTES_MAX: usize = 16 << 20;
 /// Most logs one witness serves.
 pub const LOGS_MAX: usize = 4096;
 /// ML-DSA-44 signature size.
@@ -174,6 +180,11 @@ impl WitnessKeys {
         })
     }
 
+    /// The key that signs attestations, derived from the Ed25519 seed.
+    pub fn attestation_key(&self) -> AttestationKey {
+        AttestationKey::derive(&self.name, &self.ed25519.to_bytes())
+    }
+
     /// Verifier keys for clients, Ed25519 first.
     pub fn verifier_keys(&self) -> Vec<VerifierKey> {
         let ed25519 = self.ed25519.verifying_key().to_bytes();
@@ -238,6 +249,15 @@ pub struct Witness<S> {
     /// Origins by lowercase hex SHA-256, for monitoring paths.
     origins_by_hash: BTreeMap<String, String>,
     store: S,
+    attest: Option<AttestConfig>,
+    attestation_key: AttestationKey,
+}
+
+/// What a request establishes once its checkpoint verified and is consistent.
+struct Transition {
+    note: Note,
+    checkpoint: Checkpoint,
+    stored: Option<LogState>,
 }
 
 impl<S: WitnessStore> Witness<S> {
@@ -260,12 +280,34 @@ impl<S: WitnessStore> Witness<S> {
             }
         }
         assert_eq!(by_origin.len(), origins_by_hash.len());
+        let attestation_key = keys.attestation_key();
         Ok(Witness {
             keys,
             logs: by_origin,
             origins_by_hash,
             store,
+            attest: None,
+            attestation_key,
         })
+    }
+
+    /// Also attest proven growth, and for `config.require_proof` logs, cosign
+    /// growth only with a valid proof.
+    pub fn with_attestation(mut self, config: AttestConfig) -> Result<Witness<S>, String> {
+        config.check()?;
+        for origin in &config.require_proof {
+            if !self.logs.contains_key(origin) {
+                return Err(format!(
+                    "--require-proof {origin:?} is not a configured log"
+                ));
+            }
+        }
+        self.attest = Some(config);
+        Ok(self)
+    }
+
+    pub fn attestation_key(&self) -> &AttestationKey {
+        &self.attestation_key
     }
 
     pub fn keys(&self) -> &WitnessKeys {
@@ -301,6 +343,95 @@ impl<S: WitnessStore> Witness<S> {
 
     /// [`Witness::add_checkpoint`] for a parsed request.
     pub fn add(&self, request: &AddRequest, now_s: u64) -> Result<Vec<u8>, AddError> {
+        let transition = self.check(request)?;
+        let grows = request.size_old < transition.checkpoint.size;
+        let baseline = transition.stored.is_none();
+        if grows && !baseline && self.requires_proof(&transition.checkpoint.origin) {
+            return Err(AddError::Forbidden(format!(
+                "this witness cosigns growth of {} only with an append proof",
+                transition.checkpoint.origin
+            )));
+        }
+        // Unproven growth ends the attested chain; no growth keeps it.
+        let (head, attestation) = match (&transition.stored, grows) {
+            (Some(stored), false) => (stored.head, stored.attestation.clone()),
+            _ => (None, None),
+        };
+        self.commit(request, &transition, now_s, head, attestation)
+    }
+
+    /// Handle an attested request: an `add-checkpoint` body plus the proof
+    /// files covering the growth. Returns the cosignature lines and the
+    /// signed attestation note.
+    pub fn attest(
+        &self,
+        request: &AddRequest,
+        proofs: &[ProofFile],
+        now_s: u64,
+    ) -> Result<(Vec<u8>, Vec<u8>), AddError> {
+        let config = self
+            .attest
+            .as_ref()
+            .ok_or_else(|| AddError::BadRequest("this witness does not attest".into()))?;
+        let transition = self.check(request)?;
+        if request.size_old >= transition.checkpoint.size {
+            return Err(AddError::BadRequest("an attestation needs growth".into()));
+        }
+        let root_old = transition
+            .stored
+            .as_ref()
+            .map_or_else(empty_tree_root, |s| s.root_hash);
+        let head = transition.stored.as_ref().and_then(|s| s.head);
+        let attested = attest::check_chain(
+            config,
+            proofs,
+            request.size_old,
+            &root_old,
+            &transition.checkpoint,
+            head.as_ref(),
+            now_s,
+        )
+        .map_err(AddError::Unprocessable)?;
+        let attestation = self.attestation_key.sign(
+            &self.keys.name,
+            &transition.checkpoint,
+            request.size_old,
+            &root_old,
+            &attested,
+            config.verifier.key_id(),
+            now_s,
+        );
+        let lines = self.commit(
+            request,
+            &transition,
+            now_s,
+            Some(attested.head),
+            Some(attestation.clone()),
+        )?;
+        Ok((lines, attestation))
+    }
+
+    /// Handle a `POST /arbor/attest-checkpoint` body:
+    /// `{"add_checkpoint": "<tlog-witness body>", "proofs": [<arbor-proof files>]}`.
+    /// Returns `{"cosignatures": "<lines>", "attestation": "<signed note>"}`.
+    pub fn attest_checkpoint(&self, body: &[u8], now_s: u64) -> Result<Vec<u8>, AddError> {
+        let (request, proofs) = parse_attest_request(body)?;
+        let (lines, attestation) = self.attest(&request, &proofs, now_s)?;
+        let response = AttestResponse {
+            cosignatures: String::from_utf8(lines).expect("signature lines are UTF-8"),
+            attestation: String::from_utf8(attestation).expect("notes are UTF-8"),
+        };
+        Ok(serde_json::to_vec(&response).expect("serializable"))
+    }
+
+    fn requires_proof(&self, origin: &str) -> bool {
+        self.attest
+            .as_ref()
+            .is_some_and(|config| config.require_proof.iter().any(|o| o == origin))
+    }
+
+    /// Verify the checkpoint, the old size, and consistency.
+    fn check(&self, request: &AddRequest) -> Result<Transition, AddError> {
         let note =
             Note::parse(&request.checkpoint).map_err(|e| AddError::BadRequest(e.to_string()))?;
         let checkpoint =
@@ -332,12 +463,31 @@ impl<S: WitnessStore> Witness<S> {
             return Err(AddError::Conflict { size_stored });
         }
         check_consistency(request, &checkpoint, stored.as_ref())?;
+        Ok(Transition {
+            note,
+            checkpoint,
+            stored,
+        })
+    }
 
-        let cosignatures = self.keys.cosign(&note.text, &checkpoint, now_s);
+    /// Cosign and persist atomically.
+    fn commit(
+        &self,
+        request: &AddRequest,
+        transition: &Transition,
+        now_s: u64,
+        head: Option<AttestationHead>,
+        attestation: Option<Vec<u8>>,
+    ) -> Result<Vec<u8>, AddError> {
+        let checkpoint = &transition.checkpoint;
+        let verifier = &self.logs[&checkpoint.origin];
+        let cosignatures = self.keys.cosign(&transition.note.text, checkpoint, now_s);
         let state = LogState {
             size: checkpoint.size,
             root_hash: checkpoint.root_hash,
-            note: cosigned_note(&note, verifier, &cosignatures),
+            note: cosigned_note(&transition.note, verifier, &cosignatures),
+            head,
+            attestation,
         };
         self.store
             .compare_and_swap(&checkpoint.origin, request.size_old, &state)
@@ -347,6 +497,68 @@ impl<S: WitnessStore> Witness<S> {
             })?;
         Ok(format_signatures(&cosignatures))
     }
+
+    /// The latest attestation, served at `GET <prefix>/<origin hash>/attestation`.
+    pub fn monitored_attestation(
+        &self,
+        origin_hash_hex: &str,
+    ) -> Result<Option<Vec<u8>>, StoreError> {
+        let Some(origin) = self.origins_by_hash.get(origin_hash_hex) else {
+            return Ok(None);
+        };
+        Ok(self.store.load(origin)?.and_then(|state| state.attestation))
+    }
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AttestRequestWire {
+    add_checkpoint: String,
+    proofs: Vec<serde_json::Value>,
+}
+
+/// The response to an attested request.
+#[derive(Debug, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct AttestResponse {
+    pub cosignatures: String,
+    pub attestation: String,
+}
+
+/// Parse an `attest-checkpoint` body into the tlog request and proof files.
+pub fn parse_attest_request(body: &[u8]) -> Result<(AddRequest, Vec<ProofFile>), AddError> {
+    let bad = |why: String| AddError::BadRequest(why);
+    if body.len() > ATTEST_REQUEST_BYTES_MAX {
+        return Err(bad("request too large".into()));
+    }
+    let wire: AttestRequestWire =
+        serde_json::from_slice(body).map_err(|e| bad(format!("attest request: {e}")))?;
+    if wire.proofs.is_empty() || wire.proofs.len() > attest::ATTEST_PROOFS_MAX {
+        return Err(bad(format!(
+            "send 1 to {} proofs",
+            attest::ATTEST_PROOFS_MAX
+        )));
+    }
+    let request = AddRequest::parse(wire.add_checkpoint.as_bytes())?;
+    let mut proofs = Vec::with_capacity(wire.proofs.len());
+    for (index, value) in wire.proofs.iter().enumerate() {
+        let bytes = serde_json::to_vec(value).expect("serializable");
+        let file = ProofFile::from_json(&bytes).map_err(|e| bad(format!("proof {index}: {e}")))?;
+        proofs.push(file);
+    }
+    assert_eq!(proofs.len(), wire.proofs.len());
+    Ok((request, proofs))
+}
+
+/// Encode an `attest-checkpoint` body.
+pub fn attest_request_body(request: &AddRequest, proofs: &[ProofFile]) -> Vec<u8> {
+    let add_checkpoint = String::from_utf8(request.to_body()).expect("checkpoint notes are UTF-8");
+    let proofs: Vec<serde_json::Value> = proofs
+        .iter()
+        .map(|p| serde_json::from_str(&p.to_json()).expect("proof files are JSON"))
+        .collect();
+    let body = serde_json::json!({ "add_checkpoint": add_checkpoint, "proofs": proofs });
+    serde_json::to_vec(&body).expect("serializable")
 }
 
 /// The tlog-witness consistency rules, given the request's old size already

@@ -409,9 +409,11 @@ dependencies = [
  "arbor-guest",
  "arbor-log",
  "arbor-policy",
+ "arbor-proof-file",
  "arbor-server",
  "arbor-tiles",
  "arbor-verify",
+ "arbor-witness",
  "ed25519-dalek",
  "getrandom 0.2.17",
  "jolt-sdk",
@@ -600,10 +602,15 @@ version = "0.1.0"
 dependencies = [
  "arbor-core",
  "arbor-log",
+ "arbor-policy",
+ "arbor-proof-file",
  "arbor-tiles",
+ "arbor-verify",
  "aws-lc-rs",
  "base64",
  "ed25519-dalek",
+ "serde",
+ "serde_json",
  "sha2",
  "thiserror",
  "tokio",
@@ -613,6 +620,7 @@ dependencies = [
 name = "arbor-witness-bin"
 version = "0.1.0"
 dependencies = [
+ "arbor-proof-file",
  "arbor-tiles",
  "arbor-witness",
  "aws-lc-rs",

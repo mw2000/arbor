@@ -9,6 +9,8 @@ arbor-server = { path = "../crates/server" }
 arbor-core = { path = "../crates/core" }
 arbor-log = { path = "../crates/log" }
 arbor-tiles = { path = "../crates/tiles" }
+arbor-proof-file = { path = "../crates/proof-file" }
+arbor-witness = { path = "../crates/witness", features = ["jolt"] }
 tonic = "0.12"
 tokio = { version = "1", features = ["full"] }
 serde = { version = "1", features = ["derive"] }
@@ -41,3 +43,7 @@ path = "src/certificate_transparency.rs"
 [[example]]
 name = "tessera-tiles"
 path = "src/tessera_tiles.rs"
+
+[[example]]
+name = "attesting-witness"
+path = "src/attesting_witness.rs"
