@@ -1,70 +1,97 @@
-# Private append proofs (format v2)
+# Privacy: committed leaves and private append proofs
 
-An Arbor append proof lets an auditor check that a log only grew, from
-`(root_old, tree_size_old)` to `(root_new, tree_size_new)`, without seeing any
-entry. This page says what is public, what is hidden, and what the auditor must
-still check.
+Arbor's goal is a log whose growth anyone can check and whose entries only
+their owners can read. Two mechanisms get there together:
 
-## Parties
+1. **Committed leaves.** The log never stores an entry. Each leaf is a hiding
+   commitment, `commit_entry(nonce, entry)`, so a reader of the log (anyone,
+   for a tile log) learns nothing about entries.
+2. **Private append proofs.** A zero-knowledge Jolt proof shows that the log
+   grew from `(root_old, tree_size_old)` to `(root_new, tree_size_new)` by
+   appending commitments to entries that satisfy a policy, without revealing
+   the entries, the nonces, or the old frontier.
 
-- **Operator (prover)**: runs the log, holds every entry, and produces proofs.
-- **Auditor (verifier)**: holds the verifier key and a trusted previous root.
-  Receives only `AppendProof { statement, proof_bytes }`.
-- **Entry owner**: knows their own entry and receives an `EntryReceipt`.
+Either alone hides nothing: private proofs over public leaves leak every entry
+to log readers, and committed leaves without a proof say nothing about what
+was committed.
 
-## What each party sees
+## The commitment
 
-| Data | Operator | Auditor | Entry owner |
-| --- | --- | --- | --- |
-| `AppendStatement` (roots, sizes, version, policy statement) | yes | yes | yes, in the receipt |
-| Old frontier | yes | no | no |
-| New entries | yes | no | only their own |
-| Policy rules (`policy_bytes`) | yes | only `policy_id`; the operator publishes the rules separately if auditors should read them | no |
-| Policy state (timestamps, balances) and salts | yes | only salted commitments | no |
-| Inclusion path of one entry | yes | no | yes |
+```text
+leaf  = SHA-256("arbor/leaf/v1" || nonce || entry)      // arbor_core::commit_entry
+nonce = 32 bytes, uniformly random, fresh per entry (OS CSPRNG)
+tree leaf hash = SHA-256(0x00 || leaf)                  // RFC 6962, unchanged
+```
 
-The statement also reveals the batch size, `tree_size_new - tree_size_old`.
+The domain string (13 bytes) and the nonce have fixed lengths, so the
+preimage parses one way. The log stores exactly the 32-byte `leaf`; Trillian,
+tile logs, witnesses, and monitors handle it like any other leaf.
 
-## Mechanism
+- **Hiding:** with a random 32-byte nonce the leaf reveals nothing about the
+  entry, even one an attacker can guess exactly (a yes/no audit flag, a small
+  amount). A reused or predictable nonce breaks this for that entry.
+- **Binding:** opening a leaf to two different entries needs a SHA-256
+  collision, so the operator cannot later swap an entry.
 
-- The guest `prove_append` takes `jolt::PrivateInput<AppendWitness>`. Jolt
-  writes private input to the untrusted-advice region, which the verifier never
-  receives; the generated verifier takes only the public output.
-- Hosts build `jolt-sdk` with the `zk` feature, which turns on BlindFold:
-  sumcheck messages are Pedersen-committed and checked by a folded R1CS, so the
-  proof does not reveal polynomial evaluations of the witness.
-  `Verifier::verify_append` rejects any proof whose claims are not ZK
-  (`VerifyError::NotZeroKnowledge`), so a prover cannot fall back to a
-  transparent proof that might leak the witness.
-- The guest recomputes `root_old` from the private frontier. A prover who
-  makes up a frontier gets a different `root_old`. The proof is still valid for
-  that invented root, so **the auditor must compare `root_old` with a root it
-  already trusts**: the previous proof's `root_new`, or a signed checkpoint.
-  `crates/verify/tests/prove_verify.rs` checks that a proof of a forged
-  frontier does not verify against the real `root_old`.
-- With a policy, the guest runs `arbor_policy::check_batch` over exactly the
-  leaf bytes it appends. A violation panics, and the verifier requires the
-  panic flag to be false, so no proof of a rejected batch exists. Auditors chain
-  `state_after` of one proof to `state_before` of the next, starting from
-  `arbor_policy::State::genesis_commitment()`.
+The operator keeps `(entry, nonce)` for every leaf it may need to prove or
+issue a receipt for. Losing a nonce makes that entry unprovable, not exposed.
+
+`LeafMode::Plain` (leaf = entry) remains as an explicit opt-in for logs whose
+leaves are public by design and not under Arbor's control, such as proving
+appends to a third-party Certificate Transparency or Trillian log that Arbor
+only syncs. The mode is part of the public statement, so a verifier always
+knows which one it is checking, and a committed proof does not verify as
+plain or the other way round.
+
+## Who learns what
+
+| Party | Sees | Learns about entries |
+| --- | --- | --- |
+| **Log** (Trillian, tile storage) and anyone who reads it | Leaves (commitments), tree heads, inclusion and consistency proofs | Nothing beyond the count and timing of appends. |
+| **Witnesses and monitors** | Checkpoints, tiles (commitments), consistency proofs | Same as the log: that it is append-only, how fast it grows. No entry content. |
+| **Auditor** (verifier) | `AppendProof { statement, proof_bytes }`, the verifier key | That the log grew from a root it trusts by `k` leaves, each the commitment of an entry satisfying `policy_id`; salted commitments to the policy state before and after. Nothing about any entry, nonce, or the frontier. |
+| **Entry owner** | Their `EntryReceipt`: statement, inclusion path, their nonce; their entry | That their entry is in the log at `leaf_index` under a verified root. Siblings on the path are hashes of other entries' commitments, so nothing about other entries. |
+| **Operator** (prover) | Every entry, nonce, policy state, salt | Everything. It is trusted for confidentiality, not for integrity. |
+
+What remains public everywhere: the number of entries per batch and the
+times batches are appended. The policy's rules are public only if the
+operator publishes the policy bytes behind `policy_id`.
+
+## What the proof guarantees
+
+- **Leaves match the policed entries.** In committed mode the guest
+  recomputes each leaf from `(nonce, entry)` and runs the policy over the same
+  `entry` bytes. The operator cannot append a commitment to one entry while
+  the policy checks another.
+- **History is bound.** The guest computes `root_old` from the private
+  frontier. A proof over an invented history has a different `root_old`, so
+  an auditor who compares `root_old` with a root it already trusts (the
+  previous proof's `root_new`, or a signed checkpoint) rejects it. The
+  auditor must make that comparison; the proof alone says only that some log
+  with that root grew.
+- **Zero knowledge.** Hosts build `jolt-sdk` with the `zk` feature (BlindFold)
+  and `Verifier::verify_append` rejects non-ZK proofs, so the proof bytes do
+  not leak the witness.
+- **No proof of a rejected batch.** A policy violation or malformed witness
+  makes the guest panic, and verifiers require the panic flag to be false.
 
 ## Receipts
 
-`BatchTree::new(&witness)` builds every node an inclusion proof for a new entry
-needs: the old frontier plus the nodes above the new leaves. The operator gives
-each entry owner `EntryReceipt { statement, inclusion }`. The owner checks it
-with `verify_receipt(&receipt, entry_bytes)` after verifying (or obtaining from
-the auditor) the append proof for `statement`. The receipt reveals sibling
-hashes, which are hashes of other entries; RFC 6962 leaf hashes are not salted,
-so an owner who can guess a neighbouring entry exactly can confirm the guess.
-Logs with low-entropy entries should add a random nonce to each entry.
+`BatchTree::new(&witness).receipt(&statement, leaf_index)` returns an
+`EntryReceipt` with the owner's nonce. The owner checks it with
+`verify_receipt(&receipt, entry)`, which recomputes the commitment and the
+inclusion path to `root_new`, after verifying (or obtaining from an auditor
+they trust) the append proof for `statement`. A receipt opens exactly one
+leaf: give it only to that entry's owner.
 
 ## Limits and non-goals
 
+- The operator sees everything. Arbor protects entries from the log's
+  readers and from auditors, not from the operator.
 - Batch size and timing are public.
-- The prover is not constant-time (Jolt's own warning); run it on hardware the
+- The prover is not constant-time (Jolt's own caveat); run it on hardware the
   operator controls.
 - The verifier key commits to the guest program, including its policy code.
-  Publish `Verifier::key_id()` so auditors know they check the right program.
-- Bundles from format v1, which carried the frontier and leaves in plain text,
-  no longer parse (`#[serde(deny_unknown_fields)]`).
+  Publish `Verifier::key_id()` so auditors check the right program.
+- Older formats do not parse: statement version 1 carried entries in plain
+  text, and version 2 had no `leaf_mode`.

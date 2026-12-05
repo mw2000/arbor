@@ -11,7 +11,9 @@ Both are JSON documents. The Rust types are in `crates/proof-file`
 (`arbor-proof-file`), which has no Jolt dependency, so any tool can read the
 files: the `arbor` CLI, `arbor-witness`, or a script.
 
-This page is the specification. Its version is 1 for both formats.
+This page is the specification. Its version is 2 for both formats. Version 2
+adds `statement.leaf_mode` and the receipt `nonce`: the log stores entry
+commitments, not entries (see `docs/privacy.md`).
 
 ## Rules for readers
 
@@ -40,18 +42,19 @@ A file that parses is not yet trusted. Parsing checks shape only. Checking
 the proof, the policy hash, the anchor, and the chain is the verifier's job;
 see [What a verifier checks](#what-a-verifier-checks).
 
-## Proof file (`arbor-proof`, version 1)
+## Proof file (`arbor-proof`, version 2)
 
 ```json
 {
   "format": "arbor-proof",
-  "version": 1,
+  "version": 2,
   "statement": {
-    "version": 2,
+    "version": 3,
     "tree_size_old": 0,
     "tree_size_new": 3,
     "root_old": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
     "root_new": "9a1f…",
+    "leaf_mode": "committed",
     "policy": {
       "policy_id": "5c0e…",
       "state_before": "1b7d…",
@@ -76,7 +79,8 @@ see [What a verifier checks](#what-a-verifier-checks).
 | Field | Meaning |
 | --- | --- |
 | `statement` | The public `arbor_core::AppendStatement`, exactly what the Jolt guest committed to. The zero-knowledge proof attests to it and nothing else. |
-| `statement.version` | Statement format version. Version 2 (current) hides the frontier and the leaves. |
+| `statement.version` | Statement format version. Version 3 (current) hides the frontier and the entries and records `leaf_mode`. |
+| `statement.leaf_mode` | `"committed"`: each appended leaf is `SHA-256("arbor/leaf/v1" \|\| nonce \|\| entry)` for a random 32-byte nonce, and the policy ran over the entries. `"plain"`: each leaf is the entry itself, for logs whose leaves are public anyway. |
 | `statement.tree_size_old`, `root_old` | The tree the batch starts from. A verifier must compare these with a root it already trusts: the previous batch's `root_new`, or the empty tree at size 0. |
 | `statement.tree_size_new`, `root_new` | The tree after appending `tree_size_new - tree_size_old` leaves. |
 | `statement.policy` | `null` when no policy was checked. Otherwise: the policy ID; salted commitments to the private policy state before and after the batch; the public timestamp window; and the number of entries checked. |
@@ -121,7 +125,7 @@ Trillian stopped signing log roots, so this anchor is not self-certifying.
 a consistency proof from the anchored size to the log's current root. Without
 `--log`, the report marks a Trillian anchor as unverified.
 
-## Receipt file (`arbor-receipt`, version 1)
+## Receipt file (`arbor-receipt`, version 2)
 
 The operator gives one receipt to the owner of each entry. Nobody else
 receives it.
@@ -129,11 +133,12 @@ receives it.
 ```json
 {
   "format": "arbor-receipt",
-  "version": 1,
-  "statement": { "version": 2, "tree_size_old": 0, "tree_size_new": 3, "...": "same as the proof file" },
+  "version": 2,
+  "statement": { "version": 3, "leaf_mode": "committed", "...": "same as the proof file" },
   "leaf_index": 1,
   "inclusion": ["5d2c…", "ab31…"],
-  "entry": "6172626f722f6531…"
+  "entry": "6172626f722f6531…",
+  "nonce": "8f3e…"
 }
 ```
 
@@ -142,11 +147,12 @@ receives it.
 | `statement` | The statement of the batch that appended the entry. It must equal the `statement` of a proof file the owner (or an auditor they trust) verified. |
 | `leaf_index` | The entry's position in the log. |
 | `inclusion` | The RFC 6962 inclusion path from the entry to `statement.root_new`, for a tree of `statement.tree_size_new` leaves. |
-| `entry` | The entry bytes (the log leaf), hex. For a policed log, this is the signed `arbor/e1` envelope. |
+| `entry` | The entry bytes, hex. For a policed log, this is the signed `arbor/e1` envelope. |
+| `nonce` | 32 bytes, hex, when `statement.leaf_mode` is `"committed"`: the log leaf is `SHA-256("arbor/leaf/v1" \|\| nonce \|\| entry)`. `null` in plain mode, where the log leaf is `entry`. A receipt whose nonce presence does not match the mode is invalid. |
 
-The inclusion path contains hashes of other entries. RFC 6962 leaf hashes are
-not salted, so an owner who can guess a neighbouring entry exactly can confirm
-the guess. See `docs/privacy.md`.
+The nonce opens the owner's leaf, so a receipt goes only to that entry's
+owner. In committed mode the other hashes on the inclusion path cover other
+entries' commitments and reveal nothing about those entries.
 
 ## What a verifier checks
 
@@ -154,7 +160,8 @@ the guess. See `docs/privacy.md`.
 order:
 
 1. The file parses (format, version, shapes, limits).
-2. `statement.version` is 2, and `tree_size_new ≥ tree_size_old`.
+2. `statement.version` is 3, and `tree_size_new ≥ tree_size_old`. An auditor
+   that expects a private log also requires `leaf_mode` to be `"committed"`.
 3. `verifier_key_id` equals the ID of the auditor's verifier key.
 4. If there is a policy: `policy` decodes, and its policy ID equals
    `statement.policy.policy_id`. The policy ID also equals the one the

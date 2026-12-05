@@ -37,30 +37,33 @@ arbor/
 
 1. **Sync**: `TrillianSyncer` fetches new leaves from a Trillian log server and appends them to a local `CompactRange` (frontier). The locally computed root is checked against Trillian's signed root.
 
-2. **Prove**: the old frontier and the new leaves (an `AppendWitness`) go to the guest `prove_append` as a Jolt `PrivateInput`. The guest recomputes `root_old` from the private frontier, appends the leaves, optionally checks them against a policy, and outputs only the public `AppendStatement`. Proofs use Jolt's BlindFold zero-knowledge mode (`jolt-sdk` feature `zk`).
+2. **Prove**: the old frontier and the new entries with their nonces (an `AppendWitness`) go to the guest `prove_append` as a Jolt `PrivateInput`. The guest recomputes `root_old` from the private frontier, appends the leaves, optionally checks them against a policy, and outputs only the public `AppendStatement`. Proofs use Jolt's BlindFold zero-knowledge mode (`jolt-sdk` feature `zk`).
 
 3. **Verify**: an auditor runs `arbor_verify::Verifier::verify_append` on an `AppendProof`, which holds only the statement and the proof bytes. The auditor needs the verifier key for the guest program, not the entries.
 
-4. **Receipts**: the prover can hand the owner of each new entry an `EntryReceipt`, an inclusion proof against `root_new`, built locally with `BatchTree`. The owner checks it with `verify_receipt` and their own entry bytes.
+4. **Receipts**: the operator hands the owner of each new entry an `EntryReceipt` (inclusion proof against `root_new` plus that entry's nonce), built locally with `BatchTree::receipt`. The owner checks it with `verify_receipt` and their own entry bytes.
 
-### Append proof format (v2)
+### Append proof format (statement v3)
 
-| Public (`AppendStatement`) | Private (`AppendWitness`, never sent to verifiers) |
+By default the log stores only commitments: each leaf is `commit_entry(nonce, entry) = SHA-256("arbor/leaf/v1" || nonce || entry)` with a fresh random 32-byte nonce, so readers of the log, witnesses, and monitors learn nothing about entries. `LeafMode::Plain` (leaf = entry) is an explicit opt-in for logs whose leaves are public anyway.
+
+| Public (`AppendStatement`) | Private (`AppendWitness`, never sent to verifiers or written to the log) |
 | --- | --- |
-| `version` (= 2) | `frontier_old`: subtree roots of the old tree |
+| `version` (= 3), `leaf_mode` (`committed` or `plain`) | `frontier_old`: subtree roots of the old tree |
 | `root_old`, `tree_size_old` | `tree_size_old` |
-| `root_new`, `tree_size_new` | `leaves_new`: every appended entry |
+| `root_new`, `tree_size_new` | `entries_new`: every appended entry, with its nonce in committed mode |
 | `policy`: `None`, or `policy_id`, `state_before`, `state_after` (salted commitments), the timestamp window, `entry_count` | `policy`: policy bytes, policy state, and salts |
 
 What the proof does and does not guarantee:
 
+- In committed mode the guest recomputes every leaf from `(nonce, entry)` and runs the policy over the same entry bytes.
 - `root_old` is computed inside the guest from the private frontier, so a prover cannot claim an append onto a history it invented: a verifier who compares `root_old` with the log's previous checkpoint rejects it.
 - A verifier must check `root_old` against a root it already trusts (the previous proof's `root_new`, or a signed checkpoint). The proof alone says only that some log with that root grew.
-- Version 1 bundles, which carried the frontier and every leaf in plain text, no longer parse.
+- Older statements (v1 carried leaves in plain text, v2 had no `leaf_mode`) no longer parse.
 - The verifier rejects proofs made without zero knowledge.
 - Batch size, `tree_size_new - tree_size_old`, is public.
 
-See [`docs/privacy.md`](docs/privacy.md) for the threat model and [`docs/benchmarks.md`](docs/benchmarks.md) for proving cost (1 leaf: 5.3 s; 1,024 leaves: 98 s, 3.5 GiB; proofs under 100 KB, verified in 0.3 s).
+See [`docs/privacy.md`](docs/privacy.md) for the threat model and [`docs/benchmarks.md`](docs/benchmarks.md) for proving cost (committed mode: 1 entry 5.4 s; 992 entries 120 s, 4.4 GiB; proofs under 100 KB, verified in 0.3 s).
 
 ## Quick start
 
