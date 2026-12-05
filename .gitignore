@@ -21,3 +21,6 @@ Thumbs.db
 # Environment
 .env
 .env.*
+
+# Amp orb portals
+.amp/portals/*

@@ -1,0 +1,94 @@
+# Arbor
+
+Arbor syncs a transparency log (Trillian today, C2SP tlog-tiles next) and proves appends with the
+Jolt zkVM. Goal: a private, provable audit log. Code follows TigerStyle
+(https://github.com/tigerbeetle/tigerbeetle/blob/main/docs/TIGER_STYLE.md), adapted to Rust below.
+Order of priorities: safety, performance, developer experience.
+
+## Layout
+
+| Path | What |
+| --- | --- |
+| `crates/core` | `no_std` Merkle tree, proofs, append types (shared with the guest) |
+| `crates/guest` | Jolt guest program |
+| `crates/verify` | Proof verification |
+| `crates/log` | `LogBackend` (read) and `LogWriter` (submit) traits: what Arbor needs from any log |
+| `crates/trillian` | Trillian `LogBackend` |
+| `crates/store` | Durable job, proof, and checkpoint storage (SQLite) |
+| `crates/server` | gRPC service; sync, job queue, and prover engine and metrics (landing) |
+| `crates/sim` | Deterministic simulation testing (DST) of the engine (landing) |
+| `bin/service` | The `arbor-service-bin` binary |
+
+## Checks
+
+Run before every push (CI runs the same):
+
+```sh
+cargo fmt --all -- --check
+cargo clippy --workspace --all-targets -- -D warnings
+cargo test --workspace
+just dst                      # DST seed sweep, once crates/sim lands
+```
+
+`just ci` runs all but `just dst`. Tests that need Docker (Trillian) or `--release` proving are
+`#[ignore]`d; run them explicitly when you change that path.
+
+## Deterministic simulation testing
+
+`crates/sim` runs the real engine (`arbor_server::node`) against a simulated log, store, clock,
+and prover, all driven by one seed. Faults: dropped, delayed, and failed RPCs, stale roots, forked
+(equivocating) logs, storage errors, and process crashes with restart from durable state.
+Invariants are checked after every step.
+
+```sh
+just dst                              # sweep seeds 0..200 (just dst 1000 for more)
+cargo run -p arbor-sim -- --seed 42   # replay one seed exactly, prints the event log
+cargo run -p arbor-sim -- --seeds 1000 --start 5000
+```
+
+A failing seed prints its replay command. Every bug DST finds gets a fix plus a regression seed in
+`crates/sim/tests/regressions.rs`. Simulated code must stay deterministic: no wall clock, no OS
+randomness, no `HashMap` iteration in decisions, no threads or real I/O inside the engine. Time and
+randomness come in through `Clock` and the seeded PRNG.
+
+## TigerStyle Rust rules
+
+**Assertions.** Assert preconditions, postconditions, and invariants in every non-trivial
+function, aiming for two or more per function. Assert both the positive space (what must hold)
+and the negative space (what must not). Split compound assertions: `assert!(a); assert!(b);` over
+`assert!(a && b)`. Use `assert!` for programmer errors (they stay on in release); return `Err` for
+bad input from users, the network, or disk. Never `unwrap()` data from outside the process.
+
+**Limits.** Everything has a bound, written as a named `const` with a unit suffix where useful
+(`MAX_LEAVES_PER_JOB`, `SYNC_BATCH_LEAVES_MAX`, `JOB_DEADLINE_MS`). Every loop has a fixed upper
+bound; a loop that waits (polling, retry) counts attempts against a constant and fails when it
+runs out. Every queue and buffer has a capacity and rejects or applies backpressure when full.
+Validate sizes from the network before allocating.
+
+**Memory.** No unbounded allocation on hot paths (sync, prove, RPC). Pre-size with
+`Vec::with_capacity` from a bounded count. Do not grow collections from untrusted lengths.
+
+**Control flow.** Simple and explicit: no recursion, few levels of nesting, early returns. Keep
+functions short (aim under 70 lines). Push `if`s up and `for`s down: callers decide, leaf
+functions compute. Handle every error; do not discard `Result`s with `let _ =` unless a comment
+says why it is safe.
+
+**State.** Durable state changes before effects that depend on it (outbox). Every state machine
+lists its states in one enum and every transition in one place. Crashes may happen between any
+two writes; recovery must converge.
+
+**Naming.** `snake_case` with units and qualifiers last, largest first: `latency_ms_max`,
+`tree_size_old`. No abbreviations except well-known ones (`rpc`, `id`). Name things after what
+they are in the domain (leaf, root, checkpoint, job), not after their type.
+
+**Dependencies.** Few. Prefer `std`. Ask before adding a large dependency.
+
+**Observability.** Every RPC, sync step, prove, and store call runs in a `tracing` span with its
+sizes and IDs. Every new failure mode gets a Prometheus counter in `arbor_server::metrics`.
+
+## Workflow
+
+- Push to `main` directly. Rebase on `origin/main` first and run the checks above. Never
+  force-push.
+- Small, logical commits with conventional prefixes (`feat:`, `fix:`, `test:`, `chore:`).
+- Orbs: `.agents/setup` installs the pinned toolchain (`rust-toolchain.toml`) and `protoc`.

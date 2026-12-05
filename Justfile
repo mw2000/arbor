@@ -42,6 +42,10 @@ test:
 test-crate crate:
     cargo test -p {{crate}}
 
+# Deterministic simulation: sweep seeds (just dst 1000), replay one with: cargo run -p arbor-sim -- --seed N
+dst seeds="200":
+    cargo run --release -p arbor-sim -- --seeds {{seeds}}
+
 # Run only arbor-core tests (no external deps needed)
 test-core:
     cargo test -p arbor-core

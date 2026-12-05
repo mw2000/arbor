@@ -1,0 +1,37 @@
+#!/usr/bin/env bash
+# Orb setup for Arbor: pinned Rust toolchain, protoc, just, and fetched crates.
+# Idempotent: a warm run only checks that everything is present.
+set -euo pipefail
+
+repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+cd "$repo_root"
+
+step() { echo "==> $1 ($(date +%T))"; }
+
+step "system packages"
+packages=(protobuf-compiler libprotobuf-dev just pkg-config cmake git)
+missing=()
+for package in "${packages[@]}"; do
+  dpkg-query -W -f='${Status}' "$package" 2>/dev/null | grep -q "install ok installed" ||
+    missing+=("$package")
+done
+if [ "${#missing[@]}" -gt 0 ]; then
+  sudo apt-get update -qq
+  sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends "${missing[@]}"
+fi
+
+step "rustup"
+if [ ! -x "$HOME/.cargo/bin/rustup" ]; then
+  curl --proto '=https' --tlsv1.2 -sSf --compressed https://sh.rustup.rs |
+    sh -s -- -y --default-toolchain none --profile minimal
+fi
+export PATH="$HOME/.cargo/bin:$PATH"
+
+step "toolchain from rust-toolchain.toml"
+# With no arguments, installs the toolchain, components, and targets the file pins.
+rustup toolchain install
+
+step "cargo fetch"
+cargo fetch --locked || cargo fetch
+
+step "done"
