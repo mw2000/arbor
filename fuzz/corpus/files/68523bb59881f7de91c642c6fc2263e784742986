@@ -1,0 +1,13 @@
+{
+  "format": "arbor-disclosure",
+  "version": 1,
+  "statement": {
+ "query_policy_id"       	: {
+      "balance": {
+  "accond":     { 
+     "at_least": 5  }
+      }
+    }
+  },
+  "disclosure_key_id": "000"
+}

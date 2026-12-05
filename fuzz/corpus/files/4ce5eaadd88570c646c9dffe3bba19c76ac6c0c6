@@ -1,0 +1,13 @@
+{
+  "format": "arbor-receipt",
+  "version": 2,
+  "statement": {
+    "root_old": "b85fcdaf",
+    "leaf_mode":"comed",
+    "policy": null
+  },
+  "leaf_iesion": [
+    "7a621ba14c1c5d"
+  ],
+  "entry": "6172626ffûÿ6ÿÿ22bf2 20202"
+}

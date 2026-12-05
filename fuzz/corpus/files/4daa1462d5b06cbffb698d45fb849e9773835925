@@ -1,0 +1,10 @@
+{
+  "format": "arbor-receipt",
+  "version": 2,
+  "statement": {
+    "version": 9,
+       "root_old": "b856;an",
+    "leaf_mode"	:			"committed",
+    "policy": null
+  }, "entry": "6171"
+}

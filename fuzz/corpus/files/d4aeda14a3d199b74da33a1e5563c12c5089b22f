@@ -1,0 +1,12 @@
+{
+  "format": "arbor-receipt",
+  "version": 2,
+  "statement": {
+ 
+    "leaf_mode":									 null
+  },
+  "_ciflandeinclusion": [
+    "6a6a60f91b4315d"
+  ],
+  "nonce": "6172626f2020202"
+}

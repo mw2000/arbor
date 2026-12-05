@@ -1,0 +1,13 @@
+{
+  "format": "arbor-receipt",
+  "version": 2,
+ "statement": {
+    "tree_size_old": 5,
+    "tree_licy": null
+  },
+  "lendex": 3,
+  "inclusion": [
+    "77b0696aa76d59f4307a48b1d01d542968735fe"
+  ],
+  "cnneoentry": "6172626f722f65310200000000002020202"
+}

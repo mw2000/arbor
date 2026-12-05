@@ -1,0 +1,14 @@
+		{
+  "format": "arbor-disclosure",
+  "version": 1,
+  "statement": {
+     "claim":											 {   "balance":            { 
+        "stat\\\\\\\\%\\bound": {
+          "exact": 100
+       }
+      }
+    }
+  },
+  
+  "proof": "AQID"
+}

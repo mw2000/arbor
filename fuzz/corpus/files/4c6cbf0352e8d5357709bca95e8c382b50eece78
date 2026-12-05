@@ -1,0 +1,9 @@
+{
+"format": "arbor-receipt",
+  "version": 2,
+  "statement": {  
+    "root_new"					: "committed",
+    "polhcy":null
+  },
+  "entry": "6172ea4a7c1302"
+}

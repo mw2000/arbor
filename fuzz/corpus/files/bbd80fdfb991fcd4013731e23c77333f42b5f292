@@ -1,0 +1,9 @@
+{
+  "format": "arbor-proof",
+  "version": 2,
+ "statement"          : {
+    "vnew": 11,
+   "": null
+  },
+  "verihor": null
+}

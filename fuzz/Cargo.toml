@@ -1,0 +1,83 @@
+[package]
+name = "arbor-fuzz"
+version = "0.0.0"
+edition = "2021"
+publish = false
+description = "cargo-fuzz targets for every decoder that reads prover-supplied or untrusted bytes (see README.md)."
+
+[package.metadata]
+cargo-fuzz = true
+
+# Its own workspace: libFuzzer needs nightly and sanitizer flags, so these
+# targets stay out of `cargo test --workspace`.
+[workspace]
+members = ["."]
+
+[dependencies]
+libfuzzer-sys = "0.4"
+arbor-core = { path = "../crates/core" }
+arbor-policy = { path = "../crates/policy" }
+arbor-disclosure = { path = "../crates/disclosure" }
+arbor-proof-file = { path = "../crates/proof-file", features = ["disclosure"] }
+jolt-sdk = { git = "https://github.com/a16z/jolt", rev = "00df7b6712cb5a79ecbdb4fb4c52ae9f4b050b8d", features = ["host", "zk"] }
+postcard = { version = "1", default-features = false, features = ["alloc"] }
+ed25519-dalek = { version = "2.1", default-features = false }
+
+[patch.crates-io]
+ark-bn254 = { git = "https://github.com/a16z/arkworks-algebra", branch = "dev/twist-shout" }
+ark-ff = { git = "https://github.com/a16z/arkworks-algebra", branch = "dev/twist-shout" }
+ark-ec = { git = "https://github.com/a16z/arkworks-algebra", branch = "dev/twist-shout" }
+ark-serialize = { git = "https://github.com/a16z/arkworks-algebra", branch = "dev/twist-shout" }
+jolt-optimizations = { git = "https://github.com/a16z/arkworks-algebra", branch = "dev/twist-shout" }
+
+[profile.release]
+debug = 1
+
+[[bin]]
+name = "append_witness"
+path = "fuzz_targets/append_witness.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "policy_state"
+path = "fuzz_targets/policy_state.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "policy"
+path = "fuzz_targets/policy.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "leaves"
+path = "fuzz_targets/leaves.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "disclosure_input"
+path = "fuzz_targets/disclosure_input.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "query_policy"
+path = "fuzz_targets/query_policy.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "files"
+path = "fuzz_targets/files.rs"
+test = false
+doc = false
+bench = false

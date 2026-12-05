@@ -1,0 +1,143 @@
+# Soundness: what each public statement field guarantees
+
+This is the map from every field a verifier reads to the guest check that
+binds it, and what a **malicious prover** can and cannot make it say. The
+prover is the operator: it controls the whole private witness (the old
+frontier, every entry and nonce, the policy bytes, the policy state bytes,
+both salts, and the window), chooses which leaves to prove, and can run the
+guest as often as it likes. It cannot forge a Jolt proof for a run that
+panics, and it cannot change the guest program.
+
+Section "Findings" lists what this review found that the guests do not
+bind; each has a status.
+
+## Assumptions
+
+1. **Pinned program.** The verifier uses its own verifier key, rebuilt from
+   source and pinned (`APPEND_VERIFIER_KEY_ID`, `DISCLOSURE_VERIFIER_KEY_ID`
+   in `arbor-verify`). A proof file's `verifier_key_id` is informational; a
+   proof is never checked under a key the file names.
+2. **Jolt soundness and zero knowledge** (BlindFold, `jolt-sdk` feature
+   `zk`), with the Dory setup derived from the public seed `arbor/dory/v1`.
+   The verifier requires the public panic flag to be false, so a run that
+   rejects its witness proves nothing. The guests take no public input; the
+   statement is the guest's whole public output.
+3. **Hashes.** SHA-256 (RFC 6962 tree, policy IDs, state commitments) and
+   BLAKE3 (leaf v2 commitments, the account tree) are collision resistant.
+   Hiding additionally treats them as random oracles (privacy.md).
+4. **Trusted start.** Append statements prove growth *from* a root; they do
+   not prove the root is the log's. An auditor must start a chain from a root
+   and size it already trusts: the empty tree at size 0 with the genesis
+   policy state `State::genesis_commitment()` (salt zero, public), or a
+   checkpoint it verified itself (log signature, witness cosignatures), with
+   the policy state commitment of the proof that ended there. Everything
+   below is relative to that start. A proof file's `anchor` is not covered
+   by the proof; the auditor checks the checkpoint signature itself.
+
+## Append statement (version 7)
+
+Produced by `arbor_guest::append_checked` (`crates/guest`); every field is
+computed inside the guest from the private witness, never copied from it
+unchecked.
+
+| Field | Bound by | A malicious prover cannot | It can |
+| --- | --- | --- | --- |
+| `version` | Constant `APPEND_STATEMENT_VERSION` in the guest; the verifier rejects any other | Present a v6 (leaf v1) proof as v7 | Nothing |
+| `tree_size_old` | Witness value, checked: `frontier_old.len() == popcount(tree_size_old)` | Claim a size its frontier does not have the shape of | Pick any size; the root below binds it |
+| `root_old` | Recomputed from the private frontier (`CompactRange::root`) | Invent a history: a different frontier gives a different root (SHA-256 collision otherwise) | Prove growth from a root that is not the log's: only the trusted-start check stops this |
+| `tree_size_new` | `tree_size_old + leaf count`, `checked_add`, at most `APPEND_BATCH_LEAVES_MAX` more | Shrink the log or overflow | Append any number of leaves up to the batch limit |
+| `root_new` | RFC 6962 appends of the batch's leaves to the frontier | Claim a root other than the frontier plus exactly these leaves | Choose the leaves (with a policy, only leaves the policy accepts) |
+| `leaf_mode` | The witness's `EntriesNew` variant; committed leaves are recomputed as `commit_entry(nonce, entry)` from the bytes the policy reads | Append a commitment to one entry while the policy checks another | Prove a committed log's leaves as `plain` (the leaves are the 32-byte commitments it knows). Chains require one mode (`ChainRules::leaf_mode`), and with a policy those bytes fail to parse as entries |
+| `policy` | `None` exactly when the witness has no policy | Make a policy statement without running the policy | Omit the policy; `ChainRules` with a policy rejects `None` (`PolicyMissing`) |
+
+### Policy statement
+
+Computed by `arbor_policy::check_batch` over the same entries the tree
+appends (committed mode: the opened entries, whose commitments are the
+appended leaves). The guest asserts `entry_count == leaves appended`,
+`manifest_count <= entry_count`, `transition_index < entry_count`, and that
+the policy changes only at a transition.
+
+| Field | Bound by | A malicious prover cannot | It can |
+| --- | --- | --- | --- |
+| `policy_id` | `SHA-256("arbor/policy-id/v1" ‖ policy_bytes)` of the bytes the guest decoded and enforced; decoding accepts only the canonical encoding (fuzzed: `fuzz/policy`) | Enforce one policy and name another | Use any policy; the chain compares with the required one (`PolicyMismatch`) |
+| `state_before` | `commit(state, salt_before)`: SHA-256 over the state meta, the account-tree root recomputed from the opened accounts and their multiproof, and the salt | Start from a state other than the one committed (fuzzed: partial and full states commit equally; every opened value is bound to the root) | Start from any state; the chain requires the previous `state_after` (`StateNotLinked`) or the genesis commitment |
+| `state_after` | `commit(state after the batch, salt_after)` | Leave a state the rules did not produce | Pick the salt; a fresh one per batch hides whether the state changed |
+| `window_not_before`, `window_not_after` | Witness values, checked `not_before <= not_after`. Manifest and transition times are always checked against it; **entry timestamps only under a time rule** (finding F2) | Put a manifest or transition outside the window; with a time rule, an entry | Choose any window; the auditor's `ChainRules::window` must contain it |
+| `entry_count` | Number of leaves checked; asserted equal to the leaves appended | Skip a leaf | Nothing |
+| `manifest_count` | Leaves accepted as signed manifests | Count an entry as a manifest | Nothing |
+| `entries_pending` | From the state: entries after the last manifest whose digest is not yet checked | Hide pending entries: they carry into the next `state_before` | Leave entries pending at the head; an auditor claiming "every entry was signed" must require 0 at the head it reports |
+| `policy_id_after`, `transition_index` | Set only by a transition leaf signed by the governance quorum of the policy in force, naming its `policy_id`, with a time after the state's last timestamp | Switch policy without the old policy's admins | Nothing beyond what the admins signed |
+| `pending_policy_id`, `pending_effective_time` | From the state: an announced transition not yet in force | Hide an announcement | Nothing |
+
+## Disclosure statement (version 3)
+
+Produced by `arbor_disclosure::disclose` (`crates/disclosure`).
+
+| Field | Bound by | A malicious prover cannot | It can |
+| --- | --- | --- | --- |
+| `version` | Constant; verifiers reject others | Replay a leaf v1 disclosure | Nothing |
+| `query_policy_id` | `SHA-256("arbor/query-policy/v1" ‖ encoding)` of the canonical query policy the guest enforced (fuzzed) | Claim a policy it did not enforce | Use `UNRESTRICTED`: the verifier must compare the ID with the one it expects (`arbor verify-disclosure --query-policy-id`, or `--query-policy` with the policy file) |
+| Balance `state` | Recomputed commitment of the state bytes (full, or a multiproof opening the account) under the witness salt | Name a commitment the opened balance is not in | Use any state it ever committed to; `link_balance` ties it to a batch's `state_after`, and only a state some audited batch left links (finding F5: which batch) |
+| Balance `account`, `bound` | The opened balance satisfies `Exact` or `AtLeast` | Prove a bound the balance misses | Choose which true bound to reveal, within the query policy |
+| Range `root_old`, `tree_size_old`, `root_new`, `tree_size_new` | Rebuilt from the private frontier and every leaf (`apply_append`) | Total a different set of leaves | Pick the range; `link_range` requires it to start at the first audited batch's old root and end at the last one's new root |
+| Range `leaf_mode` | The witness variant | Read a committed log as plain undetected: `link_range` compares modes | Nothing |
+| Range `filter` | Public, applied in the guest | Apply a different filter | Nothing |
+| Range `totals` | Counted over every leaf of the range | Omit a matching entry | Leave entries `entries_unreadable` (not canonical envelopes): a zero count proves non-membership only when that is zero too |
+
+## Cross-context replay
+
+- **Another log.** Statements name no log. A proof for `(R_old, N) → (R_new,
+  N+K)` is valid wherever those roots are trusted, but the roots are hashes
+  of the log's contents, so it says the same true thing about any log with
+  that history. The binding to *this* log is the trusted start (assumption
+  4). Policy states are salted, so two logs' states never share a
+  commitment by accident.
+- **Another policy.** `policy_id` is the hash of the enforced bytes; a proof
+  under policy A never satisfies a requirement for B. Manifests and
+  transitions name their `policy_id` and are rejected under another policy.
+  Entry envelopes do not (finding F3).
+- **Another chain position.** A statement links only where its `root_old`,
+  `tree_size_old` and `state_before` equal the head; replaying an old proof
+  fails `RootNotLinked` or `StateNotLinked`. Within the log, manifests carry
+  a per-signer sequence number and transitions a time after the last leaf, so
+  neither is accepted twice. Entry envelopes carry neither (finding F1).
+- **Another program or leaf format.** The verifier key pins the guest ELF;
+  statement versions separate leaf v1 from leaf v2; `leaf_mode` separates
+  plain from committed.
+
+## Decoders under fuzzing
+
+Every decoder that reads prover-supplied or untrusted bytes has a cargo-fuzz
+target in `fuzz/` (README there), with differential checks where a reference
+exists:
+
+| Target | Decoders | Differential and property checks |
+| --- | --- | --- |
+| `append_witness` | postcard `AppendWitness` (packed `EntriesNew`), as the guest decodes it | Round trip; hashed-first and hash-inside appends agree; every receipt verifies and opens no other entry; admission (`Checker`) and proving (`check_batch`) agree; a partial state proves the full state's statement |
+| `policy_state` | `State::decode`, `PartialState::decode` | Accepted bytes are canonical; partial openings commit like the full tree; every opened balance and flag is bound to the commitment |
+| `policy` | `Policy::decode` | Canonical; the ID is the hash of the bytes |
+| `leaves` | `Entry::parse`, `Manifest::parse`, `Transition::parse` | Total; signed messages are prefixes; signature IDs strictly increasing |
+| `disclosure_input` | postcard `DisclosureInput` | Canonical query policy; balance claims from a full and a partial state agree |
+| `query_policy` | `QueryPolicy::decode` | Canonical |
+| `files` | Proof, receipt, and disclosure JSON files | Total; write and re-read is the identity |
+
+The guest decodes its private input with the same `postcard` and the same
+crates as the native code, so the native targets cover the guest's parsing
+logic. They do not cover the RISC-V build itself; the trace-only benchmark
+(`prove_append`, `ARBOR_BENCH_TRACE_ONLY=1`) asserts the guest's statement
+equals the native one.
+
+## Findings
+
+| # | Finding | Status |
+| --- | --- | --- |
+| F1 | **A signed entry can be appended twice.** An entry envelope's signature covers its timestamp, signer, and fields, but no sequence number, log, or policy. Under a signer + ledger policy without a *strict* time rule, the same signed transfer appended twice passes the policy (checked: no time rule and `strict: false` accept it; `strict: true` rejects it as `TimestampNotMonotonic`). A malicious operator could debit an account twice with one signature. Manifest-covered entries are safe: manifests have per-signer sequence numbers. | Open, needs a policy decision: require a strict time rule with signer + ledger, or add a per-signer sequence to envelopes. Reported to comms. |
+| F2 | **The window binds entry timestamps only under a time rule.** `window_not_before/after` are in every policy statement, but without a `TimeRule` entry timestamps are not checked against it (manifest and transition times always are). A reader of the statement could assume all entries lie in the window. | Documented here; making the window always bind entries is a policy-semantics change, reported with F1. |
+| F3 | **Signed leaves replay across logs.** An entry envelope names no log or policy; a manifest or transition names its policy but no log, and manifest sequence numbers start at 0 in each log. Two logs under the same policy accept each other's signed leaves. Committed entries' nonces differ per log, but the signed bytes do not. | Open, same decision as F1: bind an origin (log ID or policy ID) into signed messages. Reported to comms. |
+| F4 | **`link_range` checks only the ends.** It compares the claim with the first and last statements; that the statements between them form one verified chain in one leaf mode is the caller's job (`arbor-chain::check_links`, as the CLI does). | Documented (API contract). |
+| F5 | **A balance claim is "as of" a batch.** It links to whichever audited batch left its state; a claim about an older state still links. The CLI reports the batches it linked to (`linked_batches`); a verifier wanting the current balance must require the head. | Documented. |
+| F6 | **A multiproof could carry impossible counts** (found by `fuzz/policy_state`). `PartialState::decode` accepted an account count and counterparty count that no state has: one account in the state, onboarded, while the opened account is present but not onboarded. Onboarding the opened account then broke `counterparty_count <= account_count`, an assertion, so the guest panicked. Not a soundness hole: the counts are in the committed meta and the opened values are bound to the root, so such a state never matches a real `state_before`. | Fixed: decode requires the unopened accounts to hold the unopened onboarded ones. Regression test in `partial.rs` and the crash input in `fuzz/corpus/policy_state`. |
+
+Apart from F6, no fuzz target found a crash, a non-canonical encoding that
+decodes, or a differential mismatch (run times in `fuzz/README.md`).

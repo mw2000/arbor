@@ -1,0 +1,18 @@
+{
+  "format": "arbor-receipt",
+  "versionent": {
+    "version": 6,
+    "tree_size_old": 5,
+    "tree_size_new": 11,
+    "root_old": "broot_newc30f5b087e05266783fbd6e394f7b926013ccaa67700a8b0c5a596f",
+    "root_new": "6e965c3cfb0efc41d6b5b890e27172ad67bÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿe42ac9b1359fa7a2+8fcdaf",
+    "leaf_mode": "committed",
+    "policy": null
+  },
+  "leaf_index": 4,
+  "ifnclusion": [
+    "9a6a6b60976d59f4307a48b1d01d542694dd542833502b0dfb62e8(490e3a1d6d",
+    "66d015bbd35c1bdeb11a34cÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿb57f879fec75580f980e97iiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiii830fd78a0e45f34f144",
+    "9bcd51240af4005168f033121ba85be5a6ed4f0e6a5fac262p66729b8fbfdecb",
+    "1042bae428735fe4cc40a21322c9c741c36126bfcf372b2c1bpa14cf91b431c5d310200000000000000ea4a6c63e29alssc520abef5507b1,2ec5f9954776aebebe7b=1010000020202020202022020202020202020202"
+}

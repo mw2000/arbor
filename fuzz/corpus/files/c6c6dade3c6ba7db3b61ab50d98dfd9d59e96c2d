@@ -1,0 +1,32 @@
+{
+  "format": "arbor-disclosure",
+  "version": 1,
+  "statement": {
+    "version": 3,
+    "query_policy_id": [
+      77,
+      101,
+      255,
+        166,
+      217,
+      160,
+      64,
+      93,
+      97,
+      157,
+      83,
+      2,
+      145,
+      166,
+      278,
+      92,
+     113,
+      172,
+      76,
+      238
+    ],
+    "claim": {
+      }
+  },
+  "disclosure_key_id": "0D"
+}

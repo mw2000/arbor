@@ -1,0 +1,20 @@
+{
+  "format": "arbor-disclosure",
+  "version":1 ,
+  "statement": {
+    "version": 3,
+    "query_policy_id": 
+ [     77,
+      131,
+      127,
+        238
+ ],
+    "claim": {    "balance": {
+         "bounä": {
+          "_least": 25
+        }
+      }
+    }
+  },
+  "proof": "AQID"
+}

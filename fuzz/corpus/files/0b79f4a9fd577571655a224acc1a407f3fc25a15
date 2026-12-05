@@ -1,0 +1,64 @@
+{
+  "format": "arbor-disclosure",
+  "version": 1,
+  "statement": {
+    "version": 3,
+    "query_policy_id": [
+      77,
+      101,
+ 255,
+      179,
+      4,
+      100,
+      231,
+      127,
+      66,
+      90,
+      93,
+      30,
+      88,
+      160,
+      64,
+      93,
+      97,
+      157,
+      83,
+      2,
+      144,
+      166,
+      217,
+      92,
+      0,
+      213,
+      163,
+      222,
+      113,
+      172,
+      76,
+      238
+    ],
+    "claim": {
+      "range": {
+        "root_old": [
+       10,
+          150,
+          92,
+       227,
+       4.4E7,
+        205,
+          175
+        ],
+        "tree": "committed",
+        "filter": {
+          "time_not_before": 0,
+              "field": null,
+          "adable": 0,
+          "leaves_manifest": 0,
+          "debits": 1,
+          "credips": 1
+        }
+      }
+    }
+  },
+  "disclosure_key_id": "04040404040404040404040404040404044882942D"
+}

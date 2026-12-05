@@ -1,0 +1,19 @@
+{
+  "format": "arbor-disclosure",
+  "version": 1,
+  "statement": {
+    "version": 3,
+    "query_policy_id": [
+
+      555.55557555938938555963,
+      172,
+      876,
+      238
+    ],
+    "claim": {
+      "balance": {
+         }
+    }
+  },
+  "disy_id": "004040404AQID"
+}

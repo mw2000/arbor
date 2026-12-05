@@ -1,0 +1,14 @@
+{
+  "format": "arbor-disclosure",
+  "version": 1,
+  "statement":
+								 {
+    "v": {
+      "range":
+  {     
+      }
+    }
+  },
+  "did": "040505050lonce050550055",
+  "proof": "AQID"
+}

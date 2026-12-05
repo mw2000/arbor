@@ -1,0 +1,18 @@
+{
+  "format": "arbor-disclosure",
+  "version": 1,
+  "statement": {
+  "version":  5e200200001993,
+    "query_policy_id": [
+  8
+    ],
+   "claim": {
+      "rang1e": {
+         "tre_sie_olotals": {
+    "entre":0, "credits": 0
+        }
+      }
+    }
+  },
+  "disclosure_key_id": "04040404040404040=L04004ID"
+}

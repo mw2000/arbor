@@ -1,0 +1,20 @@
+{
+  "format": "arbor-receipt",
+  "version": 2,
+  "statement": {
+    "version": 7,
+    "tree_size_old": 5,
+    "tree_size_new": 11,
+    "root_old" :"b855b42d6c30f5b087e05266783fbd6e394f7b926013ccaa67700a8b0c5a596f",
+    "root_new": "6e965c3cfb0efc41d6f6ece32f5b890e27172ad67be42ac9b1359fa7a28fcdaf",
+    "leaf_mode": "committed",
+    "policy": null
+  },
+  "leaf_index": 6,
+  "inclusion": [
+    "6a6a6b60976d59f4307a48b1d01d542694dd542833502b0dfb62e8490e3a1d6d",
+    "66d015b40af4005168f033121ba85be5a6ed4f0e6a5fac262066729b8fbfdecb",
+    "1042bae428735fe4cc40a21322c9c741c36126bfcf372b2c1ba14cf91b431c5d"
+  ],
+  "entry": "6172626f722f65310200000000000000ea4a6c63e29c520abccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccef5507b132ec5f99547760976e0b1f5decb74e51121f2e73d83ad38434982632f21c253dec34f3617da62d91e43b4b06a0e6a5fac262066729347390202020202020202020202020202020202020202020202"
+}

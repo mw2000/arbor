@@ -1,0 +1,66 @@
+{
+  "format"    
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+             : "arbor-proof",
+  "version": 2,
+  "statement": {
+    "version": 7,
+    "tree_size_old": 5,
+    "tree_size_new": 11,
+    "root_old": "b855b42d6c30f5b087e0529fa7tted",
+    "policy": null
+  },
+  "verifier_key_id": "060606006060606060602060606060kJCQkJCQkJCQkJ04030000",
+  "anchor" :null
+}

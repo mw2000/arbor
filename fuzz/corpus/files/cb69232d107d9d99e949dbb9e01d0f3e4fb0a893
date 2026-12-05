@@ -1,0 +1,18 @@
+{
+  "format"                                                      : "arbor-disclosure",
+  "version": 1,
+  "statement": {
+    "version": [76,
+    238
+    ],
+    "aim": {
+      "balance": 
+{    "acco_unt": 4,
+        "bound": {
+      "at_st": 50
+        }
+      }
+    }
+  },
+  "disclopur": "00000ID"
+}

@@ -1,0 +1,26 @@
+{
+  "format": "arbor-disclosure",
+  "version": 1,
+  "statement": {
+    "version":  333333333333333333333333333333333333333333333333333330e200200001993,
+    "query_pold": [
+      77,
+          76,
+      238
+    ],
+    "claim": {
+      "range": {
+         "tree_size_old": 5,
+        "tree_size_new": 11,
+        "leaf_mode": "committed",
+           "totals": {
+          "entries_matched": 2,
+       "desbit": 0,
+          "credits": 1
+        }
+      }
+    }
+  },
+  "disclosure_key_id": "0404040404044040400404040404040400505000000000000466174047402",
+  "proof": "AQID"
+}

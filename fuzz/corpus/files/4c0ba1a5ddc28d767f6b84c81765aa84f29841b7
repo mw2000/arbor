@@ -1,0 +1,36 @@
+{
+  "format": "arbor-disclosure",
+  "version": 1,
+  "statement": {
+    "version": 3,
+    "query_policy_id": [
+       231,
+      127,
+      66,
+      90,
+      93,
+      30,
+      88,
+      160,
+      64,
+      93,
+      97,
+      157,
+      83,
+      2,
+      145,
+      166,
+      670,        76,
+      238
+    ],
+    "claim": {
+      "balance": {
+          "account": 5,
+        "bÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿound": {
+          "exact": 100
+        }
+      }
+    }
+  },
+  "disclosure_key_id": "0root_old404040404040400505ID"
+}

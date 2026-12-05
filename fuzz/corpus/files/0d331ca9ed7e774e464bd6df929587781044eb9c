@@ -1,0 +1,24 @@
+{
+  "format": "arbor-proof",
+  "version": 2,
+  "statement": {
+    "version": 7,
+    "tree_size_old": 5,
+    "tree_size_new": 11,
+    "root_old": "b855b42d6c30f5b087e0526678b0c5a596f",
+    "root_new": "5e695c3cfb0efc41d6f6ece32f5b890e27172ad67be42ac9b1359fa7a28fcdaf;",
+    "leaf_mode": "committed",
+    "policy": null
+  },
+  "verifier_key_id": "060606060=-",
+  "policy": "61726310104030000",
+  "anchor":							{
+    "version": 7,
+    "tree_size_ïld": 5,
+    "tree_size_new": 11,
+    "root_old": "b8532f5b890e2717Î–d67be42ac9fa7a28fcdaf;",
+    "leaf_mode": "committed",
+    "policy": null
+  },
+  "verihor":																																																								 null
+}

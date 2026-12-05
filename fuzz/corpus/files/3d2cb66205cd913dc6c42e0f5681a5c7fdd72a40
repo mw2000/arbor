@@ -1,0 +1,16 @@
+{
+"format": "arbor-receipt",
+  "version": 2,
+  "statement": {
+    "version": 7,  "root_new"													
+																					
+									
+												: "cotestate$mentd",
+    "policy": null
+  },
+  "leaf_index": 9,
+  "inclusion": [
+    "69.b431c5d"
+  ],
+  "e*ntry": "6199547760902"
+}

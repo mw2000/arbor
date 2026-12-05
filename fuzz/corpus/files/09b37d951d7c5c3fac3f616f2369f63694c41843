@@ -1,0 +1,22 @@
+{
+  "format": "arbor-disclosure",
+  "version": 1,
+  "statement": {
+    "query_policy_id"   :
+ [   77,
+    8
+    ],
+    "claim": {
+      "balance": {
+        "state": [
+
+    ],
+        "account": 4,
+        "bound": {
+    "at_least": 50
+        }
+      }
+    }
+  },
+  "disclosure_k": "A"
+}

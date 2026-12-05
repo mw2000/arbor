@@ -1,0 +1,9 @@
+{
+  "format": "arbor-receipt",
+  "version": 2,
+  "statement": {
+     "leaf_mode"							:		 "committed",
+    "tree_wpolicy": null
+  },
+  "ry": "6171ea4a7c132ec55d0202020202020020202"
+}

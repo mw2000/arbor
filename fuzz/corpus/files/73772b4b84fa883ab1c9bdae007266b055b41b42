@@ -1,0 +1,15 @@
+{
+  "format": "arbor-proof",
+  "version": 2,
+  "statement": {
+    "version": 7,
+    "tree_size_old": 5,
+    "tree_size_new": 11,
+    "root_old": "b855b42aa67700a8b0c5a596f",
+    "root_new": "6e965c3cfb0e27172ad67be42ac9b1359fa7a28fcdaf",
+    "leaf_mode": "committed",
+    "policy": null
+  },
+  "proof": "CQkJKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKK££££0£¨\fstafstauemmntor£££¨\\\\-\\\\\for££¨\\\\jü£££££0£¨\fstauem\r-r: :-\\\\\fsta£¨\\\\jü££q\r-retruem\r-r: :-\\\\\fsta£¨\\KKKKKKKKKKKC0}00",
+  "anchor": null
+}

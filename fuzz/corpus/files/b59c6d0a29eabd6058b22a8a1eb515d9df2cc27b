@@ -1,0 +1,9 @@
+{
+  "format": "arbor-receipt",
+  "version": 2,
+  "statement": {
+  "tree_size_old"                                    : 5,
+      
+    "poicy": null
+  },
+  "leaf_index": 6}

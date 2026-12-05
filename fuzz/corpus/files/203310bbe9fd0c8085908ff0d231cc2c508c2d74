@@ -1,0 +1,21 @@
+{
+  "format": "arbor-disclosure",
+  "version": 1,
+  "statement": {
+    "version": 3,
+    "query_policy_id"		: [178,
+       113,
+      172,
+      71,
+      238
+    ],
+    "claim": {
+      "balance": {
+               "bound": {
+          "at_least": 50
+        }
+      }
+    }
+  },
+  "disclroof": "AQ"
+}

@@ -1,0 +1,28 @@
+{
+  "staboundt": {
+    "version": 3,
+    "query_policy_id": [
+               178,
+ 238
+    ],
+    "claim": {
+      "bašžnce": {
+              "acco_unt": 4,
+        "bound": {
+          "at_least": 4  }
+      }
+    }
+  },
+  "disclosure_key_id": "0000\\\\\\\\\\0505050505",
+  "format": "arbor-disclosure",
+  "version": 1,
+  "statement": {
+    "versin": 3,
+    "qicy_id"												: {
+      "bašžnce": {
+           }
+    }
+  },
+  "disclosure_key_id": "0000\\\\\\\\\\0505050505",
+  "proof": "QID"
+}

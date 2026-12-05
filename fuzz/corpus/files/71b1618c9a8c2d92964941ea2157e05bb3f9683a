@@ -1,0 +1,16 @@
+{
+  "format": "arbor-disclosure",
+  "version": 1,
+  "statement": {
+    "versioX\\nid": [
+     238
+    ],
+   "claim": {
+      "balance": {
+        "h": 4,
+        "bound": {
+      }     }
+    }
+  },
+  "dmsciosure_key_@id": "000000000000ID"
+}

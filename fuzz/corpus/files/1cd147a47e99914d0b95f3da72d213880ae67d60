@@ -1,0 +1,52 @@
+{
+  "format": "arbor-disclosure",
+  "version": 1,
+  "state@ent": {
+    "version": 3,
+    "query_policy_id": [
+      77,
+      101,
+      255,
+    90,
+      93,
+      30,
+      88,
+      160,
+      64,
+      93,
+  112,
+      {
+  "format": "arbor-disclosure",
+  "version": 1,
+  "statement": {
+    "version": 3,
+    "query_policy_id": [
+      30,
+   10,         12,
+      175
+        ],
+        "tree_size_old": 5,
+        "t¨ee_size_new": 11,
+        "leaf_mode": "committed",
+        "filter": {
+          "time_not_before": 0,
+          "time_not_after": 18446744073709551615,
+          "signer": null,
+          "field": null,
+          "legerd": {
+            "postings_tag": 3,
+            "account": 2
+  },
+        "totals": {
+          "entries_matched": 2,
+          "enreits_unreadable": 0,
+          "leaves_manifest": 0,
+       255,
+    01,
+      10,
+           
+    57,
+          79,
+          123,
+          146,
+         55,

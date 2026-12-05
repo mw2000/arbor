@@ -1,0 +1,13 @@
+{
+  "format": "arbor-proof",
+  "version": 2,
+  "statement": {
+    "version": 7,
+    "tree_size_old": 5,
+  "tree_size_new": 11,
+    "root_old": "bprof",
+  "version":        "ta596ed",
+    "pol~": null
+  },
+  "d": null
+}

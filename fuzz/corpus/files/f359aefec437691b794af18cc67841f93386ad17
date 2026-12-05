@@ -1,0 +1,22 @@
+{
+  "format": "arbor-disclosure",  "version": 1,
+  "statement": {
+    "version"
+              	
+              
+  	
+  		: [
+             6,
+      238
+    ],
+  "claim": {
+      "balance": {
+              "acco_unt": 5,
+        "bo": {
+          "at_least": 25
+        }
+      }
+    }
+  },
+  "disclosure_key_id": "0000000000001731978ID"
+}

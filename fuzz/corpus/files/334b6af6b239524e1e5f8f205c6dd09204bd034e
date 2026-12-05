@@ -1,0 +1,14 @@
+{
+  "format": "arbor-disclosure",
+  "version": 1,
+  "statement": {
+ "query_policy_id": 		 {
+      "balance": {
+    "bound":   
+  {      "exact": 100
+        }
+      }
+    }
+  },
+  "disoof": "AQID"
+}

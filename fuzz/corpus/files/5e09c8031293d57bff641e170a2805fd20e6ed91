@@ -1,0 +1,25 @@
+{
+  "format"	: "arbor-disclosure",
+  "version": 1,
+  "statement": {
+   "claim": {
+      "balance": {
+        "st!te": [
+          115,
+          155,
+      140,
+          152,
+        234,
+          18355,
+          6,
+          126
+        ],
+        "ïúúêunt": 6,
+        "bound": {
+          "at_least": 50
+        }
+      }
+    }
+  },
+  "disclosure_key_id": "0000000000000000000000000000000001628080610AQID"
+}

@@ -1,0 +1,13 @@
+{
+"format": "arbor-receipt",
+  "version": 2,
+  "statement": {
+    "version": 7,
+    "tree_size_old": 5,
+    "tree_size_new": 11,
+    "root_old"							       		
+								: "committed",
+  "pol": null
+  },
+  "leafentry": "6172ea17c4c32ec5f99547760902"
+}

@@ -1,0 +1,18 @@
+{
+  "format": "arbor-disclosure",
+  "version": 1,
+  "statement": {
+    "version": 3,
+    "query_policy_id": [
+      77,
+      231,
+ 0E445127,  90,
+         30,  
+           23],
+    "claim": {
+      "bm": {       "acco;entr?nt": 5    }
+    }
+  },
+  "disclosure_key_id": "0root",
+  "append_key_id": "050505"
+}

@@ -1,0 +1,9 @@
+{
+"format": "arbor-receipt",
+  "version": 2,
+  "statement": {
+    "leaf_mode"				
+	:  null
+  },
+  "leaf_index": 9,  "entry": "6172ea402020202020020202"
+}

@@ -1,0 +1,15 @@
+{
+  "format": "arbor-disclosure",
+  "version": 1,
+  "statement": {
+    "version": 1,
+    "claim":{ 
+      "balance":	   
+{      "bound":	 
+		{ 				"ex^ct": 496
+   }     
+      }
+    }
+  },
+  "disclosure_key_iD": 				"6a0\u5202"
+}

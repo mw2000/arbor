@@ -1,0 +1,12 @@
+{
+  "format": "arbor-proof",
+  "version": 2,
+  "statement": {
+ "root_old": "b8557b926013ccaa6*770096f",
+    "root_new": "5e965c3cfd596f",
+    "root_new": "5e965c3cf67",
+    "policy": null
+  },
+  "v_key_id": "060606060310104030000",
+  "anchor": null
+}

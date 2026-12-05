@@ -1,0 +1,11 @@
+{
+  "format": "arbor-receipt",
+  "version": 2,
+  "statement": {
+  "version": 7,
+    "root_new": "628fcdaf",
+    "leaf_mode" :"committed",
+    "y": null
+  },
+  "ley": "6120203"
+}

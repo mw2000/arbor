@@ -1,0 +1,9 @@
+{
+  "format": "arbor-receipt",
+  "version": 2,
+ "leaf_index": 6,
+  "inclusion":   [
+  "676d59f4301d01d59"
+  ],
+  "entry": "612"
+}

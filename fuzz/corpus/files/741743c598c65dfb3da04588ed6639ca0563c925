@@ -1,0 +1,13 @@
+{
+  "format": "arbor-disclosure",
+  "version": 1,
+  "statement":
+																		 {  "Îlaim": {
+      "range":
+  {  
+      }
+    }
+  },
+  "did": "05050505050505050054",
+  "proof": "AQID"
+}

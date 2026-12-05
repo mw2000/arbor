@@ -1,0 +1,8 @@
+{
+  "format": "arbor-receipt",  "version": 2,
+  "statement": {
+  "tree_size_old"                    : 5,
+    "ticy": null
+  },
+  "leaf_i": "61722020202"
+}

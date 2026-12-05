@@ -1,0 +1,12 @@
+{
+  "format": "arbor-disclosure",
+  "version": 1,
+  "statement": {
+    "version": 3,
+    "query_policy_id": [
+       238
+    ],
+    "claim": {
+       }
+  },  "proof": "AQID"
+}

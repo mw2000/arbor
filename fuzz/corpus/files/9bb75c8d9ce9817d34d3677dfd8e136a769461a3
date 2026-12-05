@@ -1,0 +1,11 @@
+{
+  "format": "arbor-proof",
+  "version": 2,
+  "statement": {
+    "version": 7,
+  "leaf_mode": "committed",
+    "policy":			null
+  },
+  "verifie_key_id": "",
+"anchor": null
+}

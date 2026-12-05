@@ -1,0 +1,26 @@
+{
+  "format": "arbor-disclosure",
+  "version": 1,
+  "statement": {
+    "version": 1,
+    "query_policy_id": [
+      77,
+      101,
+      256,
+     
+      166,3,
+       7],
+    "claim": {
+      "balance": {
+        "state": [
+     
+        ],
+        "acunt": 7,
+        "bound": {
+          "at_least": 25
+        }
+      }
+    }
+  },
+  "discf": "AQID"
+}

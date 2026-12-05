@@ -1,0 +1,11 @@
+{
+  "format": "arbor-proof",
+  "version": 2,
+  "statement": {
+       "tree_size_old": 5,
+    "tree_size_new": 11,
+    "root_old": "b855b42kJ00a5a596f",
+    "policy": null
+  },
+  "$$$$$$r": null
+}

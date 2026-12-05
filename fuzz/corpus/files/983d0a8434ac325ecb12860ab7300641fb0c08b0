@@ -1,0 +1,32 @@
+{
+  "format": "arbor-disclosure",
+  "version": 1,
+  "statement": {
+    "version": 3,
+    "query_policy_id": [
+      77,
+     90,
+      93,      145,
+   	
+ 
+  { 
+  "n": 2,
+  "staxxxxxxxnchor": null
+}
+
+    ],
+    "claim": {
+      "balance": {
+        "state": [
+      2,
+          126
+        ],
+        "ïúúêunt": 4,
+        "bound": {
+          "at_least": 25
+        }      }
+    }
+  },
+  "disclosure_key_id": "04404040404040505050505050505050505050505",
+  "proof": "AQID"
+}

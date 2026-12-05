@@ -1,0 +1,12 @@
+{
+"format": "arbor-receipt",
+  "version": 2,
+  "statement": {
+ "policy"					: "committed",
+    "policy": null
+  },
+  "leaf_indnclusn": [
+    "69.b431c5d"
+  ],
+  "eny": "6160902"
+}
