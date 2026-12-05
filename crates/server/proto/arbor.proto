@@ -43,6 +43,11 @@ service Arbor {
 
   // List summaries of all stored append proofs.
   rpc ListStoredProofs(ListStoredProofsRequest) returns (ListStoredProofsResponse);
+
+  // The owner's receipt for one entry of a completed job: an inclusion proof
+  // against the proved statement, plus the nonce that opens the entry's
+  // commitment. Give it only to the entry's owner.
+  rpc GetReceipt(GetReceiptRequest) returns (GetReceiptResponse);
 }
 
 // ---------------------------------------------------------------------------
@@ -273,4 +278,22 @@ message GetJobStatusResponse {
   // The serialized AppendProof (only set when status is "completed").
   // Same format as ProveAppendResponse.append_proof.
   bytes append_proof = 6;
+}
+
+// ---------------------------------------------------------------------------
+// GetReceipt
+// ---------------------------------------------------------------------------
+
+message GetReceiptRequest {
+  // Job ID returned by SubmitAppend.
+  string job_id = 1;
+  // Position of the entry in the job's request, from 0.
+  uint32 index = 2;
+}
+
+message GetReceiptResponse {
+  // The serialized EntryReceipt (serde JSON): statement, inclusion proof, nonce.
+  bytes receipt = 1;
+  // Index of the entry's leaf in the log.
+  uint64 leaf_index = 2;
 }

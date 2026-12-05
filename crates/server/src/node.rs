@@ -17,11 +17,19 @@
 //!
 //! Proofs cover what the log contains, read back from it, never what a client submitted:
 //! other writers may append concurrently.
+//!
+//! Entries stay private. [`Node::submit`] stores each entry with a caller-supplied random nonce
+//! and sends only `commit_entry(nonce, entry)` to the log. A proof job never mixes our entries
+//! with other writers' leaves: a run of our commitments is proved in committed mode (the
+//! witness holds the openings), a run of foreign leaves in plain mode.
 
 use std::collections::BTreeMap;
 use std::sync::Mutex;
 
-use arbor_core::{hash_rfc6962_leaf, AppendProof, AppendWitness, CompactRange, Hash};
+use arbor_core::{
+    hash_rfc6962_leaf, AppendProof, AppendWitness, BatchTree, CommittedEntry, CompactRange,
+    EntriesNew, EntryReceipt, Hash, LeafMode, Nonce,
+};
 use arbor_log::{LogBackend, LogError, LogWriter, LEAF_BYTES_MAX, LEAVES_PER_FETCH_MAX};
 use arbor_store::engine::SUBMISSION_LEAVES_MAX;
 use arbor_store::{
@@ -32,8 +40,20 @@ use tracing::{debug, error, info, instrument, warn};
 
 use crate::metrics;
 
-/// Most leaves one sync step reads, and so the most one proof job covers.
-pub const PROOF_JOB_LEAVES_MAX: u64 = 256;
+/// Hard bound on leaves in one proof job, whatever the configuration says.
+pub const PROOF_JOB_LEAVES_MAX: u64 = 4096;
+/// Default leaves per proof job. A 2^24-cycle proof holds about 990 committed 128-byte
+/// entries, or about 35 policy-signed ones; the service sets this per deployment.
+pub const PROOF_JOB_LEAVES_DEFAULT: u64 = 256;
+/// Default witness size bound per proof job: the guest's 1 MiB private input, less slack.
+pub const PROOF_JOB_WITNESS_BYTES_DEFAULT: u64 = (1 << 20) - WITNESS_OVERHEAD_BYTES;
+/// Smallest witness budget: one maximal leaf with its framing.
+pub const PROOF_JOB_WITNESS_BYTES_MIN: u64 =
+    WITNESS_OVERHEAD_BYTES + LEAF_BYTES_MAX as u64 + WITNESS_LEAF_OVERHEAD_BYTES;
+/// Estimated witness bytes besides the entries: frontier (64 hashes) and encoding framing.
+const WITNESS_OVERHEAD_BYTES: u64 = 4096;
+/// Estimated witness bytes per leaf besides its data: nonce and length framing.
+const WITNESS_LEAF_OVERHEAD_BYTES: u64 = 48;
 /// Most fetch calls one sync step makes (each returns at least one leaf or ends the step).
 pub const SYNC_FETCH_CALLS_MAX: u64 = PROOF_JOB_LEAVES_MAX;
 /// A submission whose leaves are not all in the log by this age fails.
@@ -45,6 +65,32 @@ pub const JOB_ID_BYTES_MAX: usize = 64;
 
 const _: () = assert!(PROOF_JOB_LEAVES_MAX <= arbor_core::APPEND_BATCH_LEAVES_MAX);
 const _: () = assert!(SUBMISSION_LEAVES_MAX <= arbor_log::LEAVES_PER_QUEUE_MAX);
+
+/// Per-deployment limits.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct NodeConfig {
+    /// Most leaves one proof job covers, at most [`PROOF_JOB_LEAVES_MAX`].
+    pub proof_job_leaves_max: u64,
+    /// Most estimated witness bytes one proof job holds. Must fit one maximal leaf.
+    pub proof_job_witness_bytes_max: u64,
+}
+
+impl Default for NodeConfig {
+    fn default() -> Self {
+        Self {
+            proof_job_leaves_max: PROOF_JOB_LEAVES_DEFAULT,
+            proof_job_witness_bytes_max: PROOF_JOB_WITNESS_BYTES_DEFAULT,
+        }
+    }
+}
+
+impl NodeConfig {
+    fn check(&self) {
+        assert!(self.proof_job_leaves_max > 0);
+        assert!(self.proof_job_leaves_max <= PROOF_JOB_LEAVES_MAX);
+        assert!(self.proof_job_witness_bytes_max >= PROOF_JOB_WITNESS_BYTES_MIN);
+    }
+}
 
 /// Generates the append proof for a witness.
 pub trait Prover: Send + Sync {
@@ -59,6 +105,8 @@ pub enum NodeError {
     Store(#[from] StoreError),
     #[error("invalid request: {0}")]
     Invalid(String),
+    #[error("not ready: {0}")]
+    NotReady(String),
 }
 
 /// How the log misbehaved. Each is a signed statement that contradicts verified history.
@@ -104,18 +152,21 @@ pub struct Node<L, W, S, P> {
     writer: W,
     store: S,
     prover: P,
+    config: NodeConfig,
     /// When each open submission was last sent to the log. Lost on restart, which makes the
     /// first requeue step resend everything unsequenced: at-least-once delivery.
     queued_ms: Mutex<BTreeMap<String, u64>>,
 }
 
 impl<L: LogBackend, W: LogWriter, S: Store, P: Prover> Node<L, W, S, P> {
-    pub fn new(log: L, writer: W, store: S, prover: P) -> Self {
+    pub fn new(log: L, writer: W, store: S, prover: P, config: NodeConfig) -> Self {
+        config.check();
         Self {
             log,
             writer,
             store,
             prover,
+            config,
             queued_ms: Mutex::new(BTreeMap::new()),
         }
     }
@@ -133,16 +184,24 @@ impl<L: LogBackend, W: LogWriter, S: Store, P: Prover> Node<L, W, S, P> {
         Ok(self.store.checkpoint()?.unwrap_or_else(Checkpoint::empty))
     }
 
-    /// Durably record a submission, then send its leaves to the log. A failed send is not an
-    /// error: the job is recorded and [`Node::requeue_step`] retries.
-    #[instrument(skip_all, fields(job_id = id, leaves = leaves.len()))]
+    /// Durably record a submission, then send its commitments to the log. `nonces` must be
+    /// fresh uniform randomness, one per entry (the service reads the OS CSPRNG; the simulator
+    /// a seeded PRNG). A failed send is not an error: [`Node::requeue_step`] retries.
+    #[instrument(skip_all, fields(job_id = id, entries = entries.len()))]
     pub async fn submit(
         &self,
         id: &str,
-        leaves: Vec<Vec<u8>>,
+        entries: Vec<Vec<u8>>,
+        nonces: Vec<Nonce>,
         now_ms: u64,
     ) -> Result<(), NodeError> {
-        validate_submission(id, &leaves)?;
+        validate_submission(id, &entries, &nonces)?;
+        let entries: Vec<CommittedEntry> = entries
+            .into_iter()
+            .zip(nonces)
+            .map(|(entry, nonce)| CommittedEntry { nonce, entry })
+            .collect();
+        let leaves: Vec<Vec<u8>> = entries.iter().map(|entry| entry.leaf().to_vec()).collect();
         let leaf_hashes = leaves.iter().map(|leaf| hash_rfc6962_leaf(leaf)).collect();
         let submission = Submission {
             index: 0,
@@ -153,7 +212,7 @@ impl<L: LogBackend, W: LogWriter, S: Store, P: Prover> Node<L, W, S, P> {
             created_ms: now_ms,
             state: SubmissionState::Pending,
         };
-        self.store.submission_create(&submission)?;
+        self.store.submission_create(&submission, &entries)?;
         metrics::JOBS_SUBMITTED.inc();
         self.send(id, &submission.leaves, now_ms).await;
         Ok(())
@@ -206,11 +265,15 @@ impl<L: LogBackend, W: LogWriter, S: Store, P: Prover> Node<L, W, S, P> {
             });
         }
 
-        let count_max = (signed.tree_size - local_size).min(PROOF_JOB_LEAVES_MAX);
-        let leaves = self.fetch(local_size, count_max).await?;
+        let count_max = (signed.tree_size - local_size).min(self.config.proof_job_leaves_max);
+        let mut leaves = self.fetch(local_size, count_max).await?;
         if leaves.is_empty() {
             return Ok(SyncOutcome::NoProgress);
         }
+        let mut owners = self.leaf_owners(&leaves)?;
+        let job_leaves = self.job_prefix(&leaves, &owners)?;
+        leaves.truncate(job_leaves);
+        owners.truncate(job_leaves);
         let size_new = local_size + leaves.len() as u64;
         assert!(size_new <= signed.tree_size);
 
@@ -243,7 +306,18 @@ impl<L: LogBackend, W: LogWriter, S: Store, P: Prover> Node<L, W, S, P> {
             }
         }
 
-        let leaf_matches = self.match_leaves(local_size, &leaves)?;
+        let leaf_matches: Vec<LeafMatch> = owners
+            .iter()
+            .enumerate()
+            .filter_map(|(offset, owner)| {
+                owner.map(|(submission_index, ordinal)| LeafMatch {
+                    submission_index,
+                    ordinal,
+                    log_index: local_size + offset as u64,
+                })
+            })
+            .collect();
+        let entries_new = self.entries_new(leaves, &owners)?;
         let commit = SyncCommit {
             checkpoint_size_old: local_size,
             checkpoint: Checkpoint {
@@ -263,7 +337,7 @@ impl<L: LogBackend, W: LogWriter, S: Store, P: Prover> Node<L, W, S, P> {
                     tree_size_old: local_size,
                     // Leaves read back from the log; the commitment flow
                     // (submission_entries) will prove openings instead.
-                    entries_new: arbor_core::EntriesNew::Plain(leaves),
+                    entries_new,
                     policy: None,
                 },
                 state: ProofJobState::Pending,
@@ -322,34 +396,132 @@ impl<L: LogBackend, W: LogWriter, S: Store, P: Prover> Node<L, W, S, P> {
         Ok(leaves)
     }
 
-    /// Match fetched leaves to open submissions, earliest submission first.
-    fn match_leaves(&self, start: u64, leaves: &[Vec<u8>]) -> Result<Vec<LeafMatch>, NodeError> {
-        let mut waiting: BTreeMap<Hash, Vec<(u64, u32)>> = BTreeMap::new();
+    /// For each fetched leaf, the open submission leaf it is (submission index, ordinal), or
+    /// `None` for a leaf another writer appended or a duplicate of one already matched.
+    fn leaf_owners(&self, leaves: &[Vec<u8>]) -> Result<Vec<Option<(u64, u32)>>, NodeError> {
+        let mut waiting: BTreeMap<Hash, (u64, u32)> = BTreeMap::new();
         for submission in self.store.submissions_open()? {
             for (ordinal, hash) in submission.leaf_hashes.iter().enumerate() {
                 if submission.log_indexes[ordinal].is_none() {
-                    let slot = (submission.index, ordinal as u32);
-                    waiting.entry(*hash).or_default().push(slot);
+                    // Commitments are unique (fresh nonces), so each hash has one owner.
+                    waiting.insert(*hash, (submission.index, ordinal as u32));
                 }
             }
         }
-        let mut matches = Vec::new();
-        for (offset, leaf) in leaves.iter().enumerate() {
-            let Some(slots) = waiting.get_mut(&hash_rfc6962_leaf(leaf)) else {
-                continue;
-            };
-            if slots.is_empty() {
-                continue;
+        let owners: Vec<Option<(u64, u32)>> = leaves
+            .iter()
+            .map(|leaf| waiting.remove(&hash_rfc6962_leaf(leaf)))
+            .collect();
+        assert_eq!(owners.len(), leaves.len());
+        Ok(owners)
+    }
+
+    /// How many leading leaves form the next proof job: one ownership mode (all ours or all
+    /// foreign), within the witness byte budget, and at least one leaf.
+    fn job_prefix(
+        &self,
+        leaves: &[Vec<u8>],
+        owners: &[Option<(u64, u32)>],
+    ) -> Result<usize, NodeError> {
+        assert!(!leaves.is_empty());
+        assert_eq!(leaves.len(), owners.len());
+        let ours = owners[0].is_some();
+        let mut witness_bytes = WITNESS_OVERHEAD_BYTES;
+        let mut entry_bytes: BTreeMap<u64, Vec<usize>> = BTreeMap::new();
+        for (count, (leaf, owner)) in leaves.iter().zip(owners).enumerate() {
+            if owner.is_some() != ours {
+                return Ok(count);
             }
-            let (submission_index, ordinal) = slots.remove(0);
-            matches.push(LeafMatch {
-                submission_index,
-                ordinal,
-                log_index: start + offset as u64,
-            });
+            let data_bytes = match owner {
+                Some((submission_index, ordinal)) => {
+                    if !entry_bytes.contains_key(submission_index) {
+                        let sizes = self
+                            .store
+                            .submission_entries(*submission_index)?
+                            .iter()
+                            .map(|entry| entry.entry.len())
+                            .collect();
+                        entry_bytes.insert(*submission_index, sizes);
+                    }
+                    entry_bytes[submission_index][*ordinal as usize]
+                }
+                None => leaf.len(),
+            };
+            witness_bytes += data_bytes as u64 + WITNESS_LEAF_OVERHEAD_BYTES;
+            if witness_bytes > self.config.proof_job_witness_bytes_max && count > 0 {
+                return Ok(count);
+            }
         }
-        assert!(matches.len() <= leaves.len());
-        Ok(matches)
+        Ok(leaves.len())
+    }
+
+    /// The witness entries for one job's leaves: openings if they are ours, else the leaves.
+    fn entries_new(
+        &self,
+        leaves: Vec<Vec<u8>>,
+        owners: &[Option<(u64, u32)>],
+    ) -> Result<EntriesNew, NodeError> {
+        assert_eq!(leaves.len(), owners.len());
+        if owners.iter().all(Option::is_none) {
+            return Ok(EntriesNew::Plain(leaves));
+        }
+        assert!(
+            owners.iter().all(Option::is_some),
+            "a job has one ownership mode"
+        );
+        let mut openings: BTreeMap<u64, Vec<CommittedEntry>> = BTreeMap::new();
+        let mut entries = Vec::with_capacity(leaves.len());
+        for (leaf, owner) in leaves.iter().zip(owners) {
+            let (submission_index, ordinal) = owner.expect("checked above");
+            let loaded = match openings.entry(submission_index) {
+                std::collections::btree_map::Entry::Occupied(slot) => slot.into_mut(),
+                std::collections::btree_map::Entry::Vacant(slot) => {
+                    slot.insert(self.store.submission_entries(submission_index)?)
+                }
+            };
+            let entry = loaded[ordinal as usize].clone();
+            assert_eq!(
+                entry.leaf().as_slice(),
+                leaf.as_slice(),
+                "opening matches the log"
+            );
+            entries.push(entry);
+        }
+        Ok(EntriesNew::Committed(entries))
+    }
+
+    /// The owner's receipt for entry `ordinal` of job `id`: the inclusion proof against the
+    /// proved statement, with the nonce that opens the commitment.
+    pub fn receipt(&self, id: &str, ordinal: u32) -> Result<EntryReceipt, NodeError> {
+        let submission = self
+            .store
+            .submission(id)?
+            .ok_or_else(|| NodeError::Invalid(format!("job {id} not found")))?;
+        let log_index = submission
+            .log_indexes
+            .get(ordinal as usize)
+            .ok_or_else(|| NodeError::Invalid(format!("job {id} has no entry {ordinal}")))?
+            .ok_or_else(|| NodeError::NotReady(format!("entry {ordinal} not in the log yet")))?;
+        let job = self
+            .store
+            .proof_job_covering(log_index)?
+            .expect("sync records a match only with the job covering it");
+        if job.state != ProofJobState::Completed {
+            return Err(NodeError::NotReady(format!(
+                "proof of {}..{} is {:?}",
+                job.size_old, job.size_new, job.state
+            )));
+        }
+        let proof = self
+            .store
+            .proof(job.size_old, job.size_new)?
+            .expect("a completed job has its proof");
+        assert_eq!(proof.statement.leaf_mode, LeafMode::Committed);
+        let receipt = BatchTree::new(&job.witness)
+            .receipt(&proof.statement, log_index)
+            .expect("the job covers the entry");
+        assert!(receipt.nonce.is_some());
+        Ok(receipt)
     }
 
     /// Prove the oldest pending job. Blocking and CPU-heavy with a real prover.
@@ -489,24 +661,26 @@ impl<L: LogBackend, W: LogWriter, S: Store, P: Prover> Node<L, W, S, P> {
     }
 }
 
-fn validate_submission(id: &str, leaves: &[Vec<u8>]) -> Result<(), NodeError> {
+fn validate_submission(id: &str, entries: &[Vec<u8>], nonces: &[Nonce]) -> Result<(), NodeError> {
     if id.is_empty() || id.len() > JOB_ID_BYTES_MAX {
         return Err(NodeError::Invalid(format!(
             "job ID must be 1..={JOB_ID_BYTES_MAX} bytes"
         )));
     }
-    if leaves.is_empty() || leaves.len() > SUBMISSION_LEAVES_MAX {
+    if entries.is_empty() || entries.len() > SUBMISSION_LEAVES_MAX {
         return Err(NodeError::Invalid(format!(
-            "a job holds 1..={SUBMISSION_LEAVES_MAX} leaves, got {}",
-            leaves.len()
+            "a job holds 1..={SUBMISSION_LEAVES_MAX} entries, got {}",
+            entries.len()
         )));
     }
-    if let Some(leaf) = leaves.iter().find(|leaf| leaf.len() > LEAF_BYTES_MAX) {
+    if let Some(entry) = entries.iter().find(|entry| entry.len() > LEAF_BYTES_MAX) {
         return Err(NodeError::Invalid(format!(
-            "leaf of {} bytes exceeds {LEAF_BYTES_MAX}",
-            leaf.len()
+            "entry of {} bytes exceeds {LEAF_BYTES_MAX}",
+            entry.len()
         )));
     }
+    // A programming error, not bad input: the caller draws the nonces.
+    assert_eq!(entries.len(), nonces.len(), "one nonce per entry");
     Ok(())
 }
 
@@ -517,6 +691,7 @@ fn check_proof_matches_job(job: &ProofJob, proof: AppendProof) -> Result<AppendP
         || statement.tree_size_new != job.size_new
         || statement.root_old != job.root_old
         || statement.root_new != job.root_new
+        || statement.leaf_mode != job.witness.entries_new.leaf_mode()
     {
         return Err(format!(
             "prover statement {}..{} does not match verified log transition {}..{}",

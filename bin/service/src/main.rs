@@ -27,7 +27,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
-use arbor_server::node::Node;
+use arbor_server::node::{self, Node, NodeConfig};
 use arbor_server::proto::arbor_server::ArborServer;
 use arbor_server::{metrics, now_ms, run_worker, ArborService, Health, JoltProver};
 use arbor_store::SqliteStore;
@@ -44,6 +44,9 @@ use backend::{Backend, Writer};
 use clap::Parser;
 use tonic::transport::Server;
 use tracing::info;
+
+// The engine's default witness budget must fit the guest's private-input region.
+const _: () = assert!(node::PROOF_JOB_WITNESS_BYTES_DEFAULT < guest::WITNESS_BYTES_MAX);
 
 #[derive(Parser, Debug)]
 #[command(
@@ -113,6 +116,15 @@ struct Args {
     #[arg(long, default_value = "arbor.db")]
     store_path: String,
 
+    /// Most leaves one proof job covers. A 2^24-cycle proof holds about 990 committed 128-byte
+    /// entries, or about 35 policy-signed ones; jobs above the limit become chained proofs.
+    #[arg(long, default_value_t = node::PROOF_JOB_LEAVES_DEFAULT)]
+    proof_job_leaves_max: u64,
+
+    /// Most witness bytes one proof job holds (the guest's private input is 1 MiB).
+    #[arg(long, default_value_t = node::PROOF_JOB_WITNESS_BYTES_DEFAULT)]
+    proof_job_witness_bytes_max: u64,
+
     /// Milliseconds between engine worker ticks.
     #[arg(long, default_value_t = 250)]
     worker_poll_ms: u64,
@@ -150,6 +162,29 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     };
     info!("Jolt prover and verifier ready");
 
+    if args.proof_job_leaves_max == 0 || args.proof_job_leaves_max > node::PROOF_JOB_LEAVES_MAX {
+        return Err(format!(
+            "--proof-job-leaves-max must be 1..={}",
+            node::PROOF_JOB_LEAVES_MAX
+        )
+        .into());
+    }
+    if args.proof_job_witness_bytes_max > node::PROOF_JOB_WITNESS_BYTES_DEFAULT
+        || args.proof_job_witness_bytes_max < node::PROOF_JOB_WITNESS_BYTES_MIN
+    {
+        return Err(format!(
+            "--proof-job-witness-bytes-max must be {}..={}",
+            node::PROOF_JOB_WITNESS_BYTES_MIN,
+            node::PROOF_JOB_WITNESS_BYTES_DEFAULT
+        )
+        .into());
+    }
+    let config = NodeConfig {
+        proof_job_leaves_max: args.proof_job_leaves_max,
+        proof_job_witness_bytes_max: args.proof_job_witness_bytes_max,
+    };
+    info!(?config, "engine limits");
+
     let store = SqliteStore::open(&args.store_path)
         .map_err(|e| format!("failed to open store {}: {e}", args.store_path))?;
     info!(path = args.store_path, "store ready");
@@ -159,6 +194,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         writer,
         store,
         JoltProver::new(jolt_prover),
+        config,
     ));
     let health = Arc::new(Health::default());
     tokio::spawn(run_worker(

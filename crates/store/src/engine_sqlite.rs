@@ -3,15 +3,15 @@
 use std::path::Path;
 use std::sync::Mutex;
 
-use arbor_core::{AppendProof, AppendWitness, Hash};
+use arbor_core::{AppendProof, AppendWitness, CommittedEntry, Hash};
 use rusqlite::{params, Connection, OptionalExtension, Row, Transaction};
 use serde::de::DeserializeOwned;
 use serde::Serialize;
 
 use crate::engine::{
-    check_sync_commit, Checkpoint, PolicyCursor, ProofJob, ProofJobState, ProofListing, Store,
-    Submission, SubmissionState, SyncCommit, PROOFS_LIST_MAX, SUBMISSIONS_OPEN_MAX,
-    SUBMISSION_LEAVES_MAX,
+    check_submission, check_sync_commit, Checkpoint, PolicyCursor, ProofJob, ProofJobState,
+    ProofListing, Store, Submission, SubmissionState, SyncCommit, PROOFS_LIST_MAX,
+    SUBMISSIONS_OPEN_MAX, SUBMISSION_LEAVES_MAX,
 };
 use crate::StoreError;
 
@@ -54,6 +54,15 @@ CREATE TABLE IF NOT EXISTS submissions (
     open        INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS submissions_open ON submissions(open, idx);
+-- Operator-private openings of submitted leaves: entry plus nonce opens the commitment.
+CREATE TABLE IF NOT EXISTS submission_entries (
+    submission_idx  INTEGER NOT NULL,
+    ordinal         INTEGER NOT NULL,
+    nonce           BLOB NOT NULL,
+    entry           BLOB NOT NULL,
+    commitment      BLOB NOT NULL,
+    PRIMARY KEY (submission_idx, ordinal)
+);
 ";
 
 /// SQLite-backed engine store (WAL mode, synchronous commits).
@@ -433,9 +442,12 @@ impl Store for SqliteStore {
         })
     }
 
-    fn submission_create(&self, submission: &Submission) -> Result<(), StoreError> {
-        assert_eq!(submission.leaves.len(), submission.leaf_hashes.len());
-        assert!(submission.leaves.len() <= SUBMISSION_LEAVES_MAX);
+    fn submission_create(
+        &self,
+        submission: &Submission,
+        entries: &[CommittedEntry],
+    ) -> Result<(), StoreError> {
+        check_submission(submission, entries);
         self.write(|tx| {
             let exists: bool = tx.query_row(
                 "SELECT EXISTS (SELECT 1 FROM submissions WHERE id = ?1)",
@@ -470,7 +482,42 @@ impl Store for SqliteStore {
                     encode(&SubmissionStateRecord::Pending)?
                 ],
             )?;
+            let index: i64 = tx.query_row("SELECT idx FROM submissions WHERE id = ?1", [&submission.id], |row| row.get(0))?;
+            for (ordinal, entry) in entries.iter().enumerate() {
+                tx.execute(
+                    "INSERT INTO submission_entries (submission_idx, ordinal, nonce, entry, commitment)
+                     VALUES (?1, ?2, ?3, ?4, ?5)",
+                    params![
+                        index,
+                        ordinal as i64,
+                        entry.nonce.as_slice(),
+                        entry.entry,
+                        entry.leaf().as_slice()
+                    ],
+                )?;
+            }
             Ok(())
+        })
+    }
+
+    fn submission_entries(&self, submission_index: u64) -> Result<Vec<CommittedEntry>, StoreError> {
+        self.read(|conn| {
+            let sql = format!(
+                "SELECT nonce, entry FROM submission_entries WHERE submission_idx = ?1
+                 ORDER BY ordinal LIMIT {SUBMISSION_LEAVES_MAX}"
+            );
+            let mut statement = conn.prepare(&sql)?;
+            let rows = statement.query_map([submission_index as i64], |row| {
+                Ok(CommittedEntry {
+                    nonce: hash_column(row, 0)?,
+                    entry: row.get(1)?,
+                })
+            })?;
+            let entries = rows.collect::<Result<Vec<_>, _>>()?;
+            if entries.is_empty() {
+                return Err(StoreError::JobNotFound(submission_index.to_string()));
+            }
+            Ok(entries)
         })
     }
 

@@ -17,7 +17,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use arbor_core::proof::{ConsistencyProof, InclusionProof};
-use arbor_core::{AppendProof, AppendStatement, AppendWitness, HASH_BYTES};
+use arbor_core::{AppendProof, AppendStatement, AppendWitness, Nonce, HASH_BYTES};
 use arbor_log::{LogBackend, LogError, LogWriter};
 use arbor_store::{Store, StoreError, SubmissionState};
 use arbor_verify::Verifier;
@@ -206,8 +206,9 @@ impl<L, W, S, P> ArborService<L, W, S, P> {
 impl<L: LogBackend, W: LogWriter, S: Store, P: Prover> ArborService<L, W, S, P> {
     async fn submit(&self, leaves: Vec<Vec<u8>>) -> Result<String, Status> {
         let id = Uuid::new_v4().to_string();
+        let nonces = os_nonces(leaves.len())?;
         self.node
-            .submit(&id, leaves, now_ms())
+            .submit(&id, leaves, nonces, now_ms())
             .await
             .map_err(node_status)?;
         Ok(id)
@@ -265,9 +266,20 @@ async fn rpc<T>(
     result.map(Response::new)
 }
 
+/// Fresh entry nonces from the OS CSPRNG. Never derived or reused: a nonce hides its entry.
+fn os_nonces(count: usize) -> Result<Vec<Nonce>, Status> {
+    let mut nonces = vec![[0u8; 32]; count];
+    for nonce in &mut nonces {
+        getrandom::getrandom(nonce)
+            .map_err(|e| Status::internal(format!("OS randomness unavailable: {e}")))?;
+    }
+    Ok(nonces)
+}
+
 fn node_status(error: NodeError) -> Status {
     match error {
         NodeError::Invalid(message) => Status::invalid_argument(message),
+        NodeError::NotReady(message) => Status::failed_precondition(message),
         NodeError::Log(error) => log_status(error),
         NodeError::Store(error) => store_status(error),
     }
@@ -561,6 +573,25 @@ where
                 new_root: proof.statement.root_new.to_vec(),
                 old_size: proof.statement.tree_size_old,
                 new_size: proof.statement.tree_size_new,
+            })
+        })
+        .await
+    }
+
+    async fn get_receipt(
+        &self,
+        request: Request<GetReceiptRequest>,
+    ) -> Result<Response<GetReceiptResponse>, Status> {
+        rpc("GetReceipt", async {
+            let req = request.into_inner();
+            let receipt = self
+                .node
+                .receipt(&req.job_id, req.index)
+                .map_err(node_status)?;
+            Ok(GetReceiptResponse {
+                leaf_index: receipt.inclusion.leaf_index,
+                receipt: serde_json::to_vec(&receipt)
+                    .map_err(|e| Status::internal(format!("receipt serialization: {e}")))?,
             })
         })
         .await

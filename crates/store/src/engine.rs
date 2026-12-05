@@ -5,13 +5,17 @@
 //! completely or not at all. A method may also apply and then report an error (a lost
 //! acknowledgement); callers must tolerate that by rereading state, never by assuming.
 //!
+//! The store is operator-private: it holds every submitted entry and the nonce that opens its
+//! commitment in the log (in `submission_entries` and in proof job witnesses). Only commitments
+//! leave it, except as prover input and in receipts for an entry's owner.
+//!
 //! [`MemoryStore`] is the reference implementation, used by tests and the simulator;
 //! [`crate::SqliteStore`] is the production one. Both must pass the same contract tests.
 
 use std::collections::BTreeMap;
 use std::sync::Mutex;
 
-use arbor_core::{empty_tree_root, AppendProof, AppendWitness, Hash};
+use arbor_core::{empty_tree_root, AppendProof, AppendWitness, CommittedEntry, Hash};
 
 use crate::StoreError;
 
@@ -120,13 +124,15 @@ impl SubmissionState {
     }
 }
 
-/// Leaves a client asked the engine to append.
+/// Entries a client asked the engine to append. The log receives only their commitments.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Submission {
     /// Store-assigned creation order, from 0. Earlier submissions match duplicate leaves first.
     pub index: u64,
     /// Client-visible ID, unique.
     pub id: String,
+    /// The log leaf for each entry: its 32-byte commitment `commit_entry(nonce, entry)`. The
+    /// entries and nonces are stored separately; see [`Store::submission_entries`].
     pub leaves: Vec<Vec<u8>>,
     /// RFC 6962 leaf hash of each leaf.
     pub leaf_hashes: Vec<Hash>,
@@ -175,9 +181,17 @@ pub trait Store: Send + Sync {
     /// Mark the job failed. Failing a terminal job is a no-op.
     fn proof_job_fail(&self, id: u64, error: &str) -> Result<(), StoreError>;
 
-    /// Create a pending submission; `index`, `log_indexes`, and `state` are assigned by the
-    /// store. Fails with [`StoreError::Conflict`] when the ID exists or too many are open.
-    fn submission_create(&self, submission: &Submission) -> Result<(), StoreError>;
+    /// Create a pending submission with the private openings of its leaves; `index`,
+    /// `log_indexes`, and `state` are assigned by the store. Fails with
+    /// [`StoreError::Conflict`] when the ID exists or too many are open.
+    fn submission_create(
+        &self,
+        submission: &Submission,
+        entries: &[CommittedEntry],
+    ) -> Result<(), StoreError>;
+
+    /// The private entries and nonces of a submission, in leaf order.
+    fn submission_entries(&self, submission_index: u64) -> Result<Vec<CommittedEntry>, StoreError>;
 
     /// Open submissions in creation order, at most [`SUBMISSIONS_OPEN_MAX`].
     fn submissions_open(&self) -> Result<Vec<Submission>, StoreError>;
@@ -218,6 +232,21 @@ pub fn check_sync_commit(stored: &Checkpoint, commit: &SyncCommit) -> Result<(),
     Ok(())
 }
 
+/// Check that a new submission's leaves are exactly the commitments of its entries.
+pub fn check_submission(submission: &Submission, entries: &[CommittedEntry]) {
+    assert!(!submission.leaves.is_empty());
+    assert!(submission.leaves.len() <= SUBMISSION_LEAVES_MAX);
+    assert_eq!(submission.leaves.len(), submission.leaf_hashes.len());
+    assert_eq!(submission.leaves.len(), entries.len());
+    for (leaf, entry) in submission.leaves.iter().zip(entries) {
+        assert_eq!(
+            leaf.as_slice(),
+            entry.leaf().as_slice(),
+            "leaf is the entry's commitment"
+        );
+    }
+}
+
 /// In-memory [`Store`]. Atomic because every method holds one lock for its whole body.
 #[derive(Default)]
 pub struct MemoryStore {
@@ -230,6 +259,7 @@ struct MemoryState {
     proof_jobs: Vec<ProofJob>,
     proofs: BTreeMap<(u64, u64), AppendProof>,
     submissions: Vec<Submission>,
+    submission_entries: BTreeMap<u64, Vec<CommittedEntry>>,
 }
 
 impl MemoryStore {
@@ -342,9 +372,12 @@ impl Store for MemoryStore {
         Ok(())
     }
 
-    fn submission_create(&self, submission: &Submission) -> Result<(), StoreError> {
-        assert_eq!(submission.leaves.len(), submission.leaf_hashes.len());
-        assert!(submission.leaves.len() <= SUBMISSION_LEAVES_MAX);
+    fn submission_create(
+        &self,
+        submission: &Submission,
+        entries: &[CommittedEntry],
+    ) -> Result<(), StoreError> {
+        check_submission(submission, entries);
         let mut state = self.state.lock().expect("store lock");
         if state.submissions.iter().any(|s| s.id == submission.id) {
             return Err(StoreError::Conflict(format!(
@@ -364,8 +397,20 @@ impl Store for MemoryStore {
         created.index = state.submissions.len() as u64;
         created.log_indexes = vec![None; created.leaves.len()];
         created.state = SubmissionState::Pending;
+        state
+            .submission_entries
+            .insert(created.index, entries.to_vec());
         state.submissions.push(created);
         Ok(())
+    }
+
+    fn submission_entries(&self, submission_index: u64) -> Result<Vec<CommittedEntry>, StoreError> {
+        let state = self.state.lock().expect("store lock");
+        state
+            .submission_entries
+            .get(&submission_index)
+            .cloned()
+            .ok_or_else(|| StoreError::JobNotFound(submission_index.to_string()))
     }
 
     fn submissions_open(&self) -> Result<Vec<Submission>, StoreError> {

@@ -529,6 +529,7 @@ dependencies = [
  "arbor-store",
  "arbor-trillian",
  "arbor-verify",
+ "getrandom 0.2.17",
  "jolt-inlines-sha2",
  "jolt-sdk",
  "prost",
