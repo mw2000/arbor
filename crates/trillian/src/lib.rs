@@ -6,6 +6,8 @@ pub mod google {
     }
 }
 
+// Generated code; Rust 1.99 clippy flags tonic's async_trait output.
+#[allow(clippy::double_must_use)]
 pub mod proto {
     tonic::include_proto!("trillian");
 }

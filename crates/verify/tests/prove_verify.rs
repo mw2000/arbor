@@ -1,73 +1,227 @@
+//! End-to-end append proofs: prove with the real guest, verify from the
+//! public statement only.
+//!
+//! Needs the `jolt` CLI and is slow in debug builds:
+//! `cargo test --release -p arbor-verify -- --ignored`.
+
 // Force linker to include jolt-inlines-sha2's inventory registrations.
 extern crate jolt_inlines_sha2;
 
-use arbor_core::{AppendInput, AppendProof, CompactRange};
-use jolt_sdk::Serializable;
+use std::sync::OnceLock;
+
+use arbor_core::{
+    apply_append, AppendProof, AppendStatement, AppendWitness, BatchTree, CompactRange,
+    EntryReceipt, PolicyStatement,
+};
+use arbor_verify::{Verifier, VerifyError};
+use jolt_sdk::PrivateInput;
+
+const TARGET_DIR: &str = "/tmp/arbor-guest-targets";
+const LEAF_BYTES: usize = 48;
+
+struct Fixture {
+    verifier: Verifier,
+    witness: AppendWitness,
+    honest: AppendProof,
+    /// Proof of a run whose frontier was altered; its statement claims the
+    /// forged history.
+    forged: AppendProof,
+}
+
+/// Leaves with high-entropy bytes, so a substring search for them in the
+/// proof cannot match by accident.
+fn leaf(index: u64) -> Vec<u8> {
+    let mut seed = index.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1;
+    (0..LEAF_BYTES)
+        .map(|_| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed as u8
+        })
+        .collect()
+}
+
+fn witness_with_history(tree_size_old: u64, leaves_new_count: u64) -> AppendWitness {
+    let mut compact = CompactRange::new();
+    for index in 0..tree_size_old {
+        compact.append(&leaf(index));
+    }
+    AppendWitness {
+        frontier_old: compact.frontier().to_vec(),
+        tree_size_old,
+        leaves_new: (tree_size_old..tree_size_old + leaves_new_count)
+            .map(leaf)
+            .collect(),
+        policy: None,
+    }
+}
+
+fn fixture() -> &'static Fixture {
+    static FIXTURE: OnceLock<Fixture> = OnceLock::new();
+    FIXTURE.get_or_init(|| {
+        let mut program = guest::compile_prove_append(TARGET_DIR);
+        let shared = guest::preprocess_shared_prove_append(&mut program).unwrap();
+        let prover_preprocessing = guest::preprocess_prover_prove_append(shared);
+        let verifier = Verifier::from_preprocessing(
+            guest::verifier_preprocessing_from_prover_prove_append(&prover_preprocessing),
+        );
+        let prove = guest::build_prover_prove_append(program, prover_preprocessing);
+        let prove_bundle = |witness: &AppendWitness| {
+            let (statement, proof, device) = prove(PrivateInput::new(witness.clone()));
+            assert!(!device.panic);
+            let bytes = jolt_sdk::serialize_verifier_object(&proof).unwrap();
+            AppendProof::new(statement, bytes)
+        };
+
+        // Five old leaves: frontier of two subtrees (4 + 1).
+        let witness = witness_with_history(5, 3);
+        let honest = prove_bundle(&witness);
+        let mut forged_witness = witness.clone();
+        forged_witness.frontier_old[0][7] ^= 0x40;
+        let forged = prove_bundle(&forged_witness);
+        Fixture {
+            verifier,
+            witness,
+            honest,
+            forged,
+        }
+    })
+}
 
 #[test]
 #[ignore = "requires the jolt CLI and --release proving"]
-fn prove_and_verify_append() {
-    tracing_subscriber::fmt::init();
+fn honest_proof_verifies_from_statement_alone() {
+    let fixture = fixture();
+    let expected = apply_append(&fixture.witness).unwrap();
+    assert_eq!(fixture.honest.statement, expected);
+    assert_eq!(fixture.honest.statement.tree_size_old, 5);
+    assert_eq!(fixture.honest.statement.tree_size_new, 8);
 
-    let mut cr = CompactRange::new();
-    let leaves: Vec<Vec<u8>> = vec![b"leaf0".to_vec(), b"leaf1".to_vec(), b"leaf2".to_vec()];
+    // The verifier gets the bundle as JSON, exactly what a server returns.
+    let wire = serde_json::to_vec(&fixture.honest).unwrap();
+    let received: AppendProof = serde_json::from_slice(&wire).unwrap();
+    assert!(fixture.verifier.verify_append(&received).unwrap());
+}
 
-    let append_input = AppendInput {
-        frontier: cr.frontier().to_vec(),
-        tree_size: cr.size(),
-        new_leaves: leaves.clone(),
-    };
-    for leaf in &leaves {
-        cr.append(leaf);
+#[test]
+#[ignore = "requires the jolt CLI and --release proving"]
+fn proof_bundle_carries_no_leaf_or_frontier_bytes() {
+    let fixture = fixture();
+    let bundle = &fixture.honest;
+    let proof: jolt_sdk::RV64IMACProof =
+        jolt_sdk::deserialize_verifier_object(&bundle.proof_bytes).unwrap();
+    assert!(proof.claims.is_zk(), "prover must run with BlindFold");
+
+    let secrets = fixture
+        .witness
+        .leaves_new
+        .iter()
+        .cloned()
+        .chain(fixture.witness.frontier_old.iter().map(|h| h.to_vec()));
+    for secret in secrets {
+        // Any 16-byte window of a secret in the proof would be a leak.
+        for window in secret.windows(16) {
+            assert!(
+                !contains(&bundle.proof_bytes, window),
+                "proof leaks witness bytes"
+            );
+        }
     }
 
-    // Compile and preprocess the guest program
-    let target_dir = "/tmp/arbor-guest-targets";
-    let mut program = guest::compile_prove_append(target_dir);
-    let shared_preprocessing = guest::preprocess_shared_prove_append(&mut program).unwrap();
-    let prover_preprocessing = guest::preprocess_prover_prove_append(shared_preprocessing.clone());
-    let verifier_setup = prover_preprocessing.generators.to_verifier_setup();
-    let verifier_preprocessing =
-        guest::preprocess_verifier_prove_append(shared_preprocessing, verifier_setup, None);
+    let wire: serde_json::Value = serde_json::to_value(bundle).unwrap();
+    let keys: Vec<&String> = wire.as_object().unwrap().keys().collect();
+    assert_eq!(keys, ["proof_bytes", "statement"]);
+}
 
-    let prove = guest::build_prover_prove_append(program, prover_preprocessing);
-    let verify = guest::build_verifier_prove_append(verifier_preprocessing);
+#[test]
+#[ignore = "requires the jolt CLI and --release proving"]
+fn forged_frontier_does_not_verify_against_real_history() {
+    let fixture = fixture();
+    let real = fixture.honest.statement;
+    let forged = &fixture.forged;
+    // The forged run is internally consistent: it proves its own history.
+    assert!(fixture.verifier.verify_append(forged).unwrap());
+    assert_ne!(forged.statement.root_old, real.root_old);
 
-    let (output, proof, io_device) = prove(append_input.clone());
+    // Claiming the real old root with the forged run's proof fails, with
+    // either new root.
+    for root_new in [real.root_new, forged.statement.root_new] {
+        let claim = AppendStatement { root_new, ..real };
+        let bundle = AppendProof::new(claim, forged.proof_bytes.clone());
+        assert!(!fixture.verifier.verify_append(&bundle).unwrap());
+    }
+}
 
-    assert_eq!(output.new_root, cr.root());
-    assert_eq!(output.old_size, 0);
-    assert_eq!(output.new_size, 3);
+#[test]
+#[ignore = "requires the jolt CLI and --release proving"]
+fn tampered_statement_does_not_verify() {
+    let fixture = fixture();
+    let real = fixture.honest.statement;
+    let tampered = [
+        AppendStatement {
+            tree_size_new: real.tree_size_new + 1,
+            ..real
+        },
+        AppendStatement {
+            tree_size_old: real.tree_size_old - 1,
+            ..real
+        },
+        AppendStatement {
+            root_new: real.root_old,
+            ..real
+        },
+        AppendStatement {
+            policy: Some(PolicyStatement {
+                policy_id: [1u8; 32],
+                state_before: [2u8; 32],
+                state_after: [3u8; 32],
+                window_not_before: 0,
+                window_not_after: u64::MAX,
+                entry_count: 3,
+            }),
+            ..real
+        },
+    ];
+    for statement in tampered {
+        let bundle = AppendProof::new(statement, fixture.honest.proof_bytes.clone());
+        assert!(
+            !fixture.verifier.verify_append(&bundle).unwrap(),
+            "{statement:?}"
+        );
+    }
 
-    // -- Test proof serialization round-trip --
-
-    let proof_bytes = proof.serialize_to_bytes().expect("serialize failed");
-    println!("serialized Jolt proof: {} bytes", proof_bytes.len());
-    assert!(!proof_bytes.is_empty());
-
-    // -- Test AppendProof bundle --
-
-    let append_proof = AppendProof::new(append_input.clone(), output.clone(), proof_bytes.clone());
-    assert_eq!(append_proof.old_size(), 0);
-    assert_eq!(append_proof.new_size(), 3);
-    assert_eq!(*append_proof.new_root(), cr.root());
-    assert_eq!(append_proof.proof_bytes.len(), proof_bytes.len());
-
-    // Verify the original proof directly.
-    let is_valid = verify(append_input.clone(), output.clone(), io_device.panic, proof);
-    assert!(is_valid, "proof verification failed");
-
-    // Deserialize from the AppendProof bundle and re-verify.
-    let proof_roundtrip =
-        jolt_sdk::RV64IMACProof::deserialize_from_bytes(&append_proof.proof_bytes)
-            .expect("deserialize failed");
-    let is_valid_roundtrip = verify(
-        append_proof.input,
-        append_proof.output,
-        false,
-        proof_roundtrip,
+    let wrong_version = AppendProof::new(
+        AppendStatement { version: 1, ..real },
+        fixture.honest.proof_bytes.clone(),
     );
-    assert!(is_valid_roundtrip, "round-trip proof verification failed");
+    assert!(matches!(
+        fixture.verifier.verify_append(&wrong_version),
+        Err(VerifyError::UnsupportedVersion(1))
+    ));
+}
 
-    println!("all serialization tests passed!");
+#[test]
+#[ignore = "requires the jolt CLI and --release proving"]
+fn verifier_key_round_trips_and_receipts_check() {
+    let fixture = fixture();
+    let key = fixture.verifier.key_bytes().unwrap();
+    let auditor = Verifier::from_key_bytes(&key).unwrap();
+    assert_eq!(
+        auditor.key_id().unwrap(),
+        fixture.verifier.key_id().unwrap()
+    );
+    assert!(auditor.verify_append(&fixture.honest).unwrap());
+
+    let tree = BatchTree::new(&fixture.witness);
+    let receipt = EntryReceipt {
+        statement: fixture.honest.statement,
+        inclusion: tree.inclusion_proof(6).unwrap(),
+    };
+    assert!(Verifier::verify_receipt(&receipt, &leaf(6)));
+    assert!(!Verifier::verify_receipt(&receipt, &leaf(5)));
+}
+
+fn contains(haystack: &[u8], needle: &[u8]) -> bool {
+    haystack.windows(needle.len()).any(|w| w == needle)
 }

@@ -30,7 +30,7 @@ async fn trillian_prove_and_verify() {
         .queue_and_sync(leaves)
         .await
         .expect("queue_and_sync failed");
-    let append_input = result.to_append_input();
+    let witness = result.to_append_witness();
 
     println!(
         "synced {} leaves: old_root={}, new_root={}",
@@ -46,34 +46,23 @@ async fn trillian_prove_and_verify() {
 
     println!("preprocessing...");
     let shared = guest::preprocess_shared_prove_append(&mut program).unwrap();
-    let prover_pp = guest::preprocess_prover_prove_append(shared.clone());
-    let verifier_setup = prover_pp.generators.to_verifier_setup();
-    let verifier_pp = guest::preprocess_verifier_prove_append(shared, verifier_setup, None);
-
+    let prover_pp = guest::preprocess_prover_prove_append(shared);
+    let verifier = arbor_verify::Verifier::from_preprocessing(
+        guest::verifier_preprocessing_from_prover_prove_append(&prover_pp),
+    );
     let prove = guest::build_prover_prove_append(program, prover_pp);
-    let verify = guest::build_verifier_prove_append(verifier_pp);
 
     println!("proving...");
-    let verify_input = append_input.clone();
-    let (output, proof, io_device) = prove(append_input);
+    let (statement, proof, _io_device) = prove(jolt_sdk::PrivateInput::new(witness));
+    assert_eq!(statement.root_old, result.old_root);
+    assert_eq!(statement.root_new, result.new_root);
+    assert_eq!(statement.tree_size_old, result.old_size);
+    assert_eq!(statement.tree_size_new, result.new_size);
 
-    println!(
-        "proof generated! old_root={}, new_root={}, old_size={}, new_size={}",
-        hex(&output.old_root),
-        hex(&output.new_root),
-        output.old_size,
-        output.new_size,
-    );
-
-    assert_eq!(output.old_root, result.old_root);
-    assert_eq!(output.new_root, result.new_root);
-    assert_eq!(output.old_size, result.old_size);
-    assert_eq!(output.new_size, result.new_size);
-
-    // --- 3. Verify the proof ---
+    // --- 3. Verify from the public statement only ---
     println!("verifying...");
-    let is_valid = verify(verify_input, output, io_device.panic, proof);
-    assert!(is_valid, "ZK proof verification failed!");
+    let append_proof = arbor_server::create_append_proof(statement, &proof).unwrap();
+    assert!(verifier.verify_append(&append_proof).unwrap());
 
     println!("ZK proof verified! Trillian log update is provably correct.");
 }

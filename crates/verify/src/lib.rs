@@ -1,143 +1,166 @@
 //! Standalone verification for Arbor proofs.
 //!
-//! This crate provides a unified [`Verifier`] that can check all Arbor proof
-//! types without needing a Trillian connection:
-//!
-//! - **Append proofs** (ZK) — Jolt zkVM proofs that a batch of leaves was
-//!   correctly appended to the Merkle tree.
-//! - **Inclusion proofs** — standard Merkle paths proving a leaf exists at
-//!   a given index.
-//! - **Consistency proofs** — proofs that an older tree is a prefix of a
-//!   newer tree.
+//! - **Append proofs** (format v2): zero-knowledge Jolt proofs that the log
+//!   grew from `(root_old, tree_size_old)` to `(root_new, tree_size_new)`.
+//!   The verifier sees only the [`AppendStatement`] and the proof; the old
+//!   frontier and the new leaves stay with the prover.
+//! - **Entry receipts**: an entry owner's inclusion proof against the
+//!   `root_new` of a verified statement.
+//! - **Inclusion and consistency proofs**: plain RFC 6962 Merkle proofs.
 //!
 //! # Example
 //!
 //! ```ignore
 //! use arbor_verify::Verifier;
 //!
-//! // One-time setup (compiles guest program, expensive).
-//! let verifier = Verifier::new("/tmp/arbor-guest-targets")?;
-//!
-//! // Verify a serialized append proof.
-//! let is_valid = verifier.verify_append(&append_proof)?;
-//!
-//! // Verify an inclusion proof (no Jolt needed, instant).
-//! let is_valid = Verifier::verify_inclusion(&inclusion_proof, &leaf_hash, &root);
-//!
-//! // Verify a consistency proof (no Jolt needed, instant).
-//! let is_valid = Verifier::verify_consistency(&consistency_proof, &old_root, &new_root);
+//! // An auditor loads the published verifier key (no guest toolchain).
+//! let verifier = Verifier::from_key_bytes(&std::fs::read("arbor-verifier.key")?)?;
+//! assert!(verifier.verify_append(&append_proof)?);
+//! // The proof says only this:
+//! let statement = append_proof.statement;
 //! ```
 
 // Force linker to include jolt-inlines-sha2 inventory registrations.
 extern crate jolt_inlines_sha2;
 
 pub use arbor_core::proof::{ConsistencyProof, InclusionProof};
+pub use arbor_core::receipt::{verify_receipt, EntryReceipt};
 pub use arbor_core::Hash;
-pub use arbor_core::{AppendInput, AppendOutput, AppendProof};
+pub use arbor_core::{AppendProof, AppendStatement, APPEND_STATEMENT_VERSION};
 
-use jolt_sdk::{RV64IMACProof, Serializable};
+use jolt_sdk::{JoltVerifierPreprocessing, RV64IMACProof};
+
+/// Largest serialized Jolt proof the verifier will decode. ZK append proofs
+/// are a few hundred KiB; this bounds allocation on untrusted input.
+pub const PROOF_BYTES_MAX: usize = 16 << 20;
 
 #[derive(Debug, thiserror::Error)]
 pub enum VerifyError {
+    #[error("unsupported append statement version {0} (expected {APPEND_STATEMENT_VERSION})")]
+    UnsupportedVersion(u32),
+
+    #[error("statement shrinks the log: tree_size_new < tree_size_old")]
+    StatementShrinks,
+
+    #[error("proof is {0} bytes, over the {PROOF_BYTES_MAX}-byte limit")]
+    ProofTooLarge(usize),
+
     #[error("failed to deserialize Jolt proof: {0}")]
     DeserializeProof(String),
 
+    #[error("proof is not zero-knowledge; refusing a proof that may reveal private inputs")]
+    NotZeroKnowledge,
+
+    #[error("invalid verifier key: {0}")]
+    VerifierKey(String),
+
     #[error("Jolt verifier setup failed: {0}")]
     Setup(String),
-
-    #[error("proof verification failed")]
-    VerificationFailed,
 }
 
-/// Standalone proof verifier for all Arbor proof types.
+type VerifyFn = dyn Fn(AppendStatement, bool, RV64IMACProof) -> Result<(), jolt_sdk::jolt_verifier::VerifierError>
+    + Send
+    + Sync;
+
+/// Verifier for Arbor append proofs.
 ///
-/// Inclusion and consistency proofs are verified using pure hash operations
-/// (no setup needed). Append proofs require a one-time Jolt preprocessing
-/// step that compiles the guest program.
-///
-/// # Setup cost
-///
-/// `Verifier::new()` compiles the Jolt guest program and runs preprocessing.
-/// This is expensive (seconds to minutes) but only needs to happen once.
-/// Reuse the `Verifier` instance for multiple proof verifications.
+/// Build it once from the guest's verifier preprocessing (the verifier key)
+/// and reuse it; each [`Verifier::verify_append`] call is independent.
 pub struct Verifier {
-    /// Boxed verify closure from Jolt. Captures the verifier preprocessing.
-    verify_fn: Box<dyn Fn(AppendInput, AppendOutput, bool, RV64IMACProof) -> bool + Send + Sync>,
+    preprocessing: JoltVerifierPreprocessing,
+    verify_fn: Box<VerifyFn>,
 }
 
 impl Verifier {
-    /// Create a new verifier by compiling and preprocessing the guest program.
-    ///
-    /// `target_dir` is a directory for caching the compiled guest binary
-    /// (e.g. `"/tmp/arbor-guest-targets"`). The same directory can be reused
-    /// across runs to speed up subsequent calls.
-    ///
-    /// This is expensive on first call. Subsequent calls with the same
-    /// `target_dir` may be faster if compilation artifacts are cached.
+    /// Compile the guest and derive the verifier key. Needs the `jolt` CLI
+    /// and is slow; auditors should use [`Verifier::from_key_bytes`].
     pub fn new(target_dir: &str) -> Result<Self, VerifyError> {
         tracing::info!("compiling guest program...");
         let mut program = guest::compile_prove_append(target_dir);
-
-        tracing::info!("running shared preprocessing...");
         let shared = guest::preprocess_shared_prove_append(&mut program)
             .map_err(|e| VerifyError::Setup(format!("shared preprocessing failed: {e}")))?;
-
-        tracing::info!("running prover preprocessing (for verifier setup)...");
-        let prover_pp = guest::preprocess_prover_prove_append(shared.clone());
-        let verifier_setup = prover_pp.generators.to_verifier_setup();
-
-        tracing::info!("running verifier preprocessing...");
-        let verifier_pp = guest::preprocess_verifier_prove_append(shared, verifier_setup, None);
-
-        let verify = guest::build_verifier_prove_append(verifier_pp);
-        tracing::info!("verifier ready");
-
-        Ok(Self {
-            verify_fn: Box::new(verify),
-        })
+        let prover = guest::preprocess_prover_prove_append(shared);
+        Ok(Self::from_preprocessing(
+            guest::verifier_preprocessing_from_prover_prove_append(&prover),
+        ))
     }
 
-    /// Create a verifier from a pre-built verify closure.
-    ///
-    /// Use this when the caller has already done Jolt preprocessing (e.g. to
-    /// share the compilation artifacts with a prover). The closure should have
-    /// the same signature as `guest::build_verifier_prove_append` returns.
-    pub fn from_verify_fn(
-        verify_fn: impl Fn(AppendInput, AppendOutput, bool, RV64IMACProof) -> bool
-            + Send
-            + Sync
-            + 'static,
-    ) -> Self {
+    /// Build a verifier from verifier preprocessing the caller already has,
+    /// for example one derived from the prover's preprocessing.
+    pub fn from_preprocessing(preprocessing: JoltVerifierPreprocessing) -> Self {
+        let verify_fn = guest::build_verifier_prove_append(preprocessing.clone());
         Self {
+            preprocessing,
             verify_fn: Box::new(verify_fn),
         }
     }
 
-    /// Verify a ZK append proof.
-    ///
-    /// Deserializes the Jolt proof from the `AppendProof` bundle and runs
-    /// the Jolt verifier. Returns `Ok(true)` if the proof is valid,
-    /// `Ok(false)` if it's invalid, or `Err` if deserialization fails.
-    pub fn verify_append(&self, proof: &AppendProof) -> Result<bool, VerifyError> {
-        let jolt_proof = RV64IMACProof::deserialize_from_bytes(&proof.proof_bytes)
-            .map_err(|e| VerifyError::DeserializeProof(e.to_string()))?;
-
-        let is_valid = (self.verify_fn)(
-            proof.input.clone(),
-            proof.output.clone(),
-            false, // panic flag: a valid proof should never have panicked
-            jolt_proof,
-        );
-
-        Ok(is_valid)
+    /// Load a verifier key written by [`Verifier::key_bytes`].
+    pub fn from_key_bytes(bytes: &[u8]) -> Result<Self, VerifyError> {
+        let preprocessing = jolt_sdk::deserialize_verifier_object(bytes)
+            .map_err(|e| VerifyError::VerifierKey(e.to_string()))?;
+        Ok(Self::from_preprocessing(preprocessing))
     }
 
-    /// Verify a Merkle inclusion proof.
+    /// The verifier key: the guest's verifier preprocessing, which commits
+    /// to the guest program. Publish it, or its [`Verifier::key_id`], so
+    /// auditors check proofs against the right program.
+    pub fn key_bytes(&self) -> Result<Vec<u8>, VerifyError> {
+        jolt_sdk::serialize_verifier_object(&self.preprocessing)
+            .map_err(|e| VerifyError::VerifierKey(e.to_string()))
+    }
+
+    /// SHA-256 of [`Verifier::key_bytes`], hex encoded.
+    pub fn key_id(&self) -> Result<String, VerifyError> {
+        use sha2::{Digest, Sha256};
+        let digest = Sha256::digest(self.key_bytes()?);
+        Ok(digest.iter().map(|b| format!("{b:02x}")).collect())
+    }
+
+    /// Verify an append proof against its public statement only.
     ///
-    /// This is a pure hash operation — no Jolt setup needed.
-    /// Can be called without constructing a `Verifier`.
-    ///
-    /// `leaf_hash` should be the RFC 6962 leaf hash (`SHA256(0x00 || data)`).
+    /// Returns `Ok(true)` when the proof shows the statement holds,
+    /// `Ok(false)` when Jolt rejects it, and `Err` for a malformed bundle,
+    /// an unsupported version, or a proof made without zero knowledge.
+    pub fn verify_append(&self, proof: &AppendProof) -> Result<bool, VerifyError> {
+        let statement = proof.statement;
+        if statement.version != APPEND_STATEMENT_VERSION {
+            return Err(VerifyError::UnsupportedVersion(statement.version));
+        }
+        if statement.tree_size_new < statement.tree_size_old {
+            return Err(VerifyError::StatementShrinks);
+        }
+        if proof.proof_bytes.len() > PROOF_BYTES_MAX {
+            return Err(VerifyError::ProofTooLarge(proof.proof_bytes.len()));
+        }
+        let jolt_proof: RV64IMACProof =
+            jolt_sdk::deserialize_verifier_object(&proof.proof_bytes)
+                .map_err(|e| VerifyError::DeserializeProof(e.to_string()))?;
+        // Jolt verifies clear and ZK proofs alike; only ZK hides the witness.
+        let blind_fold = jolt_sdk::jolt_verifier::ZkConfig::BlindFold;
+        if !jolt_proof.claims.is_zk() || jolt_proof.protocol.zk != blind_fold {
+            return Err(VerifyError::NotZeroKnowledge);
+        }
+
+        // The panic flag is public and must be false: a guest run that
+        // rejected its witness proves nothing.
+        match (self.verify_fn)(statement, false, jolt_proof) {
+            Ok(()) => Ok(true),
+            Err(error) => {
+                tracing::debug!(%error, "append proof rejected");
+                Ok(false)
+            }
+        }
+    }
+
+    /// Verify an entry receipt for `leaf_data`. The caller must already
+    /// trust `receipt.statement`, normally by verifying its append proof.
+    pub fn verify_receipt(receipt: &EntryReceipt, leaf_data: &[u8]) -> bool {
+        verify_receipt(receipt, leaf_data)
+    }
+
+    /// Verify a Merkle inclusion proof. `leaf_hash` is the RFC 6962 leaf
+    /// hash (`SHA256(0x00 || data)`).
     pub fn verify_inclusion(
         proof: &InclusionProof,
         leaf_hash: &Hash,
@@ -147,9 +170,6 @@ impl Verifier {
     }
 
     /// Verify a Merkle consistency proof.
-    ///
-    /// This is a pure hash operation — no Jolt setup needed.
-    /// Can be called without constructing a `Verifier`.
     pub fn verify_consistency(proof: &ConsistencyProof, old_root: &Hash, new_root: &Hash) -> bool {
         proof.verify(old_root, new_root)
     }

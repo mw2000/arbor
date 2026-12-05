@@ -69,7 +69,7 @@ fn parse_postings(value: &[u8]) -> Result<(Postings, usize), Violation> {
         return Err(Violation::PostingsMalformed);
     }
     let mut postings = [Posting::default(); LEDGER_POSTINGS_MAX as usize];
-    for (slot, chunk) in postings.iter_mut().zip(body.chunks_exact(POSTING_BYTES)) {
+    for (slot, chunk) in postings.iter_mut().zip(body.as_chunks::<POSTING_BYTES>().0) {
         let account = u64::from_le_bytes(chunk[0..8].try_into().expect("8 bytes"));
         let side = match chunk[8] {
             0 => Side::Debit,

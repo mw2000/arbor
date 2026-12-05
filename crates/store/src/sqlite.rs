@@ -72,17 +72,17 @@ impl ProofStore for SqliteProofStore {
             "INSERT OR REPLACE INTO append_proofs (old_size, new_size, old_root, new_root, proof_json)
              VALUES (?1, ?2, ?3, ?4, ?5)",
             params![
-                proof.output.old_size as i64,
-                proof.output.new_size as i64,
-                proof.output.old_root.as_slice(),
-                proof.output.new_root.as_slice(),
+                proof.statement.tree_size_old as i64,
+                proof.statement.tree_size_new as i64,
+                proof.statement.root_old.as_slice(),
+                proof.statement.root_new.as_slice(),
                 json,
             ],
         )?;
 
         tracing::debug!(
-            old_size = proof.output.old_size,
-            new_size = proof.output.new_size,
+            old_size = proof.statement.tree_size_old,
+            new_size = proof.statement.tree_size_new,
             bytes = json.len(),
             "stored append proof"
         );
@@ -180,23 +180,20 @@ impl ProofStore for SqliteProofStore {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use arbor_core::{AppendInput, AppendOutput, AppendProof, Hash};
+    use arbor_core::{AppendProof, AppendStatement, Hash, APPEND_STATEMENT_VERSION};
 
     fn make_proof(old_size: u64, new_size: u64) -> AppendProof {
         let old_root: Hash = [old_size as u8; 32];
         let new_root: Hash = [new_size as u8; 32];
 
         AppendProof::new(
-            AppendInput {
-                frontier: vec![old_root],
-                tree_size: old_size,
-                new_leaves: vec![vec![42u8]],
-            },
-            AppendOutput {
-                old_root,
-                new_root,
-                old_size,
-                new_size,
+            AppendStatement {
+                version: APPEND_STATEMENT_VERSION,
+                root_old: old_root,
+                root_new: new_root,
+                tree_size_old: old_size,
+                tree_size_new: new_size,
+                policy: None,
             },
             vec![0xDE, 0xAD, 0xBE, 0xEF], // fake proof bytes
         )
@@ -210,10 +207,10 @@ mod tests {
         store.put(&proof).unwrap();
 
         let retrieved = store.get(0, 3).unwrap();
-        assert_eq!(retrieved.output.old_size, 0);
-        assert_eq!(retrieved.output.new_size, 3);
-        assert_eq!(retrieved.output.old_root, proof.output.old_root);
-        assert_eq!(retrieved.output.new_root, proof.output.new_root);
+        assert_eq!(retrieved.statement.tree_size_old, 0);
+        assert_eq!(retrieved.statement.tree_size_new, 3);
+        assert_eq!(retrieved.statement.root_old, proof.statement.root_old);
+        assert_eq!(retrieved.statement.root_new, proof.statement.root_new);
         assert_eq!(retrieved.proof_bytes, proof.proof_bytes);
     }
 
@@ -270,8 +267,8 @@ mod tests {
 
         let summaries = store.list().unwrap();
         let proof = store.get_by_id(summaries[1].id).unwrap();
-        assert_eq!(proof.output.old_size, 3);
-        assert_eq!(proof.output.new_size, 7);
+        assert_eq!(proof.statement.tree_size_old, 3);
+        assert_eq!(proof.statement.tree_size_new, 7);
     }
 
     #[test]
@@ -286,7 +283,7 @@ mod tests {
 
         // Remaining proof is still there.
         let proof = store.get(3, 7).unwrap();
-        assert_eq!(proof.output.new_size, 7);
+        assert_eq!(proof.statement.tree_size_new, 7);
     }
 
     #[test]
@@ -304,7 +301,7 @@ mod tests {
         {
             let store = SqliteProofStore::open(&db_path).unwrap();
             let proof = store.get(0, 5).unwrap();
-            assert_eq!(proof.output.new_size, 5);
+            assert_eq!(proof.statement.tree_size_new, 5);
             assert_eq!(store.count().unwrap(), 1);
         }
     }

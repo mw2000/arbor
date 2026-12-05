@@ -71,7 +71,8 @@ message ProveAppendRequest {
 }
 
 message ProveAppendResponse {
-  // The serialized AppendProof (serde JSON or bincode).
+  // The serialized AppendProof v2 (serde JSON): the public statement and the
+  // zero-knowledge Jolt proof. It carries no frontier and no leaf.
   bytes append_proof = 1;
   // Old root before the append.
   bytes old_root = 2;

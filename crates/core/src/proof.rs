@@ -18,7 +18,7 @@ use crate::Hash;
 
 /// A Merkle inclusion proof: proves that a specific leaf exists at a given
 /// index in a tree of a known size and root.
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct InclusionProof {
     /// 0-based index of the leaf in the log.
     pub leaf_index: u64,

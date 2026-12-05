@@ -2,7 +2,7 @@
 
 use std::path::Path;
 
-use arbor_core::AppendInput;
+use arbor_core::AppendWitness;
 use rusqlite::{params, Connection, OptionalExtension};
 use tracing::info;
 
@@ -57,11 +57,11 @@ pub trait JobStore: Send + Sync {
     /// Create a new pending job with the given leaves. Returns the job ID.
     fn create_job(&self, job_id: &str, leaves: &[Vec<u8>]) -> Result<(), StoreError>;
 
-    /// Store the prepared `AppendInput` for a job (after Trillian sync).
+    /// Store the prepared `AppendWitness` for a job (after Trillian sync).
     fn set_job_input(
         &self,
         job_id: &str,
-        input: &AppendInput,
+        input: &AppendWitness,
         old_size: u64,
         new_size: u64,
     ) -> Result<(), StoreError>;
@@ -73,8 +73,8 @@ pub trait JobStore: Send + Sync {
     /// Get the leaves for a job.
     fn get_job_leaves(&self, job_id: &str) -> Result<Vec<Vec<u8>>, StoreError>;
 
-    /// Get the prepared `AppendInput` for a job.
-    fn get_job_input(&self, job_id: &str) -> Result<AppendInput, StoreError>;
+    /// Get the prepared `AppendWitness` for a job.
+    fn get_job_input(&self, job_id: &str) -> Result<AppendWitness, StoreError>;
 
     /// Mark a job as completed.
     fn mark_completed(&self, job_id: &str) -> Result<(), StoreError>;
@@ -153,7 +153,7 @@ impl JobStore for SqliteJobStore {
     fn set_job_input(
         &self,
         job_id: &str,
-        input: &AppendInput,
+        input: &AppendWitness,
         old_size: u64,
         new_size: u64,
     ) -> Result<(), StoreError> {
@@ -211,7 +211,7 @@ impl JobStore for SqliteJobStore {
         serde_json::from_slice(&json).map_err(|e| StoreError::Serialization(e.to_string()))
     }
 
-    fn get_job_input(&self, job_id: &str) -> Result<AppendInput, StoreError> {
+    fn get_job_input(&self, job_id: &str) -> Result<AppendWitness, StoreError> {
         let conn = self.conn.lock().unwrap();
         let json: Vec<u8> = conn
             .query_row(
@@ -312,10 +312,11 @@ mod tests {
         assert!(store.claim_next_pending().unwrap().is_none());
 
         // Set input.
-        let input = AppendInput {
-            frontier: vec![[0u8; 32]],
-            tree_size: 0,
-            new_leaves: leaves.clone(),
+        let input = AppendWitness {
+            frontier_old: vec![],
+            tree_size_old: 0,
+            leaves_new: leaves.clone(),
+            policy: None,
         };
         store.set_job_input("job-1", &input, 0, 1).unwrap();
 
@@ -358,10 +359,11 @@ mod tests {
     #[test]
     fn fifo_ordering() {
         let store = SqliteJobStore::in_memory().unwrap();
-        let input = AppendInput {
-            frontier: vec![[0u8; 32]],
-            tree_size: 0,
-            new_leaves: vec![vec![1u8]],
+        let input = AppendWitness {
+            frontier_old: vec![],
+            tree_size_old: 0,
+            leaves_new: vec![vec![1u8]],
+            policy: None,
         };
 
         store.create_job("job-a", &[vec![1u8]]).unwrap();

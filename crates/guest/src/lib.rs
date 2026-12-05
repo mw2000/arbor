@@ -1,108 +1,218 @@
 #![cfg_attr(feature = "guest", no_std)]
 
+//! Jolt guest program for Arbor append proofs (format v2).
+//!
+//! `prove_append` takes the old frontier, the new leaves, and the optional
+//! policy inputs as a Jolt `PrivateInput`, so the verifier never receives
+//! them, and returns only the public [`AppendStatement`]. Hosts must enable
+//! the `zk` feature on `jolt-sdk`; with it the proof is zero-knowledge
+//! (BlindFold) and hides the private input cryptographically. Without it the
+//! guest does not compile on the host.
+//!
+//! # Policy hook
+//!
+//! When the witness carries a [`PolicyWitness`], [`append_checked`] runs
+//! `arbor_policy::check_batch` over exactly the leaf bytes it appends and
+//! puts the resulting [`PolicyStatement`] in the public statement. A batch
+//! the policy rejects panics, so no proof of it exists. Without a policy
+//! witness the statement's `policy` is `None`.
+
 extern crate alloc;
 
-use arbor_core::CompactRange;
-pub use arbor_core::{AppendInput, AppendOutput, AppendProof};
+pub use arbor_core::{
+    apply_append, AppendProof, AppendStatement, AppendWitness, PolicyStatement, PolicyWitness,
+};
 
-/// Prove that appending `new_leaves` to a Merkle tree with the given
-/// compact range produces the correct new root.
+/// Bytes the private witness may occupy (postcard encoding). Bounds the
+/// batch: about 4,000 leaves of 256 bytes, or 65,536 leaves of 12 bytes.
+pub const WITNESS_BYTES_MAX: u64 = 1 << 20;
+
+/// Why the guest rejects a witness.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GuestError {
+    Append(arbor_core::AppendError),
+    /// The policy state bytes are not a canonical `arbor_policy::State`.
+    PolicyState(arbor_policy::DecodeError),
+    /// The policy rejected the batch (bad policy, window, or an entry).
+    Policy(arbor_policy::Rejection),
+}
+
+/// The guest's whole computation, also callable natively: append the leaves,
+/// then, when the witness has a policy, check the same leaves against it.
+pub fn append_checked(witness: &AppendWitness) -> Result<AppendStatement, GuestError> {
+    let mut statement = apply_append(witness).map_err(GuestError::Append)?;
+    let Some(policy) = &witness.policy else {
+        assert!(statement.policy.is_none());
+        return Ok(statement);
+    };
+    let state =
+        arbor_policy::State::decode(&policy.state_before).map_err(GuestError::PolicyState)?;
+    let window = arbor_policy::Window {
+        not_before: policy.window_not_before,
+        not_after: policy.window_not_after,
+    };
+    let (checked, _state_after) = arbor_policy::check_batch(
+        &policy.policy_bytes,
+        state,
+        &policy.salt_before,
+        &policy.salt_after,
+        window,
+        &witness.leaves_new,
+    )
+    .map_err(GuestError::Policy)?;
+    assert_eq!(
+        u64::from(checked.entry_count),
+        statement.leaves_appended_count()
+    );
+    statement.policy = Some(PolicyStatement {
+        policy_id: checked.policy_id.0,
+        state_before: checked.state_before.0,
+        state_after: checked.state_after.0,
+        window_not_before: checked.window.not_before,
+        window_not_after: checked.window.not_after,
+        entry_count: checked.entry_count,
+    });
+    Ok(statement)
+}
+
+/// Prove that appending the witness's leaves to the tree its frontier
+/// describes, under its policy if any, yields the returned statement.
 ///
-/// This runs inside the zkVM guest. The Jolt proof attests:
-/// "the tree with frontier F and size N has root R_old, and after
-/// appending these leaves, the tree has root R_new and size N+K."
+/// The old root is recomputed from the private frontier, which binds the
+/// frontier to the public `root_old`. A witness that is malformed or that
+/// the policy rejects panics, and no valid proof exists for a panicking run.
 #[jolt::provable(
-    max_input_size = 65536,
+    max_input_size = 4096,
     max_output_size = 4096,
+    max_untrusted_advice_size = 1048576,
     stack_size = 65536,
-    heap_size = 1048576,
+    heap_size = 4194304,
     max_trace_length = 16777216
 )]
-fn prove_append(input: AppendInput) -> AppendOutput {
-    let mut compact = CompactRange::from_parts(input.frontier, input.tree_size);
-    let old_root = compact.root();
-    let old_size = compact.size();
-
-    for leaf in &input.new_leaves {
-        compact.append(leaf);
-    }
-
-    AppendOutput {
-        old_root,
-        new_root: compact.root(),
-        old_size,
-        new_size: compact.size(),
+fn prove_append(witness: jolt::PrivateInput<AppendWitness>) -> AppendStatement {
+    match append_checked(&witness) {
+        Ok(statement) => statement,
+        // The panic message is not public, but keep it free of leaf data.
+        Err(_) => panic!("invalid append witness"),
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::prove_append;
-    use arbor_core::{empty_tree_root, AppendInput, CompactRange};
+    use super::*;
+    use arbor_core::CompactRange;
+    use arbor_policy::{EntryBuilder, Policy, State, TimeRule, Violation};
 
-    fn prepare_native(compact_range: &mut CompactRange, new_leaves: Vec<Vec<u8>>) -> AppendInput {
-        let input = AppendInput {
-            frontier: compact_range.frontier().to_vec(),
-            tree_size: compact_range.size(),
-            new_leaves: new_leaves.clone(),
+    fn entry(timestamp: u64) -> Vec<u8> {
+        EntryBuilder::new(timestamp).build(&[0; 32], |_| [0; 64])
+    }
+
+    fn time_policy_witness(timestamps: &[u64]) -> AppendWitness {
+        let policy = Policy {
+            time: Some(TimeRule { strict: true }),
+            ..Policy::default()
         };
-        for leaf in &new_leaves {
-            compact_range.append(leaf);
+        AppendWitness {
+            frontier_old: vec![],
+            tree_size_old: 0,
+            leaves_new: timestamps.iter().map(|t| entry(*t)).collect(),
+            policy: Some(PolicyWitness {
+                policy_bytes: policy.encode(),
+                state_before: State::default().encode(),
+                salt_before: [0; 32],
+                salt_after: [9; 32],
+                window_not_before: 100,
+                window_not_after: 200,
+            }),
         }
-        input
     }
 
     #[test]
-    fn single_append() {
-        let mut cr = CompactRange::new();
-        let input = prepare_native(&mut cr, vec![b"leaf0".to_vec()]);
-        let output = prove_append(input);
+    fn native_run_matches_compact_range() {
+        let mut compact = CompactRange::new();
+        compact.append(b"a");
+        let witness = AppendWitness {
+            frontier_old: compact.frontier().to_vec(),
+            tree_size_old: compact.size(),
+            leaves_new: vec![b"b".to_vec(), b"c".to_vec()],
+            policy: None,
+        };
+        let root_old = compact.root();
+        compact.append(b"b");
+        compact.append(b"c");
 
-        assert_eq!(output.old_root, empty_tree_root());
-        assert_eq!(output.new_root, cr.root());
-        assert_eq!(output.old_size, 0);
-        assert_eq!(output.new_size, 1);
+        let statement = prove_append(jolt::PrivateInput::new(witness));
+        assert_eq!(statement.root_old, root_old);
+        assert_eq!(statement.root_new, compact.root());
+        assert_eq!((statement.tree_size_old, statement.tree_size_new), (1, 3));
+        assert_eq!(statement.policy, None);
     }
 
     #[test]
-    fn batch_append() {
-        let mut cr = CompactRange::new();
-        let leaves: Vec<Vec<u8>> = (0..5u8).map(|i| vec![i]).collect();
-        let input = prepare_native(&mut cr, leaves);
-        let output = prove_append(input);
+    fn policy_statement_matches_policy_engine() {
+        let witness = time_policy_witness(&[100, 150, 200]);
+        let statement = append_checked(&witness).unwrap();
+        let policy = statement.policy.unwrap();
 
-        assert_eq!(output.new_root, cr.root());
-        assert_eq!(output.old_size, 0);
-        assert_eq!(output.new_size, 5);
+        let pw = witness.policy.as_ref().unwrap();
+        let window = arbor_policy::Window {
+            not_before: 100,
+            not_after: 200,
+        };
+        let (expected, _) = arbor_policy::check_batch(
+            &pw.policy_bytes,
+            State::default(),
+            &pw.salt_before,
+            &pw.salt_after,
+            window,
+            &witness.leaves_new,
+        )
+        .unwrap();
+        assert_eq!(policy.policy_id, expected.policy_id.0);
+        assert_eq!(policy.state_before, State::genesis_commitment().0);
+        assert_eq!(policy.state_after, expected.state_after.0);
+        assert_ne!(policy.state_after, policy.state_before);
+        assert_eq!(
+            (policy.window_not_before, policy.window_not_after),
+            (100, 200)
+        );
+        assert_eq!(policy.entry_count, 3);
+        // The tree part is unchanged by the policy.
+        let mut no_policy = witness.clone();
+        no_policy.policy = None;
+        let plain = append_checked(&no_policy).unwrap();
+        assert_eq!(plain.root_new, statement.root_new);
     }
 
     #[test]
-    fn sequential_batches() {
-        let mut cr = CompactRange::new();
-
-        let input1 = prepare_native(&mut cr, vec![b"a".to_vec(), b"b".to_vec(), b"c".to_vec()]);
-        let output1 = prove_append(input1);
-        assert_eq!(output1.new_root, cr.root());
-        assert_eq!(output1.new_size, 3);
-
-        let input2 = prepare_native(&mut cr, vec![b"d".to_vec(), b"e".to_vec()]);
-        let output2 = prove_append(input2);
-        assert_eq!(output2.old_root, output1.new_root);
-        assert_eq!(output2.new_root, cr.root());
-        assert_eq!(output2.old_size, 3);
-        assert_eq!(output2.new_size, 5);
+    fn policy_violation_is_rejected() {
+        // 150 then 120 breaks strict monotonicity at entry 1.
+        let witness = time_policy_witness(&[150, 120]);
+        assert_eq!(
+            append_checked(&witness),
+            Err(GuestError::Policy(arbor_policy::Rejection::Entry {
+                index: 1,
+                violation: Violation::TimestampNotMonotonic,
+            }))
+        );
     }
 
     #[test]
-    fn empty_batch() {
-        let mut cr = CompactRange::new();
-        let root_before = cr.root();
+    #[should_panic(expected = "invalid append witness")]
+    fn policy_violation_panics_in_guest_function() {
+        let witness = time_policy_witness(&[201]);
+        prove_append(jolt::PrivateInput::new(witness));
+    }
 
-        let input = prepare_native(&mut cr, vec![]);
-        let output = prove_append(input);
-
-        assert_eq!(output.old_root, root_before);
-        assert_eq!(output.new_root, root_before);
-        assert_eq!(output.new_size, 0);
+    #[test]
+    #[should_panic(expected = "invalid append witness")]
+    fn malformed_frontier_panics() {
+        let witness = AppendWitness {
+            frontier_old: vec![],
+            tree_size_old: 3,
+            leaves_new: vec![],
+            policy: None,
+        };
+        prove_append(jolt::PrivateInput::new(witness));
     }
 }

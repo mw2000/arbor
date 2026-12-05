@@ -375,7 +375,7 @@ impl TrillianSyncer {
     /// the `CompactRange` state before and after for proving.
     ///
     /// Returns `(old_frontier, old_size, leaf_values, new_root)` suitable
-    /// for constructing an `AppendInput` for the guest prover.
+    /// for constructing an `AppendWitness` for the guest prover.
     pub async fn queue_and_sync(
         &mut self,
         leaves: Vec<Vec<u8>>,
@@ -444,7 +444,7 @@ fn proto_hashes_to_hashes(proto_hashes: &[Vec<u8>]) -> Result<Vec<Hash>, SyncerE
 }
 
 /// Result of a `queue_and_sync` operation, containing all the data needed
-/// to construct an `AppendInput` for the Jolt guest prover.
+/// to construct an `AppendWitness` for the Jolt guest prover.
 #[derive(Debug, Clone)]
 pub struct SyncResult {
     pub old_frontier: Vec<arbor_core::Hash>,
@@ -456,12 +456,13 @@ pub struct SyncResult {
 }
 
 impl SyncResult {
-    /// Build the guest prover's `AppendInput` from this sync result.
-    pub fn to_append_input(&self) -> arbor_core::AppendInput {
-        arbor_core::AppendInput {
-            frontier: self.old_frontier.clone(),
-            tree_size: self.old_size,
-            new_leaves: self.leaf_values.clone(),
+    /// Build the guest prover's private `AppendWitness` from this result.
+    pub fn to_append_witness(&self) -> arbor_core::AppendWitness {
+        arbor_core::AppendWitness {
+            frontier_old: self.old_frontier.clone(),
+            tree_size_old: self.old_size,
+            leaves_new: self.leaf_values.clone(),
+            policy: None,
         }
     }
 }

@@ -5,8 +5,14 @@ edition = "2021"
 
 [features]
 guest = []
+field-inline = ["jolt/field-inline"]
 
 [dependencies]
-jolt = { package = "jolt-sdk", git = "https://github.com/a16z/jolt" }
+jolt = { workspace = true }
 arbor-core = { path = "../core", default-features = false }
+arbor-policy = { path = "../policy", default-features = false }
 serde = { version = "1", default-features = false, features = ["derive", "alloc"] }
+
+[dev-dependencies]
+arbor-policy = { path = "../policy" }
+jolt = { workspace = true, features = ["host", "zk"] }

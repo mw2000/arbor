@@ -10,16 +10,18 @@ extern crate arbor_verify;
 use std::sync::Arc;
 
 use arbor_core::proof::{ConsistencyProof, InclusionProof};
-use arbor_core::{AppendInput, AppendOutput, AppendProof, HASH_BYTES};
+use arbor_core::{AppendProof, AppendStatement, AppendWitness, HASH_BYTES};
 use arbor_store::{JobStore, ProofStore};
 use arbor_trillian::TrillianSyncer;
 use arbor_verify::Verifier;
-use jolt_sdk::{RV64IMACProof, Serializable};
+use jolt_sdk::{PrivateInput, RV64IMACProof};
 use tokio::sync::Mutex;
 use tonic::{Request, Response, Status};
 use tracing::info;
 use uuid::Uuid;
 
+// Generated code; Rust 1.99 clippy flags tonic's async_trait output.
+#[allow(clippy::double_must_use)]
 pub mod proto {
     tonic::include_proto!("arbor");
 }
@@ -28,21 +30,40 @@ use proto::arbor_server::Arbor;
 use proto::*;
 
 /// Type alias for the Jolt prover closure.
-type ProverFn =
-    dyn Fn(AppendInput) -> (AppendOutput, RV64IMACProof, jolt_sdk::JoltDevice) + Send + Sync;
-
-/// Create an `AppendProof` from the output of a Jolt prove call.
 ///
-/// Bridges the raw Jolt prove result and the serializable `AppendProof` bundle.
+/// Takes the private witness and returns the public statement and the proof.
+pub type ProverFn = dyn Fn(PrivateInput<AppendWitness>) -> (AppendStatement, RV64IMACProof, jolt_sdk::JoltDevice)
+    + Send
+    + Sync;
+
+/// Create an `AppendProof` (format v2) from the output of a Jolt prove call.
+///
+/// The bundle holds only the public statement and the proof; the witness
+/// stays with the prover.
 pub fn create_append_proof(
-    input: AppendInput,
-    output: AppendOutput,
+    statement: AppendStatement,
     jolt_proof: &RV64IMACProof,
 ) -> Result<AppendProof, String> {
-    let proof_bytes = jolt_proof
-        .serialize_to_bytes()
+    let proof_bytes = jolt_sdk::serialize_verifier_object(jolt_proof)
         .map_err(|e| format!("failed to serialize Jolt proof: {e}"))?;
-    Ok(AppendProof::new(input, output, proof_bytes))
+    Ok(AppendProof::new(statement, proof_bytes))
+}
+
+/// Check that a proved statement describes the synced log transition, so a
+/// proof that disagrees with the log is never stored or returned.
+pub fn check_statement_matches_sync(
+    statement: &AppendStatement,
+    root_old: &arbor_core::Hash,
+    root_new: &arbor_core::Hash,
+    tree_size_new: u64,
+) -> Result<(), String> {
+    if statement.root_old != *root_old
+        || statement.root_new != *root_new
+        || statement.tree_size_new != tree_size_new
+    {
+        return Err("proved statement does not match the synced log".to_string());
+    }
+    Ok(())
 }
 
 /// Shared server state.
@@ -70,7 +91,9 @@ impl ArborService {
     pub fn new(
         syncer: TrillianSyncer,
         verifier: Verifier,
-        jolt_prover: impl Fn(AppendInput) -> (AppendOutput, RV64IMACProof, jolt_sdk::JoltDevice)
+        jolt_prover: impl Fn(
+                PrivateInput<AppendWitness>,
+            ) -> (AppendStatement, RV64IMACProof, jolt_sdk::JoltDevice)
             + Send
             + Sync
             + 'static,
@@ -159,23 +182,25 @@ impl Arbor for ArborService {
         info!(num_leaves, "ProveAppend");
 
         // 1. Queue leaves and sync with Trillian.
-        let (input, result) = {
+        let (witness, result) = {
             let mut syncer = self.syncer.lock().await;
             let result = syncer
                 .queue_and_sync(req.leaves)
                 .await
                 .map_err(|e| Status::internal(format!("queue_and_sync failed: {e}")))?;
-            let input = result.to_append_input();
-            (input, result)
+            let witness = result.to_append_witness();
+            (witness, result)
         };
 
         // 2. Run the Jolt prover (CPU-intensive, runs outside the lock).
         info!(num_leaves, "running Jolt prover...");
         let jolt_prover = Arc::clone(&self.jolt_prover);
-        let input_clone = input.clone();
+        let (root_old, root_new, tree_size_new) =
+            (result.old_root, result.new_root, result.new_size);
         let append_proof = tokio::task::spawn_blocking(move || {
-            let (output, jolt_proof, _io_device) = jolt_prover(input_clone);
-            create_append_proof(input, output, &jolt_proof)
+            let (statement, jolt_proof, _io_device) = jolt_prover(PrivateInput::new(witness));
+            check_statement_matches_sync(&statement, &root_old, &root_new, tree_size_new)?;
+            create_append_proof(statement, &jolt_proof)
         })
         .await
         .map_err(|e| Status::internal(format!("prover task panicked: {e}")))?
@@ -228,7 +253,7 @@ impl Arbor for ArborService {
                 .queue_and_sync(req.leaves)
                 .await
                 .map_err(|e| Status::internal(format!("queue_and_sync failed: {e}")))?;
-            let input = result.to_append_input();
+            let input = result.to_append_witness();
             (input, result)
         };
 
@@ -288,10 +313,10 @@ impl Arbor for ArborService {
         let append_proof: AppendProof = serde_json::from_slice(&req.append_proof)
             .map_err(|e| Status::invalid_argument(format!("invalid append_proof: {e}")))?;
 
-        let old_root = append_proof.output.old_root.to_vec();
-        let new_root = append_proof.output.new_root.to_vec();
-        let old_size = append_proof.output.old_size;
-        let new_size = append_proof.output.new_size;
+        let old_root = append_proof.statement.root_old.to_vec();
+        let new_root = append_proof.statement.root_new.to_vec();
+        let old_size = append_proof.statement.tree_size_old;
+        let new_size = append_proof.statement.tree_size_new;
 
         // Verify (CPU-intensive).
         let verifier = Arc::clone(&self.verifier);
@@ -451,10 +476,10 @@ impl Arbor for ArborService {
 
         Ok(Response::new(GetStoredProofResponse {
             append_proof: proof_bytes,
-            old_root: proof.output.old_root.to_vec(),
-            new_root: proof.output.new_root.to_vec(),
-            old_size: proof.output.old_size,
-            new_size: proof.output.new_size,
+            old_root: proof.statement.root_old.to_vec(),
+            new_root: proof.statement.root_new.to_vec(),
+            old_size: proof.statement.tree_size_old,
+            new_size: proof.statement.tree_size_new,
         }))
     }
 

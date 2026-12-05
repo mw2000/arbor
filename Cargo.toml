@@ -3,8 +3,10 @@ members = ["crates/*", "bin/*", "examples"]
 resolver = "2"
 
 [workspace.dependencies]
-jolt-sdk = { git = "https://github.com/a16z/jolt" }
-jolt-inlines-sha2 = { git = "https://github.com/a16z/jolt" }
+jolt-sdk = { git = "https://github.com/a16z/jolt", rev = "00df7b6712cb5a79ecbdb4fb4c52ae9f4b050b8d" }
+jolt-inlines-sha2 = { git = "https://github.com/a16z/jolt", rev = "00df7b6712cb5a79ecbdb4fb4c52ae9f4b050b8d" }
+# The guest crate imports jolt-sdk as `jolt`, which `#[jolt::provable]` expects.
+jolt = { package = "jolt-sdk", git = "https://github.com/a16z/jolt", rev = "00df7b6712cb5a79ecbdb4fb4c52ae9f4b050b8d" }
 
 [profile.guest]
 inherits = "release"
@@ -18,4 +20,4 @@ ark-bn254 = { git = "https://github.com/a16z/arkworks-algebra", branch = "dev/tw
 ark-ff = { git = "https://github.com/a16z/arkworks-algebra", branch = "dev/twist-shout" }
 ark-ec = { git = "https://github.com/a16z/arkworks-algebra", branch = "dev/twist-shout" }
 ark-serialize = { git = "https://github.com/a16z/arkworks-algebra", branch = "dev/twist-shout" }
-allocative = { git = "https://github.com/facebookexperimental/allocative", rev = "85b773d85d526d068ce94724ff7a7b81203fc95e" }
+jolt-optimizations = { git = "https://github.com/a16z/arkworks-algebra", branch = "dev/twist-shout" }

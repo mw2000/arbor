@@ -1,0 +1,255 @@
+//! Entry receipts: an inclusion proof that lets the owner of one entry check
+//! it is in the tree an append statement commits to, without the auditor or
+//! anyone else seeing it.
+//!
+//! The prover holds the witness, so it builds receipts for every leaf of the
+//! batch locally with [`BatchTree`]; no call to the log backend is needed.
+//! The owner checks a receipt with [`verify_receipt`] against the statement
+//! of a verified append proof.
+
+use alloc::vec::Vec;
+use serde::{Deserialize, Serialize};
+
+use crate::append::{AppendStatement, AppendWitness};
+use crate::hash::{hash_node, hash_rfc6962_leaf};
+use crate::proof::InclusionProof;
+use crate::Hash;
+
+/// Tree height bound: sizes are `u64`, so no tree has more levels.
+const TREE_LEVELS_MAX: u32 = 64;
+
+/// Proof that one entry is in the tree of `statement.tree_size_new` leaves with
+/// root `statement.root_new`.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct EntryReceipt {
+    pub statement: AppendStatement,
+    pub inclusion: InclusionProof,
+}
+
+/// Check that `leaf_data` is the entry the receipt names and that it is in
+/// the tree the receipt's statement commits to.
+///
+/// The caller must have verified an append proof for `receipt.statement`
+/// (or otherwise trust its `root_new`); this function checks only the path.
+pub fn verify_receipt(receipt: &EntryReceipt, leaf_data: &[u8]) -> bool {
+    let inclusion = &receipt.inclusion;
+    if inclusion.tree_size != receipt.statement.tree_size_new {
+        return false;
+    }
+    let leaf_hash = hash_rfc6962_leaf(leaf_data);
+    inclusion.verify(&leaf_hash, &receipt.statement.root_new)
+}
+
+/// Every node hash of the new tree that an inclusion proof for a new leaf
+/// can need: the old frontier plus every complete node that covers at least
+/// one new leaf. Building it hashes each new leaf once and each new internal
+/// node once.
+pub struct BatchTree {
+    tree_size_old: u64,
+    tree_size_new: u64,
+    /// `(level, index, hash)` of each old frontier subtree.
+    frontier_nodes: Vec<(u32, u64, Hash)>,
+    /// `levels[h][j]` is node `(h, level_first(h) + j)`.
+    levels: Vec<Vec<Hash>>,
+}
+
+impl BatchTree {
+    pub fn new(witness: &AppendWitness) -> Self {
+        let tree_size_old = witness.tree_size_old;
+        assert_eq!(
+            witness.frontier_old.len(),
+            tree_size_old.count_ones() as usize
+        );
+        let tree_size_new = tree_size_old + witness.leaves_new.len() as u64;
+
+        // Frontier subtree for set bit `b` of tree_size_old covers the leaves
+        // [(tree_size_old >> (b + 1)) << (b + 1), ... + 2^b); largest first.
+        let mut frontier_nodes = Vec::with_capacity(witness.frontier_old.len());
+        let mut bits = tree_size_old;
+        for hash in &witness.frontier_old {
+            assert!(bits != 0);
+            let level = 63 - bits.leading_zeros();
+            bits &= !(1u64 << level);
+            frontier_nodes.push((level, (tree_size_old >> level) - 1, *hash));
+        }
+        assert_eq!(bits, 0);
+
+        let mut tree = Self {
+            tree_size_old,
+            tree_size_new,
+            frontier_nodes,
+            levels: Vec::new(),
+        };
+        let leaves = witness.leaves_new.iter().map(|l| hash_rfc6962_leaf(l));
+        tree.levels.push(leaves.collect());
+        tree.build_upper_levels();
+        tree
+    }
+
+    fn build_upper_levels(&mut self) {
+        for level in 1..TREE_LEVELS_MAX {
+            let first = self.level_first(level);
+            let end = self.tree_size_new >> level;
+            if first >= end {
+                break;
+            }
+            let mut nodes = Vec::with_capacity((end - first) as usize);
+            for index in first..end {
+                let left = self.node(level - 1, 2 * index).expect("left child");
+                let right = self.node(level - 1, 2 * index + 1).expect("right child");
+                nodes.push(hash_node(&left, &right));
+            }
+            self.levels.push(nodes);
+        }
+    }
+
+    /// First node index at `level` that covers a new leaf.
+    fn level_first(&self, level: u32) -> u64 {
+        self.tree_size_old >> level
+    }
+
+    /// Hash of the complete node `(level, index)`, if the batch knows it.
+    fn node(&self, level: u32, index: u64) -> Option<Hash> {
+        let first = self.level_first(level);
+        if index >= first {
+            let row = self.levels.get(level as usize)?;
+            return row.get((index - first) as usize).copied();
+        }
+        self.frontier_nodes
+            .iter()
+            .find(|(l, i, _)| *l == level && *i == index)
+            .map(|(_, _, hash)| *hash)
+    }
+
+    /// Hash of node `(level, index)`, which may be cut short by the end of
+    /// the tree. RFC 6962 hashes such a right-edge node as the tree of the
+    /// leaves it does cover: its complete subtrees, largest first, folded
+    /// from the right like a compact range root.
+    fn node_or_right_edge(&self, level: u32, index: u64) -> Option<Hash> {
+        let start = index << level;
+        assert!(start < self.tree_size_new);
+        let covered = self.tree_size_new - start;
+        if covered >= 1u64 << level {
+            return self.node(level, index);
+        }
+        // Only new leaves lie right of a new leaf's path, so every subtree
+        // here is in `levels`.
+        assert!(start >= self.tree_size_old);
+        let mut subtrees: Vec<Hash> = Vec::with_capacity(level as usize);
+        let mut offset = start;
+        for sub_level in (0..level).rev() {
+            if (covered >> sub_level) & 1 == 1 {
+                subtrees.push(self.node(sub_level, offset >> sub_level)?);
+                offset += 1u64 << sub_level;
+            }
+        }
+        assert_eq!(offset, self.tree_size_new);
+        let mut hash = *subtrees.last()?;
+        for left in subtrees.iter().rev().skip(1) {
+            hash = hash_node(left, &hash);
+        }
+        Some(hash)
+    }
+
+    /// Inclusion proof for new leaf `leaf_index` in the new tree.
+    ///
+    /// Returns `None` when the index is not in this batch.
+    pub fn inclusion_proof(&self, leaf_index: u64) -> Option<InclusionProof> {
+        if leaf_index < self.tree_size_old || leaf_index >= self.tree_size_new {
+            return None;
+        }
+        // Inner nodes: siblings below the point where the paths to the leaf
+        // and to the last leaf diverge. Border: left siblings above it.
+        let last = self.tree_size_new - 1;
+        let inner_levels = u64::BITS - (leaf_index ^ last).leading_zeros();
+        let mut hashes = Vec::new();
+        for level in 0..inner_levels {
+            hashes.push(self.node_or_right_edge(level, (leaf_index >> level) ^ 1)?);
+        }
+        for level in inner_levels..TREE_LEVELS_MAX {
+            if (leaf_index >> level) & 1 == 1 {
+                hashes.push(self.node(level, (leaf_index >> level) - 1)?);
+            }
+        }
+        Some(InclusionProof {
+            leaf_index,
+            tree_size: self.tree_size_new,
+            hashes,
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::append::apply_append;
+    use crate::CompactRange;
+    use alloc::vec;
+
+    fn witness(tree_size_old: u64, new_count: u64) -> AppendWitness {
+        let mut compact = CompactRange::new();
+        for i in 0..tree_size_old {
+            compact.append(&i.to_le_bytes());
+        }
+        AppendWitness {
+            frontier_old: compact.frontier().to_vec(),
+            tree_size_old,
+            leaves_new: (tree_size_old..tree_size_old + new_count)
+                .map(|i| i.to_le_bytes().to_vec())
+                .collect(),
+            policy: None,
+        }
+    }
+
+    #[test]
+    fn every_new_leaf_gets_a_valid_receipt() {
+        // Covers old sizes with every frontier shape up to 18 leaves and
+        // batches that straddle, fill, and overrun subtree boundaries.
+        for tree_size_old in 0..18u64 {
+            for new_count in 1..19u64 {
+                let witness = witness(tree_size_old, new_count);
+                let statement = apply_append(&witness).unwrap();
+                let tree = BatchTree::new(&witness);
+                for leaf_index in tree_size_old..tree_size_old + new_count {
+                    let inclusion = tree.inclusion_proof(leaf_index).unwrap();
+                    let receipt = EntryReceipt {
+                        statement,
+                        inclusion,
+                    };
+                    let leaf = leaf_index.to_le_bytes();
+                    assert!(
+                        verify_receipt(&receipt, &leaf),
+                        "tree_size_old={tree_size_old} new_count={new_count} leaf={leaf_index}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn receipt_rejects_other_leaf_and_stale_statement() {
+        let witness = witness(5, 4);
+        let statement = apply_append(&witness).unwrap();
+        let tree = BatchTree::new(&witness);
+        let receipt = EntryReceipt {
+            statement,
+            inclusion: tree.inclusion_proof(6).unwrap(),
+        };
+        assert!(verify_receipt(&receipt, &6u64.to_le_bytes()));
+        assert!(!verify_receipt(&receipt, &7u64.to_le_bytes()));
+
+        let mut stale = receipt.clone();
+        stale.statement.tree_size_new -= 1;
+        assert!(!verify_receipt(&stale, &6u64.to_le_bytes()));
+    }
+
+    #[test]
+    fn old_and_out_of_range_indices_have_no_receipt() {
+        let tree = BatchTree::new(&witness(5, 2));
+        assert!(tree.inclusion_proof(4).is_none());
+        assert!(tree.inclusion_proof(7).is_none());
+        assert!(tree.inclusion_proof(5).is_some());
+        assert_eq!(vec![tree.tree_size_old, tree.tree_size_new], vec![5, 7]);
+    }
+}

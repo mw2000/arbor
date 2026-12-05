@@ -158,16 +158,23 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 // ---------------------------------------------------------------------------
 
 /// Type alias for the boxed Jolt prover closure.
-type BoxedProverFn = Box<
-    dyn Fn(
-            arbor_core::AppendInput,
-        ) -> (
-            arbor_core::AppendOutput,
-            jolt_sdk::RV64IMACProof,
-            jolt_sdk::JoltDevice,
-        ) + Send
-        + Sync,
->;
+type BoxedProverFn = Box<arbor_server::ProverFn>;
+
+/// A guest program loaded from pre-built ELF files.
+struct PrecompiledGuest {
+    elf: Vec<u8>,
+    elf_compute_advice: Option<Vec<u8>>,
+}
+
+impl jolt_sdk::host::JoltProgramSource for PrecompiledGuest {
+    fn get_elf_contents(&self) -> Option<Vec<u8>> {
+        Some(self.elf.clone())
+    }
+
+    fn get_elf_compute_advice_contents(&self) -> Option<Vec<u8>> {
+        self.elf_compute_advice.clone()
+    }
+}
 
 /// Load pre-compiled guest ELF files from `elf_dir` and build the prover +
 /// verifier without needing the `jolt` CLI at runtime.
@@ -181,39 +188,24 @@ fn build_from_precompiled_elf(
     let elf_path = elf_dir.join("guest.elf");
     let advice_path = elf_dir.join("guest-advice.elf");
 
-    let elf_bytes = std::fs::read(&elf_path)
+    let elf = std::fs::read(&elf_path)
         .map_err(|e| format!("failed to read {}: {e}", elf_path.display()))?;
-    info!(path = %elf_path.display(), bytes = elf_bytes.len(), "loaded guest ELF");
+    info!(path = %elf_path.display(), bytes = elf.len(), "loaded guest ELF");
 
-    let memory_config = guest::memory_config_prove_append();
-
-    let mut program = if advice_path.exists() {
-        let advice_bytes = std::fs::read(&advice_path)
+    let elf_compute_advice = if advice_path.exists() {
+        let bytes = std::fs::read(&advice_path)
             .map_err(|e| format!("failed to read {}: {e}", advice_path.display()))?;
-        info!(path = %advice_path.display(), bytes = advice_bytes.len(), "loaded compute-advice ELF");
-        jolt_sdk::guest::program::Program::new_with_advice(
-            &elf_bytes,
-            &advice_bytes,
-            &memory_config,
-        )
+        info!(path = %advice_path.display(), bytes = bytes.len(), "loaded compute-advice ELF");
+        Some(bytes)
     } else {
         info!("no compute-advice ELF found, proceeding without it");
-        jolt_sdk::guest::program::Program::new(&elf_bytes, &memory_config)
+        None
     };
 
-    let shared = guest::preprocess_shared_prove_append(&mut program)
-        .map_err(|e| format!("shared preprocessing failed: {e}"))?;
-
-    let prover_pp = guest::preprocess_prover_prove_append(shared.clone());
-
-    let verifier_setup = prover_pp.generators.to_verifier_setup();
-    let verifier_pp = guest::preprocess_verifier_prove_append(shared, verifier_setup, None);
-    let verify_fn = guest::build_verifier_prove_append(verifier_pp);
-    let verifier = Verifier::from_verify_fn(verify_fn);
-
-    let jolt_prover: BoxedProverFn = Box::new(guest::build_prover_prove_append(program, prover_pp));
-
-    Ok((jolt_prover, verifier))
+    build_prover_and_verifier(PrecompiledGuest {
+        elf,
+        elf_compute_advice,
+    })
 }
 
 /// Compile the guest program via the `jolt` CLI and build the prover + verifier.
@@ -221,20 +213,24 @@ fn build_from_precompiled_elf(
 fn build_from_jolt_compile(
     target_dir: &str,
 ) -> Result<(BoxedProverFn, Verifier), Box<dyn std::error::Error>> {
-    let mut program = guest::compile_prove_append(target_dir);
+    build_prover_and_verifier(guest::compile_prove_append(target_dir))
+}
 
+fn build_prover_and_verifier<S>(
+    mut program: S,
+) -> Result<(BoxedProverFn, Verifier), Box<dyn std::error::Error>>
+where
+    S: jolt_sdk::host::JoltProgramSource + Send + Sync + 'static,
+{
     let shared = guest::preprocess_shared_prove_append(&mut program)
         .map_err(|e| format!("shared preprocessing failed: {e}"))?;
-
-    let prover_pp = guest::preprocess_prover_prove_append(shared.clone());
-
-    let verifier_setup = prover_pp.generators.to_verifier_setup();
-    let verifier_pp = guest::preprocess_verifier_prove_append(shared, verifier_setup, None);
-    let verify_fn = guest::build_verifier_prove_append(verifier_pp);
-    let verifier = Verifier::from_verify_fn(verify_fn);
+    let prover_pp = guest::preprocess_prover_prove_append(shared);
+    let verifier = Verifier::from_preprocessing(
+        guest::verifier_preprocessing_from_prover_prove_append(&prover_pp),
+    );
+    info!(key_id = %verifier.key_id()?, "append proof verifier key");
 
     let jolt_prover: BoxedProverFn = Box::new(guest::build_prover_prove_append(program, prover_pp));
-
     Ok((jolt_prover, verifier))
 }
 
@@ -275,16 +271,7 @@ async fn process_job(
     job_id: &str,
     job_store: &Arc<dyn JobStore>,
     proof_store: &Arc<dyn ProofStore>,
-    jolt_prover: &Arc<
-        dyn Fn(
-                arbor_core::AppendInput,
-            ) -> (
-                arbor_core::AppendOutput,
-                jolt_sdk::RV64IMACProof,
-                jolt_sdk::JoltDevice,
-            ) + Send
-            + Sync,
-    >,
+    jolt_prover: &Arc<arbor_server::ProverFn>,
 ) {
     // 1. Read the prepared input.
     let input = match job_store.get_job_input(job_id) {
@@ -298,13 +285,12 @@ async fn process_job(
 
     // 2. Run the Jolt prover (CPU-intensive).
     let jolt_prover = Arc::clone(jolt_prover);
-    let input_clone = input.clone();
     let job_id_owned = job_id.to_string();
 
     let result = tokio::task::spawn_blocking(move || {
         info!(job_id = %job_id_owned, "running Jolt prover...");
-        let (output, jolt_proof, _io_device) = jolt_prover(input_clone);
-        create_append_proof(input, output, &jolt_proof)
+        let (statement, jolt_proof, _io_device) = jolt_prover(jolt_sdk::PrivateInput::new(input));
+        create_append_proof(statement, &jolt_proof)
     })
     .await;
 
@@ -337,8 +323,8 @@ async fn process_job(
 
     info!(
         job_id,
-        old_size = append_proof.output.old_size,
-        new_size = append_proof.output.new_size,
+        old_size = append_proof.statement.tree_size_old,
+        new_size = append_proof.statement.tree_size_new,
         "background worker completed job"
     );
 }

@@ -18,7 +18,7 @@
 # ---------------------------------------------------------------------------
 
 # ---- Stage 0: chef planner (compute dependency recipe) --------------------
-FROM rust:1.94-bookworm AS planner
+FROM rust:1.99-bookworm AS planner
 
 RUN cargo install cargo-chef --locked
 
@@ -31,7 +31,7 @@ RUN cargo chef prepare --recipe-path recipe.json
 
 
 # ---- Stage 1: builder (compile dependencies, then the project) ------------
-FROM rust:1.94-bookworm AS builder
+FROM rust:1.99-bookworm AS builder
 
 # System dependencies:
 #   protobuf-compiler    – tonic-build needs protoc
@@ -55,9 +55,9 @@ RUN rustup target add riscv64imac-unknown-none-elf
 # Pinned to the same commit as jolt-sdk in Cargo.lock for reproducibility.
 # GIT_SHORT_HASH / GIT_DATE are required because jolt's build.rs reads git
 # metadata via env!() but cargo's git checkout lacks a .git directory.
-RUN GIT_SHORT_HASH="18bfa509" GIT_DATE="unknown" \
+RUN GIT_SHORT_HASH="00df7b67" GIT_DATE="unknown" \
     cargo install --git https://github.com/a16z/jolt \
-        --rev 18bfa50983c8202079f8a3ab11c82a96f43f92ef \
+        --rev 00df7b6712cb5a79ecbdb4fb4c52ae9f4b050b8d \
         --bin jolt
 
 WORKDIR /app
@@ -82,7 +82,7 @@ RUN mkdir -p /app/guest-elf && \
     JOLT_FUNC_NAME=prove_append \
     jolt build -p arbor-guest \
         --stack-size 65536 \
-        --heap-size 1048576 \
+        --heap-size 4194304 \
         -- --release \
            --target-dir /tmp/jolt-guest/arbor-guest-prove_append \
            --features guest && \

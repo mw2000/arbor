@@ -8,7 +8,7 @@ arbor-core = { path = "../core" }
 arbor-trillian = { path = "../trillian" }
 arbor-store = { path = "../store" }
 arbor-verify = { path = "../verify" }
-jolt-sdk = { workspace = true, features = ["host"] }
+jolt-sdk = { workspace = true, features = ["host", "zk"] }
 
 tonic = "0.12"
 prost = "0.13"

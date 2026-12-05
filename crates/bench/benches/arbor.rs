@@ -13,7 +13,7 @@ use criterion::{black_box, criterion_group, criterion_main, BenchmarkId, Criteri
 
 use arbor_core::proof::{ConsistencyProof, InclusionProof};
 use arbor_core::{hash_node, hash_rfc6962_leaf, CompactRange, Hash};
-use arbor_core::{AppendInput, AppendOutput, AppendProof};
+use arbor_core::{AppendProof, AppendStatement, AppendWitness, APPEND_STATEMENT_VERSION};
 use arbor_store::SqliteProofStore;
 
 // ---------------------------------------------------------------------------
@@ -125,15 +125,16 @@ fn bench_native_prove_append(c: &mut Criterion) {
         let leaves = make_leaves(n);
         let cr = CompactRange::new();
 
-        let input = AppendInput {
-            frontier: cr.frontier().to_vec(),
-            tree_size: cr.size(),
-            new_leaves: leaves,
+        let input = AppendWitness {
+            frontier_old: cr.frontier().to_vec(),
+            tree_size_old: cr.size(),
+            leaves_new: leaves,
+            policy: None,
         };
 
         group.bench_with_input(BenchmarkId::from_parameter(n), &input, |b, input| {
             b.iter(|| {
-                let output = guest::prove_append(black_box(input.clone()));
+                let output = guest::append_checked(black_box(input)).unwrap();
                 black_box(output);
             });
         });
@@ -154,10 +155,11 @@ fn bench_native_prove_append_incremental(c: &mut Criterion) {
 
         let new_leaves: Vec<Vec<u8>> = (0..10).map(|i| format!("new-{i}").into_bytes()).collect();
 
-        let input = AppendInput {
-            frontier: cr.frontier().to_vec(),
-            tree_size: cr.size(),
-            new_leaves,
+        let input = AppendWitness {
+            frontier_old: cr.frontier().to_vec(),
+            tree_size_old: cr.size(),
+            leaves_new: new_leaves,
+            policy: None,
         };
 
         group.bench_with_input(
@@ -165,7 +167,7 @@ fn bench_native_prove_append_incremental(c: &mut Criterion) {
             &input,
             |b, input| {
                 b.iter(|| {
-                    let output = guest::prove_append(black_box(input.clone()));
+                    let output = guest::append_checked(black_box(input)).unwrap();
                     black_box(output);
                 });
             },
@@ -250,6 +252,22 @@ fn bench_consistency_verify(c: &mut Criterion) {
 // Proof store benchmarks
 // ---------------------------------------------------------------------------
 
+fn statement(
+    root_old: Hash,
+    root_new: Hash,
+    tree_size_old: u64,
+    tree_size_new: u64,
+) -> AppendStatement {
+    AppendStatement {
+        version: APPEND_STATEMENT_VERSION,
+        root_old,
+        root_new,
+        tree_size_old,
+        tree_size_new,
+        policy: None,
+    }
+}
+
 fn bench_proof_store(c: &mut Criterion) {
     use arbor_store::ProofStore;
 
@@ -257,17 +275,7 @@ fn bench_proof_store(c: &mut Criterion) {
 
     // Build a fake proof to store.
     let proof = AppendProof::new(
-        AppendInput {
-            frontier: vec![[1u8; 32]],
-            tree_size: 100,
-            new_leaves: make_leaves(10),
-        },
-        AppendOutput {
-            old_root: [1u8; 32],
-            new_root: [2u8; 32],
-            old_size: 100,
-            new_size: 110,
-        },
+        statement([1u8; 32], [2u8; 32], 100, 110),
         vec![0u8; 1024], // fake ZK proof bytes
     );
 
@@ -291,17 +299,7 @@ fn bench_proof_store(c: &mut Criterion) {
         let store = SqliteProofStore::in_memory().unwrap();
         for i in 0..100u64 {
             let p = AppendProof::new(
-                AppendInput {
-                    frontier: vec![[i as u8; 32]],
-                    tree_size: i,
-                    new_leaves: vec![vec![i as u8]],
-                },
-                AppendOutput {
-                    old_root: [i as u8; 32],
-                    new_root: [(i + 1) as u8; 32],
-                    old_size: i,
-                    new_size: i + 1,
-                },
+                statement([i as u8; 32], [(i + 1) as u8; 32], i, i + 1),
                 vec![0u8; 256],
             );
             store.put(&p).unwrap();

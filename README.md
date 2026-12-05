@@ -4,23 +4,24 @@
 
 Zero-knowledge proofs for [Trillian](https://github.com/google/trillian) log updates using [Jolt](https://github.com/a16z/jolt) zkVM.
 
-Arbor syncs leaves from a Trillian log, rebuilds the append-only Merkle tree locally, and generates a Jolt proof that the update was correct. Instead of clients replaying log operations or checking interactive consistency proofs, they verify a single proof:
+Arbor syncs leaves from a Trillian log, rebuilds the append-only Merkle tree locally, and generates a zero-knowledge Jolt proof that the update was correct. An auditor checks one statement without seeing any entry:
 
-> "The tree with root R_old and size N, after appending these K leaves, has root R_new and size N+K."
+> "The log with root R_old and size N grew, by appending K entries, to root R_new and size N+K (and, if a policy is named, every new entry satisfied it)."
 
 ## Architecture
 
 ```
 arbor/
   crates/
-    core/       -- no_std Merkle tree library (CompactRange, RFC 6962 hashing)
+    core/       -- no_std Merkle tree, RFC 6962 hashing, append statement/witness, receipts
     guest/      -- Jolt guest program: proves append operations inside the zkVM
-    host/       -- Host-side LogProver: maintains tree state, prepares inputs
+    policy/     -- no_std policy engine the guest runs over private entries
+    log/        -- LogBackend / LogWriter traits
     trillian/   -- Trillian gRPC client: syncs log leaves, verifies roots
     server/     -- gRPC service layer (library)
     store/      -- Proof + job storage (SQLite)
     verify/     -- Standalone verifier for all proof types
-    bench/      -- Criterion benchmarks
+    bench/      -- Criterion benchmarks and the proving benchmark
   bin/
     service/    -- Server binary (arbor-service-bin)
   examples/     -- Rust examples (bank-ledger, audit-log, supply-chain, CT)
@@ -31,11 +32,32 @@ arbor/
 
 ### How it works
 
-1. **Sync** — `TrillianSyncer` fetches new leaves from a Trillian log server and appends them to a local `CompactRange` (frontier). The locally-computed root is verified against Trillian's signed root.
+1. **Sync**: `TrillianSyncer` fetches new leaves from a Trillian log server and appends them to a local `CompactRange` (frontier). The locally computed root is checked against Trillian's signed root.
 
-2. **Prove** — The sync result is fed into the Jolt guest program `prove_append`, which re-executes the append inside the zkVM and produces a ZK proof.
+2. **Prove**: the old frontier and the new leaves (an `AppendWitness`) go to the guest `prove_append` as a Jolt `PrivateInput`. The guest recomputes `root_old` from the private frontier, appends the leaves, optionally checks them against a policy, and outputs only the public `AppendStatement`. Proofs use Jolt's BlindFold zero-knowledge mode (`jolt-sdk` feature `zk`).
 
-3. **Verify** — Anyone with the proof can verify the log update without trusting the log server or re-fetching leaves.
+3. **Verify**: an auditor runs `arbor_verify::Verifier::verify_append` on an `AppendProof`, which holds only the statement and the proof bytes. The auditor needs the verifier key for the guest program, not the entries.
+
+4. **Receipts**: the prover can hand the owner of each new entry an `EntryReceipt`, an inclusion proof against `root_new`, built locally with `BatchTree`. The owner checks it with `verify_receipt` and their own entry bytes.
+
+### Append proof format (v2)
+
+| Public (`AppendStatement`) | Private (`AppendWitness`, never sent to verifiers) |
+| --- | --- |
+| `version` (= 2) | `frontier_old`: subtree roots of the old tree |
+| `root_old`, `tree_size_old` | `tree_size_old` |
+| `root_new`, `tree_size_new` | `leaves_new`: every appended entry |
+| `policy`: `None`, or `policy_id`, `state_before`, `state_after` (salted commitments), the timestamp window, `entry_count` | `policy`: policy bytes, policy state, and salts |
+
+What the proof does and does not guarantee:
+
+- `root_old` is computed inside the guest from the private frontier, so a prover cannot claim an append onto a history it invented: a verifier who compares `root_old` with the log's previous checkpoint rejects it.
+- A verifier must check `root_old` against a root it already trusts (the previous proof's `root_new`, or a signed checkpoint). The proof alone says only that some log with that root grew.
+- Version 1 bundles, which carried the frontier and every leaf in plain text, no longer parse.
+- The verifier rejects proofs made without zero knowledge.
+- Batch size, `tree_size_new - tree_size_old`, is public.
+
+See [`docs/privacy.md`](docs/privacy.md) for the threat model.
 
 ## Quick start
 
