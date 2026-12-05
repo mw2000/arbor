@@ -241,6 +241,10 @@ struct VerifyDisclosureArgs {
     report: Option<PathBuf>,
     #[arg(long)]
     json: bool,
+    /// Accept a verifier key other than the one pinned in this release (a
+    /// development build of a changed guest). Never for a real audit.
+    #[arg(long)]
+    allow_unpinned_key: bool,
 }
 
 #[derive(clap::Args)]
@@ -350,6 +354,10 @@ struct VerifyArgs {
     /// Print the JSON report instead of the text one.
     #[arg(long)]
     json: bool,
+    /// Accept a verifier key other than the one pinned in this release (a
+    /// development build of a changed guest). Never for a real audit.
+    #[arg(long)]
+    allow_unpinned_key: bool,
 }
 
 #[derive(clap::Args)]
@@ -374,6 +382,10 @@ struct AuditArgs {
     /// Print the JSON report instead of the text one.
     #[arg(long)]
     json: bool,
+    /// Accept a verifier key other than the one pinned in this release (a
+    /// development build of a changed guest). Never for a real audit.
+    #[arg(long)]
+    allow_unpinned_key: bool,
 }
 
 #[derive(clap::Args)]
@@ -409,6 +421,10 @@ struct ReceiptArgs {
     allow_unanchored: bool,
     #[arg(long)]
     json: bool,
+    /// Accept a verifier key other than the one pinned in this release (a
+    /// development build of a changed guest). Never for a real audit.
+    #[arg(long)]
+    allow_unpinned_key: bool,
 }
 
 #[tokio::main]
@@ -541,14 +557,7 @@ fn setup(args: &SetupArgs) -> Result<(), String> {
             std::fs::write(dir.join("guest-advice.elf"), advice).map_err(|e| e.to_string())?;
         }
     }
-    let elf_sha256 =
-        arbor_verify::dory_setup::hex(&<sha2::Sha256 as sha2::Digest>::digest(&guest.elf));
-    if elf_sha256 != arbor_verify::APPEND_GUEST_ELF_SHA256 {
-        return Err(format!(
-            "guest ELF {elf_sha256} is not the pinned {}; build it from this release with the pinned toolchain and jolt CLI",
-            arbor_verify::APPEND_GUEST_ELF_SHA256
-        ));
-    }
+    check_elf(&guest.elf, arbor_verify::APPEND_GUEST_ELF_SHA256, "guest")?;
     let (_, verifier) = prove::setup_prover(guest)?;
     // The key must be the one anyone regenerates from this source and the
     // public Dory seed; never ship a key that only this machine produces.
@@ -570,7 +579,13 @@ fn setup(args: &SetupArgs) -> Result<(), String> {
                     .map_err(|e| e.to_string())?;
             }
         }
+        check_elf(
+            &program.elf,
+            arbor_verify::DISCLOSURE_GUEST_ELF_SHA256,
+            "disclosure",
+        )?;
         let (_, verifier) = disclose::setup_prover(program)?;
+        verifier.check_pinned().map_err(|e| e.to_string())?;
         std::fs::write(out, verifier.key_bytes().map_err(|e| e.to_string())?)
             .map_err(|e| format!("{}: {e}", out.display()))?;
         println!("{}", verifier.key_id().map_err(|e| e.to_string())?);
@@ -578,6 +593,18 @@ fn setup(args: &SetupArgs) -> Result<(), String> {
             "Wrote {} (the disclosure verifier key; key ID above).",
             out.display()
         );
+    }
+    Ok(())
+}
+
+/// The guest program must be the one this release pins, byte for byte.
+fn check_elf(elf: &[u8], pinned: &str, what: &str) -> Result<(), String> {
+    let elf_sha256 = arbor_verify::dory_setup::hex(&<sha2::Sha256 as sha2::Digest>::digest(elf));
+    if elf_sha256 != pinned {
+        return Err(format!(
+            "{what} ELF {elf_sha256} is not the pinned {pinned}; build it from this release \
+             with the pinned toolchain and jolt CLI"
+        ));
     }
     Ok(())
 }
@@ -626,9 +653,48 @@ async fn prove_command(args: &ProveArgs) -> Result<(), String> {
     Ok(())
 }
 
-fn load_checker(path: &Path) -> Result<JoltCheck, String> {
+fn load_checker(path: &Path, allow_unpinned: bool) -> Result<JoltCheck, String> {
     let bytes = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
-    JoltCheck::from_key_bytes(&bytes).map_err(|e| format!("{}: {e}", path.display()))
+    let checker =
+        JoltCheck::from_key_bytes(&bytes).map_err(|e| format!("{}: {e}", path.display()))?;
+    let key_id = hex(&checker.key_id());
+    require_pinned(
+        &key_id,
+        arbor_verify::APPEND_VERIFIER_KEY_ID,
+        path,
+        allow_unpinned,
+    )?;
+    Ok(checker)
+}
+
+/// A verifier key is trusted because anyone can rebuild it from this source
+/// and the public Dory seed, and gets the pinned ID. A key that does not
+/// match came from other code or another setup, so it is refused unless the
+/// auditor opts out (a development build of a changed guest).
+fn require_pinned(
+    key_id: &str,
+    pinned: &str,
+    path: &Path,
+    allow_unpinned: bool,
+) -> Result<(), String> {
+    assert_eq!(pinned.len(), 64);
+    if key_id == pinned {
+        return Ok(());
+    }
+    if allow_unpinned {
+        eprintln!(
+            "warning: {} is key {key_id}, not the pinned {pinned}; accepted because of \
+             --allow-unpinned-key",
+            path.display()
+        );
+        return Ok(());
+    }
+    Err(format!(
+        "{} is verifier key {key_id}, not the pinned {pinned} that this release rebuilds \
+         from source. Rebuild it with `arbor setup`, or pass --allow-unpinned-key to \
+         check proofs from a different guest build.",
+        path.display()
+    ))
 }
 
 fn trusted_start(trust: &Trust, accept: &Accept, log: &LogArgs) -> Result<TrustedStart, String> {
@@ -714,7 +780,7 @@ fn print_report(report: &AuditReport, json: bool) {
 }
 
 async fn verify(args: &VerifyArgs) -> Result<bool, String> {
-    let checker = load_checker(&args.verifier_key)?;
+    let checker = load_checker(&args.verifier_key, args.allow_unpinned_key)?;
     let config = AuditConfig {
         start: trusted_start(&args.trust, &args.accept, &args.log)?,
         expect: expect(&args.accept)?,
@@ -737,12 +803,13 @@ async fn verify(args: &VerifyArgs) -> Result<bool, String> {
 async fn run_audit(
     proofs: &[PathBuf],
     verifier_key: &Path,
+    allow_unpinned: bool,
     trust: &Trust,
     accept: &Accept,
     log: &LogArgs,
     allow_unanchored: bool,
 ) -> Result<AuditReport, String> {
-    let checker = load_checker(verifier_key)?;
+    let checker = load_checker(verifier_key, allow_unpinned)?;
     let config = AuditConfig {
         start: trusted_start(trust, accept, log)?,
         expect: expect(accept)?,
@@ -768,6 +835,7 @@ async fn audit_command(args: &AuditArgs) -> Result<bool, String> {
     let report = run_audit(
         &args.proofs,
         &args.verifier_key,
+        args.allow_unpinned_key,
         &args.trust,
         &args.accept,
         &args.log,
@@ -786,9 +854,16 @@ async fn verify_disclosure(args: &VerifyDisclosureArgs) -> Result<bool, String> 
         .map_err(|e| format!("{}: {e}", args.disclosure_key.display()))?;
     let checker = disclose::JoltDisclosureCheck::from_key_bytes(&bytes)
         .map_err(|e| format!("{}: {e}", args.disclosure_key.display()))?;
+    require_pinned(
+        &hex(&disclose::DisclosureCheck::key_id(&checker)),
+        arbor_verify::DISCLOSURE_VERIFIER_KEY_ID,
+        &args.disclosure_key,
+        args.allow_unpinned_key,
+    )?;
     let chain = run_audit(
         &args.proofs,
         &args.verifier_key,
+        args.allow_unpinned_key,
         &args.trust,
         &args.accept,
         &args.log,
@@ -922,7 +997,7 @@ fn range_filter(
 }
 
 async fn receipt(args: &ReceiptArgs) -> Result<bool, String> {
-    let checker = load_checker(&args.verifier_key)?;
+    let checker = load_checker(&args.verifier_key, args.allow_unpinned_key)?;
     let checkpoint = args.log.checkpoint_verifier()?;
     let result = match load_receipt(args, &checker).await {
         Ok((receipt, proof)) => {
@@ -1106,5 +1181,22 @@ async fn log_command(command: LogCommand) -> Result<(), String> {
             print!("{body}{note}");
             Ok(())
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_the_pinned_verifier_key_is_accepted_without_the_override() {
+        let pinned = arbor_verify::APPEND_VERIFIER_KEY_ID;
+        let path = Path::new("arbor-verifier.key");
+        assert!(require_pinned(pinned, pinned, path, false).is_ok());
+        let other = "0".repeat(64);
+        let refused = require_pinned(&other, pinned, path, false).unwrap_err();
+        assert!(refused.contains("--allow-unpinned-key"), "{refused}");
+        assert!(refused.contains(pinned), "{refused}");
+        assert!(require_pinned(&other, pinned, path, true).is_ok());
     }
 }

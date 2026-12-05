@@ -114,18 +114,23 @@ arbor audit proofs --verifier-key arbor-verifier.key --genesis --policy-id "$POL
   --witness "$WITNESS_VKEY" --quorum 1 --report audit.json
 ```
 
-**Pin the verifier key.** *Provisional: a deterministic, reproducible Jolt
-setup is in progress. Once it lands, `arbor setup` will rebuild the key
-independently and fail unless it matches the pinned ID, and the advice below
-to take the key from the operator goes away.* Its key ID is SHA-256 of the key `arbor setup`
-writes, and it depends on three things: the guest program, Jolt's
-`max_trace_length`, and Jolt's Dory setup (`~/.cache/dory/dory_28.urs`), which
-Jolt generates at random on a machine's first use. Two machines with the same
-guest therefore get different keys unless they share the setup file. Take the
-key from the operator (or build it from the operator's setup file) and pin its
-ID for the deployment. A proof made under any other key fails with
-`verifier_key_mismatch`, or `zk_proof_invalid` for a service proof, whose file
-names the auditor's key.
+**Build the verifier key yourself; never take it from the operator.**
+`arbor setup` rebuilds both verifier keys from this source tree and a Dory
+setup derived from the public seed `arbor/dory/v1` (no trusted setup; see
+[privacy.md](privacy.md#no-trusted-setup)). It refuses unless each guest
+program hashes to the ELF pinned in this release and each key to the pinned
+key ID (`arbor_verify::APPEND_VERIFIER_KEY_ID` and
+`DISCLOSURE_VERIFIER_KEY_ID`). Run it from source (needs the jolt CLI), or
+with `--guest-elf` and `--disclosure-elf` pointing at pre-built programs,
+such as `/opt/arbor/guest-elf` in the Docker image; those must still match
+the pins.
+
+`verify`, `audit`, `receipt`, and `verify-disclosure` refuse a
+`--verifier-key` or `--disclosure-key` whose ID is not the pinned one, so a
+key file handed over by someone else cannot slip in a different program or
+setup. `--allow-unpinned-key` overrides this for development builds of a
+changed guest only. A proof made under another key fails with
+`verifier_key_mismatch` (or `disclosure_key_mismatch`).
 
 **A trusted start is required.** A valid proof only says that *some* log
 with root `root_old` grew. Pass exactly one of these:
@@ -288,8 +293,9 @@ A regulator or counterparty asks a question about the private ledger and gets
 a proof of the answer, not the data. The operator proves it with
 `arbor disclose`; the regulator checks it with `arbor verify-disclosure`. The
 disclosure program is a second guest with its own verifier key, written once
-by `arbor setup --disclosure-key-out disclosure.key` (add `--guest-elf-out`
-to save `disclosure.elf` for machines without the source).
+by `arbor setup --disclosure-key-out disclosure.key` and pinned like the
+append key (add `--guest-elf-out` to save `disclosure.elf` for machines
+without the source).
 
 ```sh
 # Totals: payroll volume over every entry of two batches.

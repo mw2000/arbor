@@ -10,8 +10,7 @@
 # edited answer, and a tampered proof are all caught.
 #
 # Prerequisites (from the repository root):
-#   docker compose -f etc/docker/docker-compose.examples.yml build
-#   docker compose -f etc/docker/docker-compose.examples.yml up -d --wait mysql trillian-server trillian-signer arbor
+#   docker compose -f etc/docker/docker-compose.examples.yml up -d --build --wait
 #   cargo build --release -p arbor-cli
 #   scripts/demo.sh
 #
@@ -62,20 +61,10 @@ docker run -d --name arbor-demo-tessera -p 2026:2025 -e LOG_PRIVATE_KEY="$log_se
   "$tessera_image" --storage_dir=/data/log --listen=:2025 >/dev/null
 # The image's pre-built guest: the same program the Arbor service proves with.
 id=$(docker create "$arbor_image"); docker cp -q "$id:/opt/arbor/guest-elf" guest-elf; docker rm "$id" >/dev/null
-# The verifier key depends on the guest and on Jolt's Dory setup, which each
-# machine generates at random on first use. Share the service's setup, so the
-# demo's local prover, the service, the witness, and the auditor all use one key.
-mkdir -p home/.cache/dory
-service=$($compose ps -q arbor 2>/dev/null || true)
-if [ -n "$service" ]; then
-  docker cp -q "$service:/home/arbor/.cache/dory/dory_28.urs" home/.cache/dory/ 2>/dev/null || true
-fi
-# Keep the Rust toolchain reachable for the jolt CLI under the demo's HOME.
-export CARGO_HOME="${CARGO_HOME:-$HOME/.cargo}" RUSTUP_HOME="${RUSTUP_HOME:-$HOME/.rustup}"
-arbor() { HOME="$work/home" command arbor "$@"; }
-say "The append program (from the image), and the disclosure program (compiled here, once)."
+say "Both programs, pre-built in the image. arbor setup rebuilds each verifier key from the"
+say "public Dory seed and refuses unless the program and the key match the IDs pinned in this release."
 run arbor setup --guest-elf guest-elf --verifier-key-out arbor-verifier.key \
-  --disclosure-key-out disclosure.key --guest-elf-out guest-elf
+  --disclosure-key-out disclosure.key --disclosure-elf guest-elf
 for _ in $(seq 1 30); do curl -fs "$log/checkpoint" >/dev/null && break; sleep 1; done
 
 scene "1. Two signers and the bank's policy"
