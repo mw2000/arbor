@@ -1,0 +1,33 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Arbor Explorer</title>
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <header>
+    <div class="brand">
+      <svg viewBox="0 0 24 24" width="22" height="22" aria-hidden="true"><path fill="currentColor" d="M12 2 4 7v4c0 5 3.4 9.4 8 11 4.6-1.6 8-6 8-11V7l-8-5Zm-1 14-4-4 1.4-1.4L11 13.2l4.6-4.6L17 10l-6 6Z"/></svg>
+      <span>Arbor Explorer</span>
+      <code id="origin"></code>
+    </div>
+    <nav>
+      <a href="#/" data-page="overview">Overview</a>
+      <a href="#/checkpoints" data-page="checkpoints">Checkpoints</a>
+      <a href="#/attestations" data-page="attestations">Attestations</a>
+      <a href="#/proofs" data-page="proofs">Proof chain</a>
+      <a href="#/receipt" data-page="receipt">Check my receipt</a>
+      <a href="#/trust" data-page="trust">Trust</a>
+    </nav>
+  </header>
+  <div id="banner" class="banner"></div>
+  <main id="page"><p class="muted">Loading…</p></main>
+  <footer>
+    Every check on this page runs in your browser (WebAssembly) against the keys under
+    <a href="#/trust">Trust</a>. The server only relays bytes.
+  </footer>
+  <script type="module" src="app.js"></script>
+</body>
+</html>

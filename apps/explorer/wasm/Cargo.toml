@@ -1,0 +1,27 @@
+[package]
+name = "arbor-explorer-wasm"
+version = "0.1.0"
+edition = "2021"
+description = "Browser-side checks for Arbor Explorer: checkpoints, cosignatures, attestations, proof chains, receipts"
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+arbor-core = { path = "../../../crates/core" }
+arbor-policy = { path = "../../../crates/policy" }
+arbor-proof-file = { path = "../../../crates/proof-file" }
+# No `http` (reqwest) and no `ml-dsa` (aws-lc-rs, C): neither builds for wasm32.
+arbor-tiles = { path = "../../../crates/tiles", default-features = false }
+base64 = "0.22"
+ed25519-dalek = "2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+# p256 and ed25519-dalek pull in getrandom through rand_core. Verification never draws
+# randomness, so wasm32 gets a source that always fails (see `no_randomness`).
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+getrandom = { version = "0.2", features = ["custom"] }
+
+[dev-dependencies]
+ed25519-dalek = { version = "2", features = ["rand_core"] }

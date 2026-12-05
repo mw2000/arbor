@@ -20,6 +20,9 @@
 //!   --log-vkey 'example.com/log/testdata+33d7b496+AeHTu4Q3hEIMHNqc6fASMsq3rKNx280NI+oO5xCFkkSx'
 //! ```
 //!
+//! `arbor-witness attest --log-url URL --log-vkey VKEY --witness-url URL --proofs DIR` sends
+//! an operator's proof files to an attesting witness.
+//!
 //! This binary is the only place the witness reads the wall clock.
 
 use std::path::{Path, PathBuf};
@@ -66,8 +69,35 @@ enum Command {
         #[arg(long)]
         name: Option<String>,
     },
+    /// Print the vkeys of an existing key file: cosigners, then the attestation key.
+    Vkeys {
+        path: PathBuf,
+        #[arg(long)]
+        name: String,
+    },
     /// Serve the witness.
     Serve(Box<Serve>),
+    /// Send an operator's proof files to an attesting witness: for each proof
+    /// whose anchor checkpoint is exactly where it ends, POST the checkpoint,
+    /// a consistency proof built from tiles, and the proofs since the
+    /// witness's stored size to `/arbor/attest-checkpoint`.
+    Attest(Attest),
+}
+
+#[derive(Parser)]
+struct Attest {
+    /// The log's tlog-tiles monitoring URL.
+    #[arg(long)]
+    log_url: String,
+    /// The log's Ed25519 vkey; its name is the origin.
+    #[arg(long)]
+    log_vkey: String,
+    /// The attesting witness's base URL.
+    #[arg(long)]
+    witness_url: String,
+    /// Directory of `arbor-proof` files (what `arbor prove --out-dir` writes).
+    #[arg(long)]
+    proofs: PathBuf,
 }
 
 #[derive(Parser)]
@@ -116,7 +146,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .init();
     match Args::parse().command {
         Command::Keygen { path, name } => keygen(&path, name.as_deref()),
+        Command::Vkeys { path, name } => print_vkeys(&load_keys(&path, &name, true)?),
         Command::Serve(serve) => run(*serve).await,
+        Command::Attest(attest) => send_attestations(attest).await,
     }
 }
 
@@ -128,6 +160,10 @@ fn keygen(path: &Path, name: Option<&str>) -> Result<(), Box<dyn std::error::Err
     aws_lc_rs::rand::fill(&mut seeds).map_err(|_| "no OS randomness")?;
     std::fs::write(path, seeds)?;
     let keys = load_keys(path, name.unwrap_or("witness.example/unnamed"), true)?;
+    print_vkeys(&keys)
+}
+
+fn print_vkeys(keys: &WitnessKeys) -> Result<(), Box<dyn std::error::Error>> {
     for key in keys.verifier_keys() {
         println!("{}", key.to_vkey().expect("cosigner keys encode"));
     }
@@ -275,6 +311,119 @@ fn attest_config(serve: &Serve) -> Result<Option<AttestConfig>, Box<dyn std::err
         policies,
         require_proof: serve.require_proof.clone(),
     }))
+}
+
+/// Most proof files `attest` reads.
+const ATTEST_FILES_MAX: usize = 4096;
+/// Most bytes of a witness reply `attest` prints or parses.
+const ATTEST_REPLY_BYTES_MAX: usize = 1 << 20;
+
+async fn send_attestations(attest: Attest) -> Result<(), Box<dyn std::error::Error>> {
+    let key = VerifierKey::parse_vkey(&attest.log_vkey)?;
+    let origin = key.name.clone();
+    let verifier = CheckpointVerifier::new(&origin, vec![key], WitnessPolicy::none())?;
+    let log = TileLog::new(
+        HttpFetcher::new(&attest.log_url)?,
+        verifier,
+        EntryFormat::TlogTiles,
+    );
+    log.set_now(now_s());
+    let head = log.checkpoint().await?;
+    let files = read_proof_files(&attest.proofs)?;
+    let witness = attest.witness_url.trim_end_matches('/');
+    let http = reqwest::Client::new();
+    let origin_hash: String = {
+        use sha2::{Digest, Sha256};
+        Sha256::digest(origin.as_bytes())
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect()
+    };
+    let stored = http
+        .get(format!("{witness}/{origin_hash}/checkpoint"))
+        .send()
+        .await?;
+    let mut size_old = if stored.status() == StatusCode::NOT_FOUND.as_u16() {
+        0
+    } else {
+        let note = stored.error_for_status()?.bytes().await?;
+        let note = arbor_tiles::Note::parse(&note)?;
+        arbor_tiles::Checkpoint::parse_text(&note.text)?.size
+    };
+    let mut pending: Vec<arbor_proof_file::ProofFile> = Vec::new();
+    for file in files {
+        if file.statement.tree_size_new <= size_old {
+            continue;
+        }
+        let size_new = file.statement.tree_size_new;
+        let anchor_note = match &file.anchor {
+            Some(arbor_proof_file::Anchor::Checkpoint { note, .. }) => note.clone(),
+            _ => return Err(format!("proof ending at {size_new} has no checkpoint anchor").into()),
+        };
+        pending.push(file);
+        let parsed = arbor_tiles::Note::parse(anchor_note.as_bytes())?;
+        if arbor_tiles::Checkpoint::parse_text(&parsed.text)?.size != size_new {
+            continue; // Attest at a later proof whose anchor is exactly its end.
+        }
+        assert!(size_new <= head.size());
+        let proof = arbor_log::LogBackend::consistency_proof(&log, size_old, size_new).await?;
+        let request = arbor_witness::AddRequest {
+            size_old,
+            proof: proof.hashes,
+            checkpoint: anchor_note.into_bytes(),
+        };
+        let body = arbor_witness::attest_request_body(&request, &pending);
+        let reply = http
+            .post(format!("{witness}/arbor/attest-checkpoint"))
+            .body(body)
+            .send()
+            .await?;
+        let status = reply.status();
+        let text = reply.text().await?;
+        let text = &text[..text.len().min(ATTEST_REPLY_BYTES_MAX)];
+        if !status.is_success() {
+            return Err(format!("attest {size_old} -> {size_new}: HTTP {status}: {text}").into());
+        }
+        println!(
+            "attested {size_old} -> {size_new} with {} proofs",
+            pending.len()
+        );
+        size_old = size_new;
+        pending.clear();
+    }
+    if !pending.is_empty() {
+        println!(
+            "{} proofs left: no checkpoint anchor ends where they do",
+            pending.len()
+        );
+    }
+    Ok(())
+}
+
+fn read_proof_files(
+    dir: &Path,
+) -> Result<Vec<arbor_proof_file::ProofFile>, Box<dyn std::error::Error>> {
+    let mut files = Vec::new();
+    for entry in std::fs::read_dir(dir)? {
+        let path = entry?.path();
+        let is_proof = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n.ends_with(".arbor-proof.json"));
+        if !is_proof {
+            continue;
+        }
+        if files.len() == ATTEST_FILES_MAX {
+            return Err(format!("more than {ATTEST_FILES_MAX} proof files").into());
+        }
+        let bytes = std::fs::read(&path)?;
+        files.push(
+            arbor_proof_file::ProofFile::from_json(&bytes)
+                .map_err(|e| format!("{}: {e}", path.display()))?,
+        );
+    }
+    files.sort_by_key(|f| f.statement.tree_size_old);
+    Ok(files)
 }
 
 fn now_s() -> u64 {

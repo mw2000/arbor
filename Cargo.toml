@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/*", "bin/*", "examples"]
+members = ["crates/*", "bin/*", "apps/explorer/server", "apps/explorer/wasm", "apps/explorer/zk", "examples"]
 resolver = "2"
 
 [workspace.dependencies]

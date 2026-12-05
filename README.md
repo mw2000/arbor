@@ -277,6 +277,7 @@ crates/
 bin/
   service/     arbor-service-bin (gRPC server)
   witness/     arbor-witness (witness server)
+apps/explorer/ Arbor Explorer: browser-verified log, proofs, receipts (docs/explorer.md)
 examples/      Rust examples (bank-ledger, audit-log, tessera-tiles, ...)
 etc/docker/    Dockerfile and docker-compose
 docs/          cli.md, proof-format.md, privacy.md, benchmarks.md

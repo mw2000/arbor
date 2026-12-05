@@ -24,3 +24,5 @@ Thumbs.db
 
 # Amp orb portals
 .amp/portals/*
+# Built by apps/explorer/build-wasm.sh
+apps/explorer/web/*.wasm

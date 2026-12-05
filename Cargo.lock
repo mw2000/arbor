@@ -487,6 +487,55 @@ dependencies = [
 ]
 
 [[package]]
+name = "arbor-explorer"
+version = "0.1.0"
+dependencies = [
+ "arbor-core",
+ "arbor-log",
+ "arbor-proof-file",
+ "arbor-server",
+ "arbor-tiles",
+ "axum",
+ "base64",
+ "clap",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tokio",
+ "tonic",
+ "tracing",
+ "tracing-subscriber",
+]
+
+[[package]]
+name = "arbor-explorer-wasm"
+version = "0.1.0"
+dependencies = [
+ "arbor-core",
+ "arbor-policy",
+ "arbor-proof-file",
+ "arbor-tiles",
+ "base64",
+ "ed25519-dalek",
+ "getrandom 0.2.17",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "arbor-explorer-zk"
+version = "0.1.0"
+dependencies = [
+ "arbor-core",
+ "arbor-verify",
+ "getrandom 0.2.17",
+ "jolt-sdk",
+ "serde",
+ "serde_json",
+ "sha2",
+]
+
+[[package]]
 name = "arbor-guest"
 version = "0.1.0"
 dependencies = [
@@ -749,6 +798,7 @@ dependencies = [
 name = "arbor-witness-bin"
 version = "0.1.0"
 dependencies = [
+ "arbor-log",
  "arbor-metrics",
  "arbor-proof-file",
  "arbor-tiles",
@@ -757,6 +807,8 @@ dependencies = [
  "axum",
  "base64",
  "clap",
+ "reqwest",
+ "sha2",
  "tokio",
  "tracing",
  "tracing-subscriber",

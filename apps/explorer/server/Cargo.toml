@@ -1,0 +1,27 @@
+[package]
+name = "arbor-explorer"
+version = "0.1.0"
+edition = "2021"
+description = "Arbor Explorer: relays a log's checkpoints, witness cosignatures, attestations, and proofs to a browser that checks them"
+
+[[bin]]
+name = "arbor-explorer"
+path = "src/main.rs"
+
+[dependencies]
+arbor-core = { path = "../../../crates/core" }
+arbor-log = { path = "../../../crates/log" }
+arbor-proof-file = { path = "../../../crates/proof-file" }
+# Only for the generated gRPC client (arbor_server::proto).
+arbor-server = { path = "../../../crates/server" }
+arbor-tiles = { path = "../../../crates/tiles" }
+axum = "0.7"
+base64 = "0.22"
+clap = { version = "4", features = ["derive"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "net", "time", "sync"] }
+tonic = "0.12"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }

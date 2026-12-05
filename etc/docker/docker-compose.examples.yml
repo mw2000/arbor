@@ -19,6 +19,8 @@
 # The witness's cosigned checkpoint of the Tessera log:
 #   curl localhost:7380/$(printf %s example.com/log/testdata | sha256sum | cut -c1-64)/checkpoint
 #
+# Arbor Explorer: http://localhost:8080 (the explorer-demo job proves its data first, ~2 min).
+#
 # Tear down:
 #   docker compose -f etc/docker/docker-compose.examples.yml down -v
 
@@ -186,6 +188,8 @@ services:
     depends_on:
       tessera:
         condition: service_healthy
+      tessera-audit:
+        condition: service_healthy
     restart: on-failure
     entrypoint:
       - bash
@@ -196,7 +200,9 @@ services:
         exec arbor-witness serve --name example.com/witness --key /data/witness.key \
           --store /data/state --listen '[::]:7380' --follow-interval-s 5 \
           --log-vkey example.com/log/testdata+33d7b496+AeHTu4Q3hEIMHNqc6fASMsq3rKNx280NI+oO5xCFkkSx \
-          --follow example.com/log/testdata=http://tessera:2025/
+          --follow example.com/log/testdata=http://tessera:2025/ \
+          --log-vkey example.com/audit-log+11d2da3d+AYbHa5KZ7m6+LF5vbrE3ghcDrVLbiwXbCcHazPSg8KTe \
+          --follow example.com/audit-log=http://tessera-audit:2025/
     healthcheck:
       test:
         - CMD
@@ -234,8 +240,161 @@ services:
     depends_on:
       - prometheus
 
+  # ---- Arbor Explorer (http://localhost:8080) --------------------------------
+  # A second Tessera log, so the demo operator is its only writer besides arbor-audit.
+  # Its key is a throwaway demo key, like the one above.
+  tessera-audit:
+    image: arbor-tessera:local
+    build:
+      context: .
+      dockerfile: tessera.Dockerfile
+    environment:
+      LOG_PRIVATE_KEY: "PRIVATE+KEY+example.com/audit-log+11d2da3d+AVg8mslpdtiRUof6FFtACb/NQFNLjIrn2QL6aPialvLP"
+    command:
+      - --storage_dir=/data/log
+      - --listen=:2025
+    ports:
+      - "2026:2025"
+    volumes:
+      - tessera_audit_data:/data
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://localhost:2025/checkpoint"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+
+  # One-shot: an operator signs a bank ledger, proves two policy-checked batches onto the
+  # audit log with the arbor CLI (committed leaves, receipts), and keys an attesting witness.
+  explorer-demo:
+    image: arbor:local
+    volumes:
+      - explorer_data:/data
+    depends_on:
+      tessera-audit:
+        condition: service_healthy
+    environment:
+      LOG_URL: http://tessera-audit:2025/
+      LOG_VKEY: "example.com/audit-log+11d2da3d+AYbHa5KZ7m6+LF5vbrE3ghcDrVLbiwXbCcHazPSg8KTe"
+      GUEST_ELF: /opt/arbor/guest-elf
+    entrypoint:
+      - bash
+      - -c
+      - |
+        set -e
+        arbor-explorer-demo prove /data/demo
+        [ -f /data/attestor.key ] || arbor-witness keygen /data/attestor.key --name example.com/attestor > /dev/null
+
+  # An attesting witness: cosigns the audit log only with append proofs under the demo policy.
+  attestor:
+    image: arbor:local
+    ports:
+      - "7381:7380"
+    volumes:
+      - explorer_data:/data
+    depends_on:
+      explorer-demo:
+        condition: service_completed_successfully
+    restart: on-failure
+    entrypoint:
+      - bash
+      - -c
+      - |
+        mkdir -p /data/attestor-state
+        exec arbor-witness serve --name example.com/attestor --key /data/attestor.key \
+          --store /data/attestor-state --listen '[::]:7380' \
+          --log-vkey example.com/audit-log+11d2da3d+AYbHa5KZ7m6+LF5vbrE3ghcDrVLbiwXbCcHazPSg8KTe \
+          --verifier-key /data/demo/arbor-verifier.key --policy "$(cat /data/demo/policy-id)" \
+          --require-proof example.com/audit-log
+    healthcheck:
+      test:
+        - CMD
+        - bash
+        - -c
+        - exec 3<>/dev/tcp/localhost/7380 && printf 'GET /metrics HTTP/1.0\r\n\r\n' >&3 && head -1 <&3 | grep -q ' 200 '
+      interval: 5s
+      timeout: 5s
+      retries: 60
+
+  # Arbor on the audit log, for job, queue, and proof status (gRPC on 50053).
+  arbor-audit:
+    image: arbor:local
+    ports:
+      - "50053:50051"
+      - "9093:9090"
+    volumes:
+      - arbor_audit_data:/data
+    depends_on:
+      explorer-demo:
+        condition: service_completed_successfully
+    restart: on-failure
+    command:
+      - --listen
+      - "[::]:50051"
+      - --tiles-url
+      - http://tessera-audit:2025/
+      - --tiles-add-url
+      - http://tessera-audit:2025/
+      - --tiles-vkey
+      - "example.com/audit-log+11d2da3d+AYbHa5KZ7m6+LF5vbrE3ghcDrVLbiwXbCcHazPSg8KTe"
+      - --store-path
+      - /data/arbor.db
+      - --http-listen
+      - "[::]:9090"
+      - --precompiled-elf
+      - /opt/arbor/guest-elf
+
+  explorer:
+    image: arbor:local
+    ports:
+      - "8080:8080"
+    volumes:
+      - explorer_data:/data
+      - witness_data:/witness:ro
+    depends_on:
+      attestor:
+        condition: service_healthy
+      witness:
+        condition: service_healthy
+      arbor-audit:
+        condition: service_started
+    restart: on-failure
+    environment:
+      LOG_URL: http://tessera-audit:2025/
+      LOG_VKEY: "example.com/audit-log+11d2da3d+AYbHa5KZ7m6+LF5vbrE3ghcDrVLbiwXbCcHazPSg8KTe"
+    entrypoint:
+      - bash
+      - -c
+      - |
+        set -e
+        # Send the operator's proofs to the attesting witness (idempotent).
+        arbor-explorer-demo attest /data/demo http://attestor:7380/
+        mapfile -t witness < <(arbor-witness vkeys /witness/witness.key --name example.com/witness)
+        mapfile -t attestor < <(arbor-witness vkeys /data/attestor.key --name example.com/attestor)
+        exec arbor-explorer --listen '[::]:8080' --log-url "$$LOG_URL" --log-vkey "$$LOG_VKEY" \
+          --witness example.com/witness=http://witness:7380/ \
+          --witness example.com/attestor=http://attestor:7380/ \
+          --witness-vkey "$${witness[0]}" --witness-vkey "$${witness[1]}" \
+          --witness-vkey "$${attestor[0]}" --witness-vkey "$${attestor[1]}" --witness-quorum 1 \
+          --attestation-vkey "$${attestor[2]}" \
+          --service-grpc http://arbor-audit:50051 --service-http http://arbor-audit:9090/ \
+          --proofs-dir /data/demo/proofs --verifier-key /data/demo/arbor-verifier.key \
+          --sample-receipts-dir /data/demo/receipts --allow-receipt-lookup \
+          --web-dir /opt/arbor/explorer-web
+    healthcheck:
+      test:
+        - CMD
+        - bash
+        - -c
+        - exec 3<>/dev/tcp/localhost/8080 && printf 'GET /api/config HTTP/1.0\r\n\r\n' >&3 && head -1 <&3 | grep -q ' 200 '
+      interval: 5s
+      timeout: 5s
+      retries: 60
+
 volumes:
   tessera_data:
+  tessera_audit_data:
+  explorer_data:
+  arbor_audit_data:
   mysql_data:
   arbor_data:
   arbor_tiles_data:

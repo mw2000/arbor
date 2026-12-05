@@ -49,7 +49,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 RUN cargo install cargo-chef --locked
 
 # Install the RISC-V target required by the Jolt guest crate.
-RUN rustup target add riscv64imac-unknown-none-elf
+RUN rustup target add riscv64imac-unknown-none-elf wasm32-unknown-unknown
 
 # Install the Jolt CLI (needed to cross-compile the guest program to RISC-V).
 # Pinned to the same commit as jolt-sdk in Cargo.lock for reproducibility. The jolt repo
@@ -71,8 +71,13 @@ RUN cargo chef cook --release --recipe-path recipe.json
 # --- Build the actual project ----------------------------------------------
 COPY . .
 
-RUN cargo build --release -p arbor-service -p arbor-witness-bin -p arbor-prover-worker && \
-    strip target/release/arbor-service-bin target/release/arbor-witness target/release/arbor-prover
+RUN cargo build --release -p arbor-service -p arbor-witness-bin -p arbor-prover-worker \
+        -p arbor-cli -p arbor-explorer && \
+    strip target/release/arbor-service-bin target/release/arbor-witness target/release/arbor-prover \
+        target/release/arbor target/release/arbor-explorer
+
+# --- Arbor Explorer's WebAssembly checkers (browser-side verification) ----
+RUN apps/explorer/build-wasm.sh
 
 # --- Pre-compile the Jolt guest ELF ---------------------------------------
 # This produces the RISC-V ELF that the server loads at startup via
@@ -113,6 +118,11 @@ COPY --from=builder /app/target/release/arbor-service-bin /usr/local/bin/arbor-s
 COPY --from=builder /app/target/release/arbor-witness /usr/local/bin/arbor-witness
 # The stateless prover worker, for docker-compose.provers.yml (run with --entrypoint).
 COPY --from=builder /app/target/release/arbor-prover /usr/local/bin/arbor-prover
+# The arbor CLI and Arbor Explorer, for the compose explorer services.
+COPY --from=builder /app/target/release/arbor /usr/local/bin/arbor
+COPY --from=builder /app/target/release/arbor-explorer /usr/local/bin/arbor-explorer
+COPY --from=builder /app/apps/explorer/web /opt/arbor/explorer-web
+COPY --from=builder /app/apps/explorer/demo.sh /usr/local/bin/arbor-explorer-demo
 
 # Copy the pre-compiled guest ELF.
 COPY --from=builder /app/guest-elf /opt/arbor/guest-elf
