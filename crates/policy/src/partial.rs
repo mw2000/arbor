@@ -223,11 +223,19 @@ impl PartialState {
         let mut partial = PartialState::assemble(&meta, opened, items);
         partial.account_count = account_count;
         partial.counterparty_count = counterparty_count;
+        // The unopened accounts must be able to hold the unopened onboarded
+        // ones (every onboarded account is present). Otherwise a later,
+        // legitimate update would break `counterparty_count <= account_count`.
         let present = partial.opened.iter().filter(|l| present(l)).count();
         let onboarded = partial.opened.iter().filter(|l| l.flags != 0).count();
         if present > account_count as usize || onboarded > counterparty_count as usize {
             return Err(DecodeError::Invalid);
         }
+        let unopened = account_count as usize - present;
+        if counterparty_count as usize - onboarded > unopened {
+            return Err(DecodeError::Invalid);
+        }
+        assert!(onboarded <= present);
         partial.root_unchanged = Some(partial.root()?);
         Ok(partial)
     }
@@ -796,5 +804,26 @@ mod tests {
         let mut bytes = honest.encode();
         bytes[..8].copy_from_slice(b"arbor/v3");
         assert_eq!(PartialState::decode(&bytes), Err(DecodeError::BadHeader));
+    }
+
+    #[test]
+    fn counts_the_unopened_accounts_cannot_hold_are_rejected() {
+        // Found by fuzz/policy_state: one account in the state, onboarded,
+        // while the opened account is present but not onboarded. Decoding
+        // accepted it, and onboarding the opened account then broke the
+        // `counterparty_count <= account_count` invariant (a guest panic).
+        let mut state = State::default();
+        state.set_balance(5, 10).unwrap();
+        let mut partial = PartialState::open(&state, &[5]);
+        assert_eq!((partial.account_count, partial.counterparty_count), (1, 0));
+        assert!(PartialState::decode(&partial.encode()).is_ok());
+        partial.counterparty_count = 1;
+        assert_eq!(
+            PartialState::decode(&partial.encode()),
+            Err(DecodeError::Invalid)
+        );
+        // With room for an unopened onboarded account, the counts decode.
+        partial.account_count = 2;
+        assert!(PartialState::decode(&partial.encode()).is_ok());
     }
 }

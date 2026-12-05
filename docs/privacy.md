@@ -186,10 +186,10 @@ guest's `#[jolt::provable]` attributes and `--features guest`. The repo pins all
 
 | Pin | Value |
 | --- | --- |
-| `APPEND_GUEST_ELF_SHA256` | `a03fc9f332352a86e665c09d5322f29bd1ff738df422f2c4310a97d49c9368df` |
-| `APPEND_VERIFIER_KEY_ID` | `8748064c68f3c4613b236270f77d762ca7b6b5f40e79aa9580ed85d02a9c424a` |
-| `DISCLOSURE_GUEST_ELF_SHA256` | `138c95fd07e01677a324c82634a9bcb46e9ba1e4dca7eb5f674015285be3ce70` |
-| `DISCLOSURE_VERIFIER_KEY_ID` | `efa3798264e1e4a47d706763930b3cac1ee8eff6ffd68125da0cb35219e5e30b` |
+| `APPEND_GUEST_ELF_SHA256` | `e66d53dc7fceb09ac35a93b76ba366d37db8536bcef0f06d64db50bdc92ee439` |
+| `APPEND_VERIFIER_KEY_ID` | `4df67afd4c52bf81b61d95d3a659f42501428ec82ed37ffb828c2bf7411ef014` |
+| `DISCLOSURE_GUEST_ELF_SHA256` | `6a903eb98ba9792f192ba499e2e16654b3f6b7bf53c6a624076170ae67ff2d68` |
+| `DISCLOSURE_VERIFIER_KEY_ID` | `88a6cd9a1efa74dd4470e779c62ee0c122e54d8eaa58915369e60f66de929e8d` |
 
 The CI job "Verifier keys reproduce from public data" deletes the Dory cache,
 rebuilds both guests in an empty directory, and compares all four.
