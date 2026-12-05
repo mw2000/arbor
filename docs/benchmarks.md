@@ -405,3 +405,49 @@ ARBOR_BENCH_TRACE_ONLY=1 ./target/release/prove_ledger 16 1024 full
 ./target/release/prove_disclosure balance 65536        # one account opened
 ARBOR_BENCH_TRACE_ONLY=1 ./target/release/prove_disclosure balance-full 1024
 ```
+
+# Prover fleet throughput
+
+A policed workload (Ed25519 signer allowlist, strict time, one bounded text field) submitted
+to `arbor-service-bin`, which proves on N `arbor-prover` workers over mTLS (one prove loop per
+worker, every proof checked against the pinned verifier key). Each worker is pinned to 2
+cores (`taskset`), so adding a worker adds a fixed CPU share. Timed from `arbor submit` to the
+last proof, on one 8-core orb with Trillian (MySQL, log server, signer) on the same machine,
+statement v7 (`d2c3eb3`).
+
+| Workers (2 cores each) | Entries | Proof jobs (4 entries) | Seconds | Entries/s | Speedup |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | 12 | 3 | 386.3 | 0.031 | 1.00x |
+| 2 | 24 | 6 | 385.5 | 0.062 | 2.00x |
+| 4 | 48 | 12 | 402.9 | 0.119 | 3.84x |
+
+One 4-entry proof takes 127 s on its worker alone and 132 to 134 s with all four running:
+at 4 workers the pinned cores cover the whole machine and share it with the service, MySQL,
+and Trillian, which costs the last 4%. Nothing in Arbor stopped scaling here: the proof jobs
+of one submission proved in parallel (all four workers were busy at once), and the service's
+CPU time rose only from 28 s to 32 s between 3 and 12 proofs (most of it is startup), about
+0.5 s per proof for building witnesses and verifying returned proofs, so one service core
+keeps up with a couple of hundred workers at this job size. The limits before that are the
+hardware (2 or more cores per worker; a full 2^24 job needs about 4.5 GB) and
+`WORKERS_MAX` = 256.
+
+Bigger jobs prove faster per entry: one 16-entry job (a 2^24 trace) took 344 s on one
+2-core worker, 0.046 entries/s against 0.031 for 4-entry jobs. Use the largest
+`--proof-job-leaves-max` the policy allows when the queue is deep.
+
+**Killing a worker mid-proof.** Two workers, 16 entries in four 4-entry jobs; worker 1 is
+killed (SIGKILL) 25 s after submit and restarted 5 s later (it listens again 21 s after the
+kill). Before `RemoteProver` paused between failed leases, the refused connections used up
+all 6 leases in about 1 ms, the loop failed its job and the next two it leased, and the
+client job settled failed (1 proof completed, 3 failed). With a 10 s pause between leases,
+the killed job was re-leased on attempts 1 to 3 (refused), proven on attempt 4 by the
+restarted worker, and every job completed exactly once: 4 proofs proven, 4 completed, none
+superseded or duplicated, and the client job settled completed (311.5 s, 0.051 entries/s).
+
+```sh
+docker compose -f etc/docker/docker-compose.examples.yml up -d --wait \
+  mysql trillian-server trillian-signer
+cargo build --release -p arbor-service -p arbor-prover-worker -p arbor-cli --bins
+for n in 1 2 4; do scripts/bench-fleet.sh $n $((12 * n)) 4; done
+scripts/bench-fleet.sh 2 16 4 kill
+```
