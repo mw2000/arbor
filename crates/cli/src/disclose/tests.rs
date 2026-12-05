@@ -54,6 +54,7 @@ fn file(claim: Claim) -> DisclosureFile {
     DisclosureFile {
         statement: DisclosureStatement {
             version: DISCLOSURE_STATEMENT_VERSION,
+            query_policy_id: arbor_disclosure::QueryPolicy::UNRESTRICTED.id(),
             claim,
         },
         disclosure_key_id: DISCLOSURE_KEY,

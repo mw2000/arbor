@@ -10,8 +10,8 @@ use std::sync::OnceLock;
 
 use arbor_core::{AppendStatement, AppendWitness, CommittedEntry, EntriesNew, PolicyWitness};
 use arbor_disclosure::{
-    BalanceBound, BalanceWitness, Claim, DisclosureProof, DisclosureStatement, DisclosureWitness,
-    Filter, LedgerMatch, RangeWitness,
+    BalanceBound, BalanceWitness, Claim, DisclosureInput, DisclosureProof, DisclosureStatement,
+    DisclosureWitness, Filter, LedgerMatch, QueryPolicy, RangeWitness,
 };
 use arbor_policy::rules::ledger::{encode_postings, Posting, Side};
 use arbor_policy::{EntryBuilder, LedgerRule, Policy, State, Window};
@@ -127,7 +127,11 @@ fn fixture() -> &'static Fixture {
         );
         let prove = arbor_disclosure::build_prover_prove_disclosure(program, prover_preprocessing);
         let prove_bundle = |witness: DisclosureWitness| {
-            let (statement, proof, device) = prove(PrivateInput::new(witness));
+            let input = DisclosureInput {
+                query_policy: QueryPolicy::UNRESTRICTED.encode(),
+                witness,
+            };
+            let (statement, proof, device) = prove(PrivateInput::new(input));
             assert!(!device.panic);
             let proof_bytes = jolt_sdk::serialize_verifier_object(&proof).unwrap();
             DisclosureProof {

@@ -136,14 +136,17 @@ Arbor now derives every generator from a public seed
 The guest ELFs also rebuild byte for byte (checked from a fresh target
 directory and from a copy of the checkout at another path) with the pinned
 Rust toolchain and jolt CLI, so the verifier keys are reproducible end to
-end. The repo pins all four values in `arbor-verify`:
+end. A manual `jolt build` must pass the same flags `compile_prove_*` does,
+including `--backtrace off` (jolt-sdk's default; without it the ELF links
+backtrace code and differs), plus `--stack-size`/`--heap-size` from the
+guest's `#[jolt::provable]` attributes and `--features guest`. The repo pins all four values in `arbor-verify`:
 
 | Pin | Value |
 | --- | --- |
 | `APPEND_GUEST_ELF_SHA256` | `683f106d51ef9eb5ca50eb21d6908c8510b550848352dbe51c60fd58ac1427c4` |
 | `APPEND_VERIFIER_KEY_ID` | `9dddece90f8b60023ba2f3daf7110d55e946efe79b3700624e3abfdb844de14e` |
-| `DISCLOSURE_GUEST_ELF_SHA256` | `7bff9d64778235fb555fecdfd85832da9c8f85b422c9e59df2c09bf544cb9898` |
-| `DISCLOSURE_VERIFIER_KEY_ID` | `5e322c8bcb0f9cccd06d337a32f4f6fcb29ff1f9aeff92ee6ee00d425f3e3172` |
+| `DISCLOSURE_GUEST_ELF_SHA256` | `6191716dbe3412af6e47ec9f019965b42b2cd0aaf364ad9107c3141d7cb93463` |
+| `DISCLOSURE_VERIFIER_KEY_ID` | `fae01d8682a4e06058052e73937e47e8467e7d247c5d4a86c71729fe235da39f` |
 
 The CI job "Verifier keys reproduce from public data" deletes the Dory cache,
 rebuilds both guests in an empty directory, and compares all four.
@@ -166,7 +169,7 @@ reveal the answer and nothing else. They come from a second guest program,
 `arbor-disclosure` (`prove_disclosure`), with its own verifier key
 (`DisclosureVerifier::key_id()`). The append guest and `append_checked` are
 unchanged. Every disclosure has a versioned public statement
-(`DisclosureStatement`, version 1) holding one claim, and that claim names a
+(`DisclosureStatement`, version 2) holding a `query_policy_id` and one claim, and that claim names a
 commitment or roots the append chain already proved, so an auditor can tie it
 to the audited history.
 
@@ -245,6 +248,41 @@ the JSON bundle).
 | **Log readers, witnesses** | Nothing; disclosures are not written to the log. |
 | **Operator** | Everything, as before. Only the operator, which holds the witnesses, can produce disclosures. |
 
+### Disclosure query policy
+
+A `QueryPolicy` (`arbor_disclosure::query`, 29 canonical bytes, magic
+`arbor/q1`) is the operator's guardrail against answers that single out
+individuals. It has two layers:
+
+| Rule | Where it is enforced | What an auditor can rely on |
+| --- | --- | --- |
+| Which claims are allowed: exact balances, `AtLeast` balances, range counts, range amounts, filters on one account, filters on one signer | **In the guest.** The guest decodes the policy and panics on a forbidden claim. | Proven for every disclosure carrying the policy's ID. |
+| Minimum group size: a range that discloses amounts must match 0 or at least `amounts_matched_min` entries | **In the guest.** | Proven. Counts alone (membership, event counts) are allowed below the minimum. |
+| Per-requester budget (`requester_queries_max` per `requester_window_ms`) and per-requester-per-account budget (`account_queries_max`) | **By the operator**, in `QueryGuard`, before proving. They need history across proofs, which one proof cannot see. | Declared, not proven: the values are part of the bytes the ID hashes, and the guard's log is the evidence. |
+
+Every disclosure statement (version 2) carries
+`query_policy_id = SHA-256("arbor/query-policy/v1" || encoding)`, so an
+auditor knows which guardrails applied and can compare it with the policy the
+operator published. `QueryPolicy::UNRESTRICTED` allows everything; its ID
+says so publicly (the CLI uses it until it gains `--query-policy`).
+
+`QueryGuard::check(requester, witness, time_ms)` runs before proving:
+
+- It refuses empty or overlong requester IDs, a clock that goes backwards,
+  and more than `GUARD_ATTEMPTS_MAX` (65,536) attempts in the window.
+- Every query that reaches evaluation counts against both budgets, refused
+  ones included: a refused `AtLeast` query still tells the requester the
+  balance is below the bound. Tell requesters only "refused", never why.
+- It runs the guest's own check natively (`disclose`), so a forbidden claim,
+  a too-small group, or a false bound fails before any proving.
+- It writes a `QueryRecord` for every decision (time, requester, account,
+  and the statement or the refusal) to a `QueryLog` the operator must persist.
+  Records hold only public data.
+
+Range totals also count signed batch manifests (`arbor/m2` leaves) in
+`totals.leaves_manifest`, apart from unreadable entries, so a log with
+manifests still supports absence claims.
+
 ### Threat model and limits
 
 - **Who is trusted for what.** The operator is trusted to keep data
@@ -254,11 +292,9 @@ the JSON bundle).
 - **Aggregates can identify individuals.** A range that matches one entry
   reveals that entry's amount, and so does the difference of two overlapping
   ranges. Repeated `AtLeast` queries with different thresholds binary-search
-  an exact balance. The proof system does not stop this. The operator's
-  disclosure policy must: answer only ranges with a minimum match count, and
-  limit or log bound queries per account and recipient. This is the same
-  query-auditing problem statistical databases have, and it is out of scope
-  for the proofs.
+  an exact balance. The disclosure query policy below limits this; it cannot
+  remove it (two allowed ranges that differ by one entry still reveal it, so
+  budgets and the query log matter as much as the group minimum).
 - **Timestamps are the signer's.** Window filters compare entry timestamps.
   They mean wall-clock time only as far as the policy's time rule and window
   enforce it.

@@ -2,7 +2,7 @@
 
 use arbor_core::APPEND_BATCH_LEAVES_MAX;
 use arbor_policy::rules::ledger::{parse_postings, Side};
-use arbor_policy::Entry;
+use arbor_policy::{Entry, Manifest};
 
 use crate::statement::{Filter, LedgerMatch, Totals};
 
@@ -17,11 +17,20 @@ pub(crate) fn tally<E: AsRef<[u8]>>(filter: &Filter, entries: &[E]) -> Totals {
     for entry in entries {
         tally_entry(filter, entry.as_ref(), &mut totals);
     }
-    assert!(totals.entries_matched + totals.entries_unreadable <= entries.len() as u64);
+    assert!(
+        totals.entries_matched + totals.entries_unreadable + totals.leaves_manifest
+            <= entries.len() as u64
+    );
     totals
 }
 
 fn tally_entry(filter: &Filter, bytes: &[u8], totals: &mut Totals) {
+    // A signed batch manifest is a leaf but not an entry; its magic differs
+    // from the entry envelope's, so it can never hide an entry.
+    if Manifest::is_manifest(bytes) {
+        totals.leaves_manifest += 1;
+        return;
+    }
     let Ok(entry) = Entry::parse(bytes) else {
         totals.entries_unreadable += 1;
         return;

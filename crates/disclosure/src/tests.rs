@@ -6,6 +6,18 @@ use arbor_policy::rules::ledger::{encode_postings, Posting, Side};
 use arbor_policy::{EntryBuilder, LedgerRule, Policy, Window};
 
 const POSTINGS_TAG: u16 = 7;
+
+/// Runs the guest computation under the unrestricted query policy.
+fn disclose_open(witness: &DisclosureWitness) -> Result<DisclosureStatement, DisclosureError> {
+    disclose(&open_input(witness.clone()))
+}
+
+fn open_input(witness: DisclosureWitness) -> DisclosureInput {
+    DisclosureInput {
+        query_policy: QueryPolicy::UNRESTRICTED.encode(),
+        witness,
+    }
+}
 const KIND_TAG: u16 = 3;
 const ISSUER: u64 = 1;
 
@@ -68,7 +80,7 @@ fn range_witness(entries: &[Vec<u8>], filter: Filter) -> DisclosureWitness {
 }
 
 fn range_claim(witness: &DisclosureWitness) -> RangeClaim {
-    match disclose(witness).unwrap().claim {
+    match disclose_open(witness).unwrap().claim {
         Claim::Range(claim) => claim,
         Claim::Balance(_) => panic!("range claim expected"),
     }
@@ -120,7 +132,7 @@ fn balance_witness(account: u64, bound: BalanceBound) -> DisclosureWitness {
 fn balance_claim_names_the_state_the_append_chain_proved() {
     let (_, _, state_after) = ledger_state();
     // Account 10: +500 - 120 - 30 = 350.
-    let statement = disclose(&balance_witness(10, BalanceBound::Exact(350))).unwrap();
+    let statement = disclose_open(&balance_witness(10, BalanceBound::Exact(350))).unwrap();
     assert_eq!(statement.version, DISCLOSURE_STATEMENT_VERSION);
     let Claim::Balance(claim) = statement.claim else {
         panic!("balance claim expected")
@@ -128,10 +140,10 @@ fn balance_claim_names_the_state_the_append_chain_proved() {
     assert_eq!(claim.state, state_after.0);
     assert_eq!(claim.account, 10);
 
-    assert!(disclose(&balance_witness(10, BalanceBound::AtLeast(350))).is_ok());
-    assert!(disclose(&balance_witness(10, BalanceBound::AtLeast(-5))).is_ok());
+    assert!(disclose_open(&balance_witness(10, BalanceBound::AtLeast(350))).is_ok());
+    assert!(disclose_open(&balance_witness(10, BalanceBound::AtLeast(-5))).is_ok());
     // An account never touched has balance 0.
-    assert!(disclose(&balance_witness(99, BalanceBound::Exact(0))).is_ok());
+    assert!(disclose_open(&balance_witness(99, BalanceBound::Exact(0))).is_ok());
 }
 
 #[test]
@@ -142,7 +154,7 @@ fn balance_claim_refuses_a_false_bound() {
         BalanceBound::AtLeast(351),
     ] {
         assert_eq!(
-            disclose(&balance_witness(10, bound)),
+            disclose_open(&balance_witness(10, bound)),
             Err(DisclosureError::BoundNotMet)
         );
     }
@@ -159,7 +171,7 @@ fn forged_state_opens_a_different_commitment() {
         account: 10,
         bound: BalanceBound::AtLeast(1_000_000),
     });
-    let Claim::Balance(claim) = disclose(&witness).unwrap().claim else {
+    let Claim::Balance(claim) = disclose_open(&witness).unwrap().claim else {
         panic!("balance claim expected")
     };
     // The prover can prove facts about a state it made up, but the claim then
@@ -173,7 +185,7 @@ fn forged_state_opens_a_different_commitment() {
         account: 10,
         bound: BalanceBound::Exact(350),
     });
-    let Claim::Balance(claim) = disclose(&resalted).unwrap().claim else {
+    let Claim::Balance(claim) = disclose_open(&resalted).unwrap().claim else {
         panic!("balance claim expected")
     };
     assert_ne!(claim.state, state_after.0);
@@ -191,7 +203,7 @@ fn non_canonical_state_is_rejected() {
         bound: BalanceBound::AtLeast(0),
     });
     assert!(matches!(
-        disclose(&witness),
+        disclose_open(&witness),
         Err(DisclosureError::StateMalformed(_))
     ));
 }
@@ -324,7 +336,7 @@ fn invalid_range_inputs_are_rejected() {
         ..Filter::ANY
     };
     assert_eq!(
-        disclose(&range_witness(&entries(), filter)),
+        disclose_open(&range_witness(&entries(), filter)),
         Err(DisclosureError::FilterInvalid)
     );
     let long = Filter {
@@ -335,7 +347,7 @@ fn invalid_range_inputs_are_rejected() {
         ..Filter::ANY
     };
     assert_eq!(
-        disclose(&range_witness(&entries(), long)),
+        disclose_open(&range_witness(&entries(), long)),
         Err(DisclosureError::FilterInvalid)
     );
     let DisclosureWitness::Range(mut bad) = range_witness(&entries(), Filter::ANY) else {
@@ -343,7 +355,7 @@ fn invalid_range_inputs_are_rejected() {
     };
     bad.range.tree_size_old = 4;
     assert_eq!(
-        disclose(&DisclosureWitness::Range(bad)),
+        disclose_open(&DisclosureWitness::Range(bad)),
         Err(DisclosureError::Range(AppendError::FrontierShape))
     );
 }
@@ -351,7 +363,7 @@ fn invalid_range_inputs_are_rejected() {
 #[test]
 fn statement_carries_no_entry_bytes() {
     let log = entries();
-    let statement = disclose(&range_witness(&log, ledger_filter(None))).unwrap();
+    let statement = disclose_open(&range_witness(&log, ledger_filter(None))).unwrap();
     let encoded = jolt::postcard::to_stdvec(&statement).unwrap();
     for entry in &log {
         // Signature-free prefix is unique per entry: magic, timestamp, signer.
@@ -367,8 +379,126 @@ fn statement_carries_no_entry_bytes() {
 #[test]
 #[should_panic(expected = "invalid disclosure witness")]
 fn false_claim_panics_in_guest_function() {
-    prove_disclosure(jolt::PrivateInput::new(balance_witness(
+    prove_disclosure(jolt::PrivateInput::new(open_input(balance_witness(
         10,
         BalanceBound::AtLeast(351),
-    )));
+    ))));
+}
+
+#[test]
+fn manifest_leaves_are_counted_apart_and_do_not_block_absence() {
+    let mut log = entries();
+    let mut manifest = arbor_policy::MANIFEST_MAGIC.to_vec();
+    manifest.resize(186, 0);
+    log.insert(0, manifest);
+    let totals = range_claim(&range_witness(&log, Filter::ANY)).totals;
+    assert_eq!(totals.entries_matched, 4);
+    assert_eq!(totals.leaves_manifest, 1);
+    // A manifest is not unreadable: absence claims stay sound with one.
+    assert_eq!(totals.entries_unreadable, 0);
+}
+
+fn guarded() -> QueryGuard<Vec<QueryRecord>> {
+    let policy = QueryPolicy {
+        balance_exact: false,
+        requester_queries_max: 3,
+        requester_window_ms: 1_000,
+        account_queries_max: 2,
+        amounts_matched_min: 3,
+        ..QueryPolicy::UNRESTRICTED
+    };
+    QueryGuard::new(policy, Vec::new())
+}
+
+#[test]
+fn guard_allows_proves_and_binds_its_policy() {
+    let mut guard = guarded();
+    let input = guard
+        .check(
+            "regulator",
+            balance_witness(10, BalanceBound::AtLeast(300)),
+            0,
+        )
+        .unwrap();
+    let statement = disclose(&input).unwrap();
+    assert_eq!(statement.query_policy_id, guard.policy().id());
+    assert_ne!(statement.query_policy_id, QueryPolicy::UNRESTRICTED.id());
+    let record = &guard.log()[0];
+    assert_eq!(record.statement.as_ref(), Some(&statement));
+    assert_eq!(record.refusal, None);
+}
+
+#[test]
+fn guard_budgets_count_refusals_and_reset_after_the_window() {
+    let mut guard = guarded();
+    let at_least = |bound| balance_witness(10, BalanceBound::AtLeast(bound));
+    // A false bound is refused, but it still answered "below 400".
+    assert!(matches!(
+        guard.check("r", at_least(400), 0),
+        Err(QueryRefusal::Witness(DisclosureError::BoundNotMet))
+    ));
+    assert!(guard.check("r", at_least(300), 1).is_ok());
+    // Two queries on account 10 already: the third is refused.
+    assert_eq!(
+        guard.check("r", at_least(200), 2),
+        Err(QueryRefusal::AccountBudgetExhausted)
+    );
+    // Another account still fits the requester's budget of 3.
+    assert!(guard
+        .check("r", balance_witness(11, BalanceBound::AtLeast(0)), 3)
+        .is_ok());
+    assert_eq!(
+        guard.check("r", balance_witness(12, BalanceBound::AtLeast(0)), 4),
+        Err(QueryRefusal::BudgetExhausted)
+    );
+    // Budgets are per requester.
+    assert!(guard.check("other", at_least(300), 5).is_ok());
+    // After the window, the requester starts over.
+    assert!(guard.check("r", at_least(300), 1_002).is_ok());
+    assert_eq!(
+        guard.check("r", at_least(300), 1_001),
+        Err(QueryRefusal::TimeNotMonotonic)
+    );
+    // Every decision was logged, refusals included.
+    assert_eq!(guard.log().len(), 8);
+    assert_eq!(
+        guard.log().iter().filter(|r| r.refusal.is_some()).count(),
+        4
+    );
+}
+
+#[test]
+fn guard_refuses_forbidden_claims_and_small_groups() {
+    let mut guard = guarded();
+    assert_eq!(
+        guard.check("r", balance_witness(10, BalanceBound::Exact(350)), 0),
+        Err(QueryRefusal::Claim(ClaimRefusal::BalanceExactNotAllowed))
+    );
+    // Account 11's postings appear in 2 entries, under the minimum of 3.
+    assert_eq!(
+        guard.check("r2", range_witness(&entries(), ledger_filter(Some(11))), 0),
+        Err(QueryRefusal::Claim(ClaimRefusal::GroupTooSmall))
+    );
+    assert!(guard
+        .check("r3", range_witness(&entries(), ledger_filter(Some(10))), 0)
+        .is_ok());
+    assert_eq!(
+        guard.check("", balance_witness(10, BalanceBound::AtLeast(0)), 0),
+        Err(QueryRefusal::RequesterInvalid)
+    );
+}
+
+#[test]
+#[should_panic(expected = "invalid disclosure witness")]
+fn forbidden_claim_panics_in_guest_function() {
+    // The guest enforces the claim rules itself, not only the guard.
+    let input = DisclosureInput {
+        query_policy: QueryPolicy {
+            balance_exact: false,
+            ..QueryPolicy::UNRESTRICTED
+        }
+        .encode(),
+        witness: balance_witness(10, BalanceBound::Exact(350)),
+    };
+    prove_disclosure(jolt::PrivateInput::new(input));
 }

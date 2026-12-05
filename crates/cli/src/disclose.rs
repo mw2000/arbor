@@ -35,7 +35,7 @@ pub const RANGE_BATCHES_MAX: usize = 1024;
 
 type ProveFn = Box<
     dyn Fn(
-        PrivateInput<DisclosureWitness>,
+        PrivateInput<arbor_disclosure::DisclosureInput>,
     ) -> (
         DisclosureStatement,
         jolt_sdk::RV64IMACProof,
@@ -189,6 +189,16 @@ pub async fn range_witness(
     Ok((witness, files))
 }
 
+/// The guest input under the unrestricted query policy. The statement's
+/// public `query_policy_id` says so; a `--query-policy` and an
+/// `arbor_disclosure::QueryGuard` would replace this.
+fn unrestricted(witness: DisclosureWitness) -> arbor_disclosure::DisclosureInput {
+    arbor_disclosure::DisclosureInput {
+        query_policy: arbor_disclosure::QueryPolicy::UNRESTRICTED.encode(),
+        witness,
+    }
+}
+
 /// Check the witness natively and that its claim links to `statements`,
 /// so a disclosure that would not verify fails before proving.
 pub fn check_native(
@@ -196,12 +206,14 @@ pub fn check_native(
     statements: &[AppendStatement],
 ) -> Result<DisclosureStatement, String> {
     assert!(!statements.is_empty());
-    let statement = arbor_disclosure::disclose(witness).map_err(|e| match e {
-        arbor_disclosure::DisclosureError::BoundNotMet => {
-            "the balance does not meet that bound, so there is nothing true to prove".to_string()
-        }
-        other => format!("the disclosure witness is invalid: {other:?}"),
-    })?;
+    let statement =
+        arbor_disclosure::disclose(&unrestricted(witness.clone())).map_err(|e| match e {
+            arbor_disclosure::DisclosureError::BoundNotMet => {
+                "the balance does not meet that bound, so there is nothing true to prove"
+                    .to_string()
+            }
+            other => format!("the disclosure witness is invalid: {other:?}"),
+        })?;
     match &statement.claim {
         Claim::Balance(claim) => {
             link_balance(claim, statements.last().expect("non-empty")).map_err(|e| e.to_string())?
@@ -221,7 +233,7 @@ pub fn prove_file(
 ) -> Result<DisclosureFile, String> {
     let (prove_fn, verifier) = setup_prover(load_program(guest_elf)?)?;
     let started = Instant::now();
-    let (statement, proof, device) = prove_fn(PrivateInput::new(witness));
+    let (statement, proof, device) = prove_fn(PrivateInput::new(unrestricted(witness)));
     if device.panic || statement != *expected {
         return Err("the disclosure guest rejected a witness the native check accepted".into());
     }

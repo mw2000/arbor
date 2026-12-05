@@ -5,8 +5,9 @@ use serde::{Deserialize, Serialize};
 
 use arbor_core::{Hash, LeafMode};
 
-/// Version of [`DisclosureStatement`] and its proof bundle.
-pub const DISCLOSURE_STATEMENT_VERSION: u32 = 1;
+/// Version of [`DisclosureStatement`] and its proof bundle. Version 1 had no
+/// `query_policy_id`.
+pub const DISCLOSURE_STATEMENT_VERSION: u32 = 2;
 
 /// Longest field value a [`FieldMatch`] compares against, in bytes.
 pub const FILTER_VALUE_BYTES_MAX: usize = 64;
@@ -112,6 +113,9 @@ pub struct Totals {
     /// passed every other filter but whose postings field is missing or
     /// malformed. Zero for any log whose policy enforces the ledger rule.
     pub entries_unreadable: u64,
+    /// Signed batch manifests (`arbor_policy::MANIFEST_MAGIC`) in the range:
+    /// leaves that are not entries, so neither matched nor unreadable.
+    pub leaves_manifest: u64,
     /// Sum of debit amounts of the counted postings.
     pub debits: u128,
     /// Sum of credit amounts of the counted postings.
@@ -126,6 +130,7 @@ impl Totals {
             entries_unreadable: self
                 .entries_unreadable
                 .checked_add(other.entries_unreadable)?,
+            leaves_manifest: self.leaves_manifest.checked_add(other.leaves_manifest)?,
             debits: self.debits.checked_add(other.debits)?,
             credits: self.credits.checked_add(other.credits)?,
         })
@@ -173,7 +178,9 @@ impl RangeClaim {
     }
 }
 
-/// One disclosed fact.
+/// One disclosed fact. One per statement, so boxing the larger variant
+/// would save nothing.
+#[allow(clippy::large_enum_variant)]
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum Claim {
@@ -181,13 +188,17 @@ pub enum Claim {
     Range(RangeClaim),
 }
 
-/// The public statement a disclosure proof attests to: a version and one
-/// claim. This is everything the verifier learns.
+/// The public statement a disclosure proof attests to: a version, the query
+/// policy the guest enforced, and one claim. This is everything the verifier
+/// learns.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct DisclosureStatement {
     /// Always [`DISCLOSURE_STATEMENT_VERSION`] for statements this crate builds.
     pub version: u32,
+    /// `QueryPolicy::id` of the guardrails the claim passed. An auditor
+    /// compares it with the policy the operator published.
+    pub query_policy_id: Hash,
     pub claim: Claim,
 }
 

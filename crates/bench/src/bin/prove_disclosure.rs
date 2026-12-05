@@ -18,8 +18,8 @@ use std::time::Instant;
 
 use arbor_core::{AppendWitness, CommittedEntry, CompactRange, EntriesNew};
 use arbor_disclosure::{
-    BalanceBound, BalanceWitness, DisclosureProof, DisclosureWitness, Filter, LedgerMatch,
-    RangeWitness,
+    BalanceBound, BalanceWitness, DisclosureInput, DisclosureProof, DisclosureWitness, Filter,
+    LedgerMatch, QueryPolicy, RangeWitness,
 };
 use arbor_policy::rules::ledger::{encode_postings, Posting, Side};
 use arbor_policy::{EntryBuilder, State, STATE_ACCOUNTS_MAX};
@@ -35,10 +35,13 @@ fn main() {
     let args: Vec<String> = std::env::args().collect();
     let kind = args.get(1).map_or("balance", String::as_str);
     let size: u64 = args.get(2).map_or(1, |a| a.parse().expect("size"));
-    let witness = match kind {
-        "balance" => balance_witness(size),
-        "range" => range_witness(size),
-        other => panic!("kind must be balance or range, got {other}"),
+    let witness = DisclosureInput {
+        query_policy: QueryPolicy::UNRESTRICTED.encode(),
+        witness: match kind {
+            "balance" => balance_witness(size),
+            "range" => range_witness(size),
+            other => panic!("kind must be balance or range, got {other}"),
+        },
     };
     let witness_bytes = jolt_sdk::postcard::to_stdvec(&witness).unwrap().len();
     let prefix = format!("\"kind\":\"{kind}\",\"size\":{size},\"witness_bytes\":{witness_bytes}");

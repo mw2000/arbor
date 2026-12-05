@@ -98,7 +98,8 @@ mod tests {
     fn balance() -> DisclosureFile {
         DisclosureFile {
             statement: DisclosureStatement {
-                version: 1,
+                version: arbor_disclosure::DISCLOSURE_STATEMENT_VERSION,
+                query_policy_id: [5; 32],
                 claim: Claim::Balance(BalanceClaim {
                     state: [4; 32],
                     account: 1001,
@@ -129,6 +130,7 @@ mod tests {
             totals: Totals {
                 entries_matched: 2,
                 entries_unreadable: 0,
+                leaves_manifest: 0,
                 debits: 820_000,
                 credits: 820_000,
             },

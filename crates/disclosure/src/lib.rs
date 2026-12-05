@@ -30,6 +30,9 @@ extern crate alloc;
 #[cfg(not(any(target_arch = "riscv32", target_arch = "riscv64")))]
 extern crate jolt_inlines_p256;
 
+#[cfg(not(feature = "guest"))]
+mod guard;
+mod query;
 mod range;
 mod statement;
 
@@ -39,6 +42,13 @@ use serde::{Deserialize, Serialize};
 use arbor_core::{apply_append, AppendError, AppendWitness, EntriesNew, Hash};
 use arbor_policy::{State, StateCommitment};
 
+#[cfg(not(feature = "guest"))]
+pub use guard::{
+    QueryGuard, QueryLog, QueryRecord, QueryRefusal, GUARD_ATTEMPTS_MAX, REQUESTER_BYTES_MAX,
+};
+pub use query::{
+    ClaimRefusal, QueryPolicy, QueryPolicyError, QUERY_POLICY_BYTES, QUERY_POLICY_MAGIC,
+};
 pub use statement::{
     BalanceBound, BalanceClaim, Claim, DisclosureProof, DisclosureStatement, FieldMatch, Filter,
     LedgerMatch, RangeClaim, Totals, DISCLOSURE_STATEMENT_VERSION, FILTER_VALUE_BYTES_MAX,
@@ -96,6 +106,16 @@ impl fmt::Debug for DisclosureWitness {
     }
 }
 
+/// The guest's whole input: the query policy to enforce and the witness.
+/// Build it with `QueryGuard::check`, which also enforces the budgets.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct DisclosureInput {
+    /// Canonical `QueryPolicy` encoding; its ID goes in the statement.
+    #[serde(with = "serde_bytes")]
+    pub query_policy: alloc::vec::Vec<u8>,
+    pub witness: DisclosureWitness,
+}
+
 /// Why the guest refuses to prove a disclosure.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DisclosureError {
@@ -109,16 +129,27 @@ pub enum DisclosureError {
     RangePolicyPresent,
     /// The filter's window is empty or its field value too long.
     FilterInvalid,
+    /// The query policy bytes are not a canonical `QueryPolicy`.
+    QueryPolicy(QueryPolicyError),
+    /// The query policy forbids the claim.
+    Refused(ClaimRefusal),
 }
 
 /// The guest's whole computation, also callable natively.
-pub fn disclose(witness: &DisclosureWitness) -> Result<DisclosureStatement, DisclosureError> {
-    let claim = match witness {
+/// Computes the claim, then refuses it unless the query policy allows it.
+pub fn disclose(input: &DisclosureInput) -> Result<DisclosureStatement, DisclosureError> {
+    let policy = QueryPolicy::decode(&input.query_policy).map_err(DisclosureError::QueryPolicy)?;
+    let claim = match &input.witness {
         DisclosureWitness::Balance(witness) => Claim::Balance(disclose_balance(witness)?),
         DisclosureWitness::Range(witness) => Claim::Range(disclose_range(witness)?),
     };
+    policy
+        .check_claim(&claim)
+        .map_err(DisclosureError::Refused)?;
+    assert!(policy.is_valid());
     Ok(DisclosureStatement {
         version: DISCLOSURE_STATEMENT_VERSION,
+        query_policy_id: policy.id(),
         claim,
     })
 }
@@ -158,7 +189,10 @@ fn disclose_range(witness: &RangeWitness) -> Result<RangeClaim, DisclosureError>
         EntriesNew::Plain(leaves) => range::tally(&witness.filter, leaves),
     };
     assert!(tree.policy.is_none());
-    assert!(totals.entries_matched + totals.entries_unreadable <= tree.leaves_appended_count());
+    assert!(
+        totals.entries_matched + totals.entries_unreadable + totals.leaves_manifest
+            <= tree.leaves_appended_count()
+    );
     Ok(RangeClaim {
         root_old: tree.root_old,
         root_new: tree.root_new,
@@ -170,9 +204,10 @@ fn disclose_range(witness: &RangeWitness) -> Result<RangeClaim, DisclosureError>
     })
 }
 
-/// Prove that the disclosed claim holds for the private witness.
+/// Prove that the disclosed claim holds for the private witness and that the
+/// query policy allows it.
 ///
-/// A witness that does not support its claim panics, and no valid proof
+/// A witness that does not support its claim, or a claim the policy forbids, panics, and no valid proof
 /// exists for a panicking run.
 #[jolt::provable(
     max_input_size = 4096,
@@ -182,8 +217,8 @@ fn disclose_range(witness: &RangeWitness) -> Result<RangeClaim, DisclosureError>
     heap_size = 8388608,
     max_trace_length = 16777216
 )]
-fn prove_disclosure(witness: jolt::PrivateInput<DisclosureWitness>) -> DisclosureStatement {
-    match disclose(&witness) {
+fn prove_disclosure(input: jolt::PrivateInput<DisclosureInput>) -> DisclosureStatement {
+    match disclose(&input) {
         Ok(statement) => statement,
         // The panic message is not public, but keep it free of private data.
         Err(_) => panic!("invalid disclosure witness"),
