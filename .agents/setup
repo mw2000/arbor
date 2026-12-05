@@ -33,6 +33,15 @@ step "toolchain from rust-toolchain.toml"
 # With no arguments, installs the toolchain, components, and targets the file pins.
 rustup toolchain install
 
+step "jolt CLI (builds the RISC-V guest for proving tests)"
+# Keep in sync with the jolt-sdk rev in Cargo.toml.
+jolt_rev="00df7b6712cb5a79ecbdb4fb4c52ae9f4b050b8d"
+if [ "$(cat "$HOME/.cargo/bin/.jolt-rev" 2>/dev/null)" != "$jolt_rev" ]; then
+  GIT_SHORT_HASH="${jolt_rev:0:8}" GIT_DATE=unknown \
+    cargo install --locked --force --git https://github.com/a16z/jolt --rev "$jolt_rev" --bin jolt jolt
+  echo "$jolt_rev" > "$HOME/.cargo/bin/.jolt-rev"
+fi
+
 step "cargo fetch"
 cargo fetch --locked || cargo fetch
 
