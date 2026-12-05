@@ -264,7 +264,7 @@ branch on `failure.check`, a stable code:
 | Code | Meaning |
 | --- | --- |
 | `read`, `format` | The file cannot be read, or is not a valid proof file (wrong format, version, unknown field, oversized). |
-| `statement_version`, `statement_shrinks` | The statement is not version 3, or claims the log shrank. |
+| `statement_version`, `statement_shrinks` | The statement is not the version this release reads (older proof files are rejected, not misread), or claims the log shrank. |
 | `leaf_mode_plain` | The log leaves are the entries themselves (pass `--allow-plain-leaves` for a public log). |
 | `verifier_key_mismatch` | The proof was made for a different guest program. |
 | `policy_missing`, `policy_bytes_missing`, `policy_bytes_invalid`, `policy_bytes_mismatch` | No policy was proven, or the file's policy bytes are absent, invalid, or not the ones proven. |
