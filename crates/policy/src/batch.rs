@@ -53,6 +53,11 @@ pub struct Statement {
     /// How many of the `entry_count` leaves are signed manifests rather than
     /// entries, so `entry_count - manifest_count` entries were logged.
     pub manifest_count: u32,
+    /// How many of the `entry_count` leaves are governance transitions:
+    /// revocations, announcements, and activations. Announcements leave
+    /// `transition_index` unset, so only this count shows them. The rest,
+    /// `entry_count - manifest_count - transition_count`, are entries.
+    pub transition_count: u32,
     /// Entries accepted under a manifest that is still open after the batch.
     /// Their signer has signed a digest that is not yet checked, so they are
     /// not yet proven signed. A verifier must not treat a log head with
@@ -244,6 +249,7 @@ pub fn check_batch_metered<E: Leaf, S: PolicyState>(
 
     let policy_id = checker.active.policy_id;
     let mut manifest_count = 0u32;
+    let mut transition_count = 0u32;
     let mut transition_index: Option<u32> = None;
     for (index, leaf) in entries.iter().enumerate() {
         let index = u32::try_from(index).expect("bounded by BATCH_ENTRIES_MAX");
@@ -251,6 +257,7 @@ pub fn check_batch_metered<E: Leaf, S: PolicyState>(
             .apply_step(&mut state, leaf, meter)
             .map_err(|halt| rejection(index, halt))?;
         manifest_count += u32::from(applied == Applied::Manifest);
+        transition_count += u32::from(matches!(applied, Applied::Switch | Applied::Announce));
         if applied == Applied::Switch {
             if transition_index.is_some() {
                 return Err(Rejection::TransitionsTooMany { index });
@@ -260,6 +267,8 @@ pub fn check_batch_metered<E: Leaf, S: PolicyState>(
     }
     const { assert!(BATCH_TRANSITIONS_MAX == 1) };
     assert!(manifest_count as usize <= entries.len());
+    assert!((manifest_count + transition_count) as usize <= entries.len());
+    assert!(transition_index.is_none() || transition_count >= 1);
 
     meter.start("state_commit");
     let state_after = state.commit(salt_after);
@@ -272,6 +281,7 @@ pub fn check_batch_metered<E: Leaf, S: PolicyState>(
         window,
         entry_count: u32::try_from(entries.len()).expect("bounded by BATCH_ENTRIES_MAX"),
         manifest_count,
+        transition_count,
         entries_pending: state.meta().entries_pending(),
         policy_id_after: checker.active.policy_id,
         transition_index,
@@ -328,8 +338,10 @@ impl Active {
 enum Applied {
     Entry,
     Manifest,
-    /// A transition that switched the policy (not an announcement).
+    /// A transition that switched the policy: a revocation or an activation.
     Switch,
+    /// A transition that announced a policy change without switching.
+    Announce,
 }
 
 /// What [`Checker::apply`] changes, so [`Checker::apply_all`] can undo it.
@@ -457,6 +469,7 @@ impl Checker {
             Step::Transition {
                 switch: Some(_), ..
             } => Applied::Switch,
+            Step::Transition { switch: None, .. } => Applied::Announce,
             _ => Applied::Entry,
         };
         self.commit_step(state, step);

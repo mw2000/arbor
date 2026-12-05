@@ -335,6 +335,7 @@ mod attesting {
                     window_not_after: NOW_S - 1,
                     entry_count: (new - old) as u32,
                     manifest_count: 0,
+                    transition_count: 0,
                     policy_id_after: policy_id(LOG_ORIGIN),
                     transition_index: None,
                     pending_policy_id: None,

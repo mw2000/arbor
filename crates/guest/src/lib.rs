@@ -84,6 +84,8 @@ pub fn append_checked(witness: &AppendWitness) -> Result<AppendStatement, GuestE
         statement.leaves_appended_count()
     );
     assert!(checked.manifest_count <= checked.entry_count);
+    assert!(checked.transition_count <= checked.entry_count - checked.manifest_count);
+    assert!(checked.transition_index.is_none() || checked.transition_count >= 1);
     assert!(checked
         .transition_index
         .is_none_or(|index| index < checked.entry_count));
@@ -96,6 +98,7 @@ pub fn append_checked(witness: &AppendWitness) -> Result<AppendStatement, GuestE
         window_not_after: checked.window.not_after,
         entry_count: checked.entry_count,
         manifest_count: checked.manifest_count,
+        transition_count: checked.transition_count,
         policy_id_after: checked.policy_id_after.0,
         transition_index: checked.transition_index,
         pending_policy_id: checked.pending.map(|p| p.policy_id),

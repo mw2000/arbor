@@ -70,8 +70,10 @@ pub fn check(request: &ReceiptRequest) -> ReceiptReport {
             return report;
         }
     };
-    // Statement version 7 introduced leaf v2 commitments. An older receipt
+    // Statement version 7 introduced leaf v2 commitments, so an older receipt
     // opens a leaf v1 commitment, which this release does not recompute.
+    // Version 8 only adds `transition_count`; receipts follow the current
+    // version like proofs.
     if receipt.statement.version != APPEND_STATEMENT_VERSION {
         report.error = Some(format!(
             "receipt statement version {} is not supported (expected {APPEND_STATEMENT_VERSION}, leaf v2 commitments)",

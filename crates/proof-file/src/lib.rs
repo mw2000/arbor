@@ -59,6 +59,8 @@ pub const CONSISTENCY_HASHES_MAX: usize = 128;
 pub const INCLUSION_HASHES_MAX: usize = 64;
 /// Largest entry carried in a receipt. Matches `arbor_log::LEAF_BYTES_MAX`.
 pub const ENTRY_BYTES_MAX: usize = 64 * 1024;
+/// First statement version whose policy must carry `transition_count`.
+const TRANSITION_COUNT_STATEMENT_VERSION: u32 = 8;
 
 /// Why a file does not parse.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -412,6 +414,12 @@ struct PolicyWire {
     /// rejects its version precisely.
     #[serde(default)]
     manifest_count: u32,
+    /// Required from statement v8 on: `parse` refuses a v8 file without it,
+    /// so a proof can never hide governance leaves behind a default of 0.
+    /// Absent before v8, where it reads as 0 for display only; the verifier
+    /// rejects such a file's version.
+    #[serde(default)]
+    transition_count: Option<u32>,
     /// Absent before statement v6 (then the same as `policy_id`), as are the
     /// three fields below; the verifier rejects such a file's version.
     #[serde(default)]
@@ -460,6 +468,7 @@ impl From<&AppendStatement> for StatementWire {
                 window_not_after: policy.window_not_after,
                 entry_count: policy.entry_count,
                 manifest_count: policy.manifest_count,
+                transition_count: Some(policy.transition_count),
                 policy_id_after: Some(hex(&policy.policy_id_after)),
                 transition_index: policy.transition_index,
                 pending_policy_id: policy.pending_policy_id.map(|id| hex(&id)),
@@ -484,6 +493,16 @@ impl StatementWire {
                 window_not_after: policy.window_not_after,
                 entry_count: policy.entry_count,
                 manifest_count: policy.manifest_count,
+                transition_count: match policy.transition_count {
+                    Some(count) => count,
+                    None if self.version < TRANSITION_COUNT_STATEMENT_VERSION => 0,
+                    None => {
+                        return Err(bad(
+                            "statement.policy.transition_count",
+                            "present (required from statement version 8)",
+                        ))
+                    }
+                },
                 policy_id_after: match &policy.policy_id_after {
                     Some(id) => hash("statement.policy.policy_id_after", id)?,
                     None => hash("statement.policy.policy_id", &policy.policy_id)?,
@@ -651,6 +670,7 @@ mod tests {
                     window_not_after: 20,
                     entry_count: 2,
                     manifest_count: 0,
+                    transition_count: 0,
                     policy_id_after: [3; 32],
                     transition_index: None,
                     pending_policy_id: None,
@@ -743,6 +763,57 @@ mod tests {
         assert!(swapped.check_origin().is_err());
         swapped.policy_bytes = None;
         assert!(swapped.check_origin().is_err());
+    }
+
+    #[test]
+    fn a_current_statement_without_transition_count_is_rejected() {
+        // Catches a wire default of 0 in the current version: a proof file
+        // could then hide its governance leaves behind a missing field.
+        let mut file = sample();
+        file.statement.version = arbor_core::APPEND_STATEMENT_VERSION;
+        file.statement.policy.as_mut().unwrap().transition_count = 1;
+        assert_eq!(
+            ProofFile::from_json(file.to_json().as_bytes()),
+            Ok(file.clone())
+        );
+        let receipt = ReceiptFile {
+            statement: file.statement,
+            leaf_index: 4,
+            inclusion: vec![[1; 32]],
+            entry: b"entry".to_vec(),
+            nonce: Some([7; 32]),
+        };
+        let stripped = |json: String| {
+            let mut value: serde_json::Value = serde_json::from_str(&json).unwrap();
+            let policy = value["statement"]["policy"].as_object_mut().unwrap();
+            assert_eq!(policy.remove("transition_count"), Some(1.into()));
+            value
+        };
+        let missing = bad(
+            "statement.policy.transition_count",
+            "present (required from statement version 8)",
+        );
+        let mut value = stripped(file.to_json());
+        assert_eq!(
+            ProofFile::from_json(value.to_string().as_bytes()),
+            Err(missing.clone())
+        );
+        assert_eq!(
+            ReceiptFile::from_json(stripped(receipt.to_json()).to_string().as_bytes()),
+            Err(missing.clone())
+        );
+        // Null is not a count either.
+        value["statement"]["policy"]["transition_count"] = serde_json::Value::Null;
+        assert_eq!(
+            ProofFile::from_json(value.to_string().as_bytes()),
+            Err(missing.clone())
+        );
+        // A version 7 file predates the field: it parses with 0 for display,
+        // and the verifier rejects its version.
+        value["statement"]["version"] = 7.into();
+        let old = ProofFile::from_json(value.to_string().as_bytes()).unwrap();
+        assert_eq!(old.statement.policy.unwrap().transition_count, 0);
+        assert_eq!(old.statement.version, 7);
     }
 
     #[test]

@@ -357,6 +357,7 @@ fn tampered_statement_does_not_verify() {
                 window_not_after: u64::MAX,
                 entry_count: 3,
                 manifest_count: 0,
+                transition_count: 0,
                 policy_id_after: [1u8; 32],
                 transition_index: None,
                 pending_policy_id: None,
@@ -422,6 +423,7 @@ fn policy_proof_commits_policy_statement() {
     let policy = proof.statement.policy.unwrap();
     assert_eq!(policy.entry_count, 3);
     assert_eq!(policy.manifest_count, 1);
+    assert_eq!(policy.transition_count, 0);
     assert_eq!(policy.entries_pending, 0);
     assert_eq!(policy.state_before, State::genesis_commitment().0);
     assert!(fixture.verifier.verify_append(proof).unwrap());
@@ -457,14 +459,18 @@ fn transition_proof_commits_policy_switch() {
     assert_eq!(policy.transition_index, Some(1));
     assert_eq!(policy.pending_policy_id, None);
     assert_eq!(policy.entry_count, 3);
+    assert_eq!(policy.transition_count, 1);
     assert!(fixture.verifier.verify_append(proof).unwrap());
 
-    // Hiding the switch, moving it, or claiming another target policy fails.
-    let mut claims = [proof.statement; 4];
+    // Hiding the switch, moving it, claiming another target policy, or
+    // miscounting the governance leaves fails.
+    let mut claims = [proof.statement; 6];
     claims[0].policy.as_mut().unwrap().transition_index = None;
     claims[1].policy.as_mut().unwrap().transition_index = Some(2);
     claims[2].policy.as_mut().unwrap().policy_id_after = policy.policy_id;
     claims[3].policy.as_mut().unwrap().policy_id_after[0] ^= 1;
+    claims[4].policy.as_mut().unwrap().transition_count = 0;
+    claims[5].policy.as_mut().unwrap().transition_count = 2;
     for claim in claims {
         let bundle = AppendProof::new(claim, proof.proof_bytes.clone());
         assert!(

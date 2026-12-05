@@ -34,7 +34,7 @@ bind; each has a status.
    below is relative to that start. A proof file's `anchor` is not covered
    by the proof; the auditor checks the checkpoint signature itself.
 
-## Append statement (version 7)
+## Append statement (version 8)
 
 Produced by `arbor_guest::append_checked` (`crates/guest`); every field is
 computed inside the guest from the private witness, never copied from it
@@ -42,7 +42,7 @@ unchecked.
 
 | Field | Bound by | A malicious prover cannot | It can |
 | --- | --- | --- | --- |
-| `version` | Constant `APPEND_STATEMENT_VERSION` in the guest; the verifier rejects any other | Present a v6 (leaf v1) proof as v7 | Nothing |
+| `version` | Constant `APPEND_STATEMENT_VERSION` in the guest; the verifier rejects any other | Present a v6 (leaf v1) proof as v8, or a v7 proof without `transition_count` as v8 | Nothing |
 | `tree_size_old` | Witness value, checked: `frontier_old.len() == popcount(tree_size_old)` | Claim a size its frontier does not have the shape of | Pick any size; the root below binds it |
 | `root_old` | Recomputed from the private frontier (`CompactRange::root`) | Invent a history: a different frontier gives a different root (SHA-256 collision otherwise) | Prove growth from a root that is not the log's: only the trusted-start check stops this |
 | `tree_size_new` | `tree_size_old + leaf count`, `checked_add`, at most `APPEND_BATCH_LEAVES_MAX` more | Shrink the log or overflow | Append any number of leaves up to the batch limit |
@@ -55,7 +55,9 @@ unchecked.
 Computed by `arbor_policy::check_batch` over the same entries the tree
 appends (committed mode: the opened entries, whose commitments are the
 appended leaves). The guest asserts `entry_count == leaves appended`,
-`manifest_count <= entry_count`, `transition_index < entry_count`, and that
+`manifest_count <= entry_count`,
+`manifest_count + transition_count <= entry_count`, `transition_count >= 1`
+whenever `transition_index` is set, `transition_index < entry_count`, and that
 the policy changes only at a transition.
 
 | Field | Bound by | A malicious prover cannot | It can |
@@ -66,6 +68,7 @@ the policy changes only at a transition.
 | `window_not_before`, `window_not_after` | Witness values, checked `not_before <= not_after`. Manifest and transition times are always checked against it; **entry timestamps only under a time rule** (finding F2) | Put a manifest or transition outside the window; with a time rule, an entry | Choose any window; the auditor's `ChainRules::window` must contain it |
 | `entry_count` | Number of leaves checked; asserted equal to the leaves appended | Skip a leaf | Nothing |
 | `manifest_count` | Leaves accepted as signed manifests | Count an entry as a manifest | Nothing |
+| `transition_count` | Governance leaves (revocations, announcements, activations), counted in `check_batch` (`crates/policy/tests/transition.rs`). Required in a v8 proof file: `arbor-proof-file` refuses a v8 statement without it rather than reading 0 | Hide an announcement, which leaves `transition_index` unset, or count one as an entry | Nothing |
 | `entries_pending` | From the state: entries after the last manifest whose digest is not yet checked | Hide pending entries: they carry into the next `state_before` | Leave entries pending at the head; an auditor claiming "every entry was signed" must require 0 at the head it reports |
 | `policy_id_after`, `transition_index` | Set only by a transition leaf signed by the governance quorum of the policy in force, naming its `policy_id`, with a time after the state's last timestamp | Switch policy without the old policy's admins | Nothing beyond what the admins signed |
 | `pending_policy_id`, `pending_effective_time` | From the state: an announced transition not yet in force | Hide an announcement | Nothing |

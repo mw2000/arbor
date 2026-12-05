@@ -555,3 +555,46 @@ fn apply_all_restores_the_policy_on_rollback() {
     // Signer 2 is still allowed: the revocation was undone.
     assert_eq!(checker.apply(&mut state, &tx(2, 5, 5)), Ok(()));
 }
+
+#[test]
+fn every_governance_leaf_is_counted_including_announcements() {
+    // Catches: counting only switches (an announcement has no transition_index,
+    // so the count is the only public trace of it), counting a governance leaf
+    // as an entry, or counting a rejected-and-rolled-back leaf.
+    let old = base();
+    let raised = policy(&[1, 2], 5_000, DELAY);
+    let revoked = policy(&[1], 1_000, DELAY);
+    let announce = transition(3, &old, &raised, 3 + DELAY, &[10, 11]);
+
+    // Entries only: nothing counted.
+    let (plain, _) = run(&old, State::default(), &[tx(1, 1, 5), tx(2, 2, 5)]).unwrap();
+    assert_eq!((plain.entry_count, plain.transition_count), (2, 0));
+
+    // An announcement between entries: counted, though nothing switched.
+    let (one, state) = run(
+        &old,
+        State::default(),
+        &[tx(1, 1, 5), announce.clone(), tx(2, 4, 5)],
+    )
+    .unwrap();
+    assert_eq!(one.transition_index, None);
+    assert_eq!((one.entry_count, one.transition_count), (3, 1));
+    assert!(one.pending.is_some());
+
+    // An announcement then a revocation in one batch: two governance leaves,
+    // one switch, at the second.
+    let revoke = transition(5, &old, &revoked, 5, &[11, 12]);
+    let (two, _) = run(&old, State::default(), &[announce, tx(1, 4, 5), revoke]).unwrap();
+    assert_eq!(two.transition_index, Some(2));
+    assert_eq!((two.entry_count, two.transition_count), (3, 2));
+
+    // The unsigned activation of the pending change counts too.
+    let activate = transition(3 + DELAY, &old, &raised, 3 + DELAY, &[]);
+    // Signer 1 used sequence number 1 in the first batch.
+    let (three, _) = run(&old, state, &[activate, tx_seq(1, 2, 4 + DELAY, 5)]).unwrap();
+    assert_eq!(three.transition_index, Some(0));
+    assert_eq!((three.entry_count, three.transition_count), (2, 1));
+    for statement in [plain, one, two, three] {
+        assert!(statement.manifest_count + statement.transition_count <= statement.entry_count);
+    }
+}

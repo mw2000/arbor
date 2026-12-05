@@ -54,7 +54,7 @@ see [What a verifier checks](#what-a-verifier-checks).
   "format": "arbor-proof",
   "version": 2,
   "statement": {
-    "version": 7,
+    "version": 8,
     "tree_size_old": 0,
     "tree_size_new": 3,
     "root_old": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
@@ -68,6 +68,7 @@ see [What a verifier checks](#what-a-verifier-checks).
       "window_not_after": 1796169599,
       "entry_count": 3,
       "manifest_count": 0,
+      "transition_count": 0,
       "policy_id_after": "5c0e…",
       "transition_index": null,
       "pending_policy_id": null,
@@ -90,12 +91,12 @@ see [What a verifier checks](#what-a-verifier-checks).
 | Field | Meaning |
 | --- | --- |
 | `statement` | The public `arbor_core::AppendStatement`, exactly what the Jolt guest committed to. The zero-knowledge proof attests to it and nothing else. |
-| `statement.version` | Statement format version. Version 3 hides the frontier and the entries and records `leaf_mode`. Version 4 adds `policy.entries_pending`. Version 5 adds `policy.manifest_count`. Version 6 adds the policy transition fields `policy_id_after`, `transition_index`, `pending_policy_id`, and `pending_effective_time`. Version 7 (current) switches committed leaves to leaf v2 (BLAKE3 keyed, below); the fields are those of version 6. Verifiers, receipt checks, the CLI, and the Explorer reject every other version, so a leaf v1 proof or receipt fails with a version error instead of being checked against the wrong leaf formula. |
+| `statement.version` | Statement format version. Version 3 hides the frontier and the entries and records `leaf_mode`. Version 4 adds `policy.entries_pending`. Version 5 adds `policy.manifest_count`. Version 6 adds the policy transition fields `policy_id_after`, `transition_index`, `pending_policy_id`, and `pending_effective_time`. Version 7 switches committed leaves to leaf v2 (BLAKE3 keyed, below); the fields are those of version 6. Version 8 (current) adds `policy.transition_count`, required: a version 8 file without it fails to parse instead of reading 0. Verifiers, receipt checks, the CLI, and the Explorer reject every other version, so a leaf v1 proof or receipt fails with a version error instead of being checked against the wrong leaf formula. |
 | `statement.leaf_mode` | `"committed"`: each appended leaf is the leaf v2 commitment `BLAKE3-keyed_hash(BLAKE3("arbor/leaf/v2"), nonce \|\| entry)` for a random 32-byte nonce ([privacy.md](privacy.md#the-commitment-leaf-v2)), and the policy ran over the entries. `"plain"`: each leaf is the entry itself, for logs whose leaves are public anyway. |
 | `statement.tree_size_old`, `root_old` | The tree the batch starts from. A verifier must compare these with a root it already trusts: the previous batch's `root_new`, or the empty tree at size 0. |
 | `statement.tree_size_new`, `root_new` | The tree after appending `tree_size_new - tree_size_old` leaves. |
-| `statement.policy` | `null` when no policy was checked. Otherwise: the policy ID; salted commitments to the private policy state before and after the batch; the public timestamp window; the number of leaves checked (`entry_count`); how many of them are signed manifests rather than entries (`manifest_count`, so the batch logged `entry_count - manifest_count` entries); and `entries_pending`, the entries at the end of the batch covered by a signed manifest whose digest is not yet checked. Those entries are not yet proven signed: a later batch that completes the manifest proves them. Policy transitions: `policy_id_after` is the policy in force after the batch, equal to `policy_id` unless a signed transition switched it; `transition_index` is the batch-relative leaf at which it switched (at most one per batch, `null` without one); `pending_policy_id` and `pending_effective_time` announce a change that takes effect later (`null` and 0 when none), so auditors see it during its delay. |
-| `verifier_key_id` | SHA-256 of the verifier key (`arbor_verify::Verifier::key_id`) the prover used. For this release it must be `APPEND_VERIFIER_KEY_ID` (`3b032a24…`), which anyone regenerates from the source and the public Dory seed `arbor/dory/v1` ([privacy.md](privacy.md#no-trusted-setup)). Verifiers compare it with their own key's ID for a clear error. They still verify the proof under their own key, never under one the file names. |
+| `statement.policy` | `null` when no policy was checked. Otherwise: the policy ID; salted commitments to the private policy state before and after the batch; the public timestamp window; the number of leaves checked (`entry_count`); how many of them are signed manifests rather than entries (`manifest_count`, `transition_count`, how many are governance leaves: revocations, announcements, and activations, so the batch logged `entry_count - manifest_count - transition_count` entries); and `entries_pending`, the entries at the end of the batch covered by a signed manifest whose digest is not yet checked. Those entries are not yet proven signed: a later batch that completes the manifest proves them. Policy transitions: `policy_id_after` is the policy in force after the batch, equal to `policy_id` unless a signed transition switched it; `transition_index` is the batch-relative leaf at which it switched (at most one per batch, `null` without one); `pending_policy_id` and `pending_effective_time` announce a change that takes effect later (`null` and 0 when none), so auditors see it during its delay. |
+| `verifier_key_id` | SHA-256 of the verifier key (`arbor_verify::Verifier::key_id`) the prover used. For this release it must be `APPEND_VERIFIER_KEY_ID` (`d8bf39f6…`), which anyone regenerates from the source and the public Dory seed `arbor/dory/v1` ([privacy.md](privacy.md#no-trusted-setup)). Verifiers compare it with their own key's ID for a clear error. They still verify the proof under their own key, never under one the file names. |
 | `proof` | The Jolt proof (`jolt_sdk::serialize_verifier_object`), base64. |
 | `policy` | The canonical policy encoding (`arbor_policy::Policy::encode`, `arbor/p2`), hex, or `null`. Its policy ID (`SHA-256("arbor/policy-id/v1" ‖ bytes)`) must equal `statement.policy.policy_id`, so an auditor can read the exact rules that were proven. The policy names the log origin it governs, which must be the anchored log's (step 8 below). |
 | `anchor` | What ties `root_new` to a tree head the log committed to, or `null`. See below. |
@@ -149,7 +150,7 @@ receives it.
 {
   "format": "arbor-receipt",
   "version": 2,
-  "statement": { "version": 7, "leaf_mode": "committed", "...": "same as the proof file" },
+  "statement": { "version": 8, "leaf_mode": "committed", "...": "same as the proof file" },
   "leaf_index": 1,
   "inclusion": ["5d2c…", "ab31…"],
   "entry": "6172626f722f6531…",

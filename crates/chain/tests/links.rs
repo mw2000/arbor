@@ -328,6 +328,16 @@ fn policy_window_and_presence_are_enforced() {
     manifests[0].policy.as_mut().unwrap().manifest_count += 1;
     let e = check_links(&head, &rules(Some(requirement(&policy))), &manifests).unwrap_err();
     assert_eq!(e.kind, ChainErrorKind::EntryCount);
+    // Manifests and transitions together fill the batch at most: an
+    // independent check of each against entry_count would accept this.
+    let mut governed = chain.clone();
+    let checked = governed[0].policy.as_mut().unwrap();
+    checked.manifest_count = checked.entry_count - 1;
+    checked.transition_count = 1;
+    assert!(check_links(&head, &rules(Some(requirement(&policy))), &governed).is_ok());
+    governed[0].policy.as_mut().unwrap().transition_count = 2;
+    let e = check_links(&head, &rules(Some(requirement(&policy))), &governed).unwrap_err();
+    assert_eq!(e.kind, ChainErrorKind::EntryCount);
 }
 
 #[test]

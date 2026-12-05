@@ -27,8 +27,9 @@ use crate::Hash;
 /// signed batch manifests; version 5 adds `manifest_count`; version 6 adds
 /// the policy transition fields; version 7 switches committed leaves to
 /// leaf v2 (BLAKE3 keyed, see [`commit_entry`]), so a version-6 statement's
-/// leaves are leaf v1 and are never checked against the v2 formula.
-pub const APPEND_STATEMENT_VERSION: u32 = 7;
+/// leaves are leaf v1 and are never checked against the v2 formula; version 8
+/// adds [`PolicyStatement::transition_count`].
+pub const APPEND_STATEMENT_VERSION: u32 = 8;
 
 /// What the log's leaves are. Public: auditors and receipt holders need it to
 /// interpret the tree.
@@ -151,8 +152,14 @@ pub struct PolicyStatement {
     /// Leaves checked; always equals the statement's appended count.
     pub entry_count: u32,
     /// Manifest leaves among the `entry_count` leaves, at most `entry_count`.
-    /// The batch logged `entry_count - manifest_count` entries.
+    /// The batch logged `entry_count - manifest_count - transition_count`
+    /// entries.
     pub manifest_count: u32,
+    /// Governance leaves among the `entry_count` leaves: revocations,
+    /// announcements, and activations. Announcements switch nothing and
+    /// leave `transition_index` unset, so only this count shows them.
+    /// `manifest_count + transition_count <= entry_count`.
+    pub transition_count: u32,
     /// The policy in force after the batch. Equals `policy_id` unless a
     /// signed policy transition in the batch switched it.
     pub policy_id_after: Hash,
@@ -654,6 +661,7 @@ mod tests {
             window_not_after: _,
             entry_count: _,
             manifest_count: _,
+            transition_count: _,
             policy_id_after: _,
             transition_index: _,
             pending_policy_id: _,
@@ -667,6 +675,7 @@ mod tests {
             window_not_after: 0,
             entry_count: 0,
             manifest_count: 0,
+            transition_count: 0,
             policy_id_after: [0; 32],
             transition_index: None,
             pending_policy_id: None,

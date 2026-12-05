@@ -190,6 +190,9 @@ fn step_policy(
     if checked.manifest_count > checked.entry_count {
         return Err(ChainErrorKind::EntryCount);
     }
+    if checked.transition_count > checked.entry_count - checked.manifest_count {
+        return Err(ChainErrorKind::EntryCount);
+    }
     Ok(checked)
 }
 
