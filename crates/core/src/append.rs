@@ -96,7 +96,9 @@ pub struct AppendWitness {
     pub frontier_old: Vec<Hash>,
     /// Leaf count of the old tree.
     pub tree_size_old: u64,
-    /// Leaf data to append, in log order.
+    /// Leaf data to append, in log order. Encoded as byte strings, which
+    /// the guest decodes with one copy per leaf instead of one call per byte.
+    #[serde(with = "leaves_as_bytes")]
     pub leaves_new: Vec<Vec<u8>>,
     /// Policy inputs; `None` appends without a policy check.
     pub policy: Option<PolicyWitness>,
@@ -110,6 +112,28 @@ impl fmt::Debug for AppendWitness {
             .field("leaves_new_count", &self.leaves_new.len())
             .field("policy", &self.policy.is_some())
             .finish()
+    }
+}
+
+/// Serde for `Vec<Vec<u8>>` that encodes each leaf as a byte string.
+///
+/// Postcard writes a byte string and a `u8` sequence identically (length,
+/// then the bytes), and serde_json writes both as a number array, so this
+/// changes decoding speed, not the encoding.
+mod leaves_as_bytes {
+    use alloc::vec::Vec;
+    use serde::{Deserialize, Deserializer, Serializer};
+    use serde_bytes::{ByteBuf, Bytes};
+
+    pub fn serialize<S: Serializer>(leaves: &[Vec<u8>], serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.collect_seq(leaves.iter().map(|leaf| Bytes::new(leaf)))
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<Vec<Vec<u8>>, D::Error> {
+        let leaves: Vec<ByteBuf> = Vec::deserialize(deserializer)?;
+        Ok(leaves.into_iter().map(ByteBuf::into_vec).collect())
     }
 }
 
@@ -308,6 +332,33 @@ mod tests {
         let mut value = serde_json::to_value(AppendProof::new(statement, vec![])).unwrap();
         value["leaves_new"] = serde_json::json!([[1, 2, 3]]);
         assert!(serde_json::from_value::<AppendProof>(value).is_err());
+    }
+
+    #[test]
+    fn leaves_encode_like_plain_byte_vectors() {
+        #[derive(Serialize)]
+        struct Plain<'a> {
+            frontier_old: &'a [Hash],
+            tree_size_old: u64,
+            leaves_new: &'a [Vec<u8>],
+            policy: Option<PolicyWitness>,
+        }
+        let witness = witness_after(3, vec![vec![], vec![7; 200], b"abc".to_vec()]);
+        let plain = Plain {
+            frontier_old: &witness.frontier_old,
+            tree_size_old: witness.tree_size_old,
+            leaves_new: &witness.leaves_new,
+            policy: None,
+        };
+        assert_eq!(
+            serde_json::to_string(&witness).unwrap(),
+            serde_json::to_string(&plain).unwrap()
+        );
+        let json = serde_json::to_vec(&witness).unwrap();
+        assert_eq!(
+            serde_json::from_slice::<AppendWitness>(&json).unwrap(),
+            witness
+        );
     }
 
     #[test]
