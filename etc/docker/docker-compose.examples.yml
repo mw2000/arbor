@@ -327,6 +327,18 @@ services:
       explorer-demo:
         condition: service_completed_successfully
     restart: on-failure
+    # gRPC opens only after Jolt preprocessing (minutes on a cold Dory cache); the explorer
+    # waits for this, so its proofs page never loads against a closed port.
+    healthcheck:
+      test:
+        - CMD
+        - bash
+        - -c
+        - exec 3<>/dev/tcp/localhost/9090 && printf 'GET /healthz HTTP/1.0\r\n\r\n' >&3 && head -1 <&3 | grep -q ' 200 '
+      interval: 5s
+      timeout: 5s
+      retries: 60
+      start_period: 30s
     command:
       - --listen
       - "[::]:50051"
@@ -356,7 +368,7 @@ services:
       witness:
         condition: service_healthy
       arbor-audit:
-        condition: service_started
+        condition: service_healthy
     restart: on-failure
     environment:
       LOG_URL: http://tessera-audit:2025/

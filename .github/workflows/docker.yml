@@ -60,10 +60,22 @@ jobs:
       # The stack includes Arbor Explorer on :8080, with proofs and receipts from explorer-demo.
       # Headless Chromium drives the page: one Jolt proof and one receipt (with its ZK step)
       # must verify in the browser under the pinned key, and a tampered receipt must fail.
+      # It runs on its own (continue-on-error) so the examples and the bank demo below still
+      # run and report; the last step fails the job if it failed.
       - name: Explorer smoke test (headless Chromium)
+        id: smoke
+        continue-on-error: true
         run: |
           npm ci --prefix apps/explorer/smoke
-          CHROME="$(command -v google-chrome)" node apps/explorer/smoke/smoke.mjs http://localhost:8080/
+          CHROME="$(command -v google-chrome)" SMOKE_OUT=/tmp/explorer-smoke \
+            node apps/explorer/smoke/smoke.mjs http://localhost:8080/
+      - name: Upload explorer smoke diagnostics
+        if: steps.smoke.outcome == 'failure'
+        uses: actions/upload-artifact@v4
+        with:
+          name: explorer-smoke
+          path: /tmp/explorer-smoke
+          if-no-files-found: ignore
       - name: Install protoc
         run: sudo apt-get update -qq && sudo apt-get install -y -qq protobuf-compiler libprotobuf-dev
       - run: rustup toolchain install
@@ -92,5 +104,8 @@ jobs:
       - name: Run the bank demo
         run: DEMO_PACE=0 scripts/demo.sh
       - name: Stack logs
-        if: failure()
+        if: failure() || steps.smoke.outcome == 'failure'
         run: docker compose -f etc/docker/docker-compose.examples.yml logs --tail 100
+      - name: Fail if the explorer smoke test failed
+        if: always() && steps.smoke.outcome == 'failure'
+        run: echo "explorer smoke test failed; see its step and the explorer-smoke artifact"; exit 1

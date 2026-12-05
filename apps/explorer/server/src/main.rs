@@ -37,6 +37,10 @@ use tracing::info;
 
 /// Most witnesses one explorer follows.
 const WITNESSES_MAX: usize = 16;
+/// An unreachable service (a dropped SYN) fails the request instead of hanging the page.
+const SERVICE_CONNECT_TIMEOUT_MS: u64 = 5_000;
+/// Longest one service call may take; GetStoredProof returns at most a few MB.
+const SERVICE_REQUEST_TIMEOUT_MS: u64 = 30_000;
 /// Files the page is made of. Nothing else under `--web-dir` is served.
 const WEB_FILES: [(&str, &str); 6] = [
     ("index.html", "text/html; charset=utf-8"),
@@ -181,7 +185,10 @@ async fn build(args: Args) -> Result<App, Box<dyn std::error::Error>> {
     }
     let service = match &args.service_grpc {
         Some(url) => Some((
-            arbor_auth::client::endpoint(url, args.service_ca.as_deref(), None)?.connect_lazy(),
+            arbor_auth::client::endpoint(url, args.service_ca.as_deref(), None)?
+                .connect_timeout(Duration::from_millis(SERVICE_CONNECT_TIMEOUT_MS))
+                .timeout(Duration::from_millis(SERVICE_REQUEST_TIMEOUT_MS))
+                .connect_lazy(),
             arbor_auth::client::Bearer::from_file(args.service_token_file.as_deref())?,
         )),
         None => None,
