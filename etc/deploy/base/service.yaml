@@ -1,0 +1,142 @@
+# The Arbor service on a C2SP tile log: syncs and verifies the log, submits entries with
+# Tessera's /add, and proves appends. One replica: the SQLite store has a single writer.
+#
+# Secrets the operator creates (see etc/deploy/README.md):
+#   arbor-service-tls   kubernetes.io/tls: tls.crt, tls.key (gRPC server certificate)
+#   arbor-service-auth  auth.toml (principals and token hashes, docs/security.md)
+apiVersion: v1
+kind: Service
+metadata:
+  name: arbor-service
+spec:
+  selector:
+    app.kubernetes.io/name: arbor-service
+  ports:
+    - name: grpc
+      port: 50051
+    - name: http
+      port: 9090
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: arbor-service
+spec:
+  serviceName: arbor-service
+  replicas: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: arbor-service
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: arbor-service
+    spec:
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 999
+        runAsGroup: 999
+        fsGroup: 999
+        seccompProfile:
+          type: RuntimeDefault
+      # Copy the image's baked Dory setups into the writable cache (the root filesystem is
+      # read-only), so startup only checks their hashes instead of deriving them.
+      initContainers:
+        - name: dory-cache
+          image: arbor
+          imagePullPolicy: IfNotPresent
+          command: [sh, -c, "cp /home/arbor/.cache/dory/*.urs /cache/"]
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: [ALL]
+          volumeMounts:
+            - name: cache
+              mountPath: /cache
+      containers:
+        - name: service
+          image: arbor
+          imagePullPolicy: IfNotPresent
+          envFrom:
+            - configMapRef:
+                name: arbor-config
+          args:
+            - --listen=0.0.0.0:50051
+            - --http-listen=0.0.0.0:9090
+            - --tiles-url=$(LOG_URL)
+            - --tiles-add-url=$(LOG_ADD_URL)
+            - --tiles-vkey=$(LOG_VKEY)
+            - --store-path=/data/arbor.db
+            - --precompiled-elf=/opt/arbor/guest-elf
+            - --tls-cert=/etc/arbor/tls/tls.crt
+            - --tls-key=/etc/arbor/tls/tls.key
+            - --auth-config=/etc/arbor/auth/auth.toml
+          ports:
+            - name: grpc
+              containerPort: 50051
+            - name: http
+              containerPort: 9090
+          # Jolt preprocessing runs before the HTTP listener opens: allow it 10 minutes.
+          startupProbe:
+            tcpSocket:
+              port: http
+            periodSeconds: 10
+            failureThreshold: 60
+          # 503 means the last sync failed or the log contradicted verified history. A
+          # restart fixes neither, so /healthz gates traffic and alerts, not liveness.
+          readinessProbe:
+            httpGet:
+              path: /healthz
+              port: http
+            periodSeconds: 10
+            failureThreshold: 3
+          livenessProbe:
+            tcpSocket:
+              port: http
+            periodSeconds: 20
+            failureThreshold: 3
+          resources:
+            # Local proving of a full 2^24-cycle chunk needs about 4.5 GB and every core.
+            requests:
+              cpu: "2"
+              memory: 6Gi
+            limits:
+              memory: 12Gi
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: [ALL]
+          volumeMounts:
+            - name: data
+              mountPath: /data
+            - name: tmp
+              mountPath: /tmp
+            - name: cache
+              mountPath: /home/arbor/.cache/dory
+            - name: tls
+              mountPath: /etc/arbor/tls
+              readOnly: true
+            - name: auth
+              mountPath: /etc/arbor/auth
+              readOnly: true
+      volumes:
+        - name: tmp
+          emptyDir: {}
+        - name: cache
+          emptyDir: {}
+        - name: tls
+          secret:
+            secretName: arbor-service-tls
+        - name: auth
+          secret:
+            secretName: arbor-service-auth
+  volumeClaimTemplates:
+    - metadata:
+        name: data
+      spec:
+        accessModes: [ReadWriteOnce]
+        resources:
+          requests:
+            storage: 10Gi

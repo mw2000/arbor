@@ -1,0 +1,4 @@
+# Anyone may read cosigned checkpoints (they are signed, so plaintext reads are safe).
+# Nobody may push: the witness follows its logs in pull mode. To accept pushes, add a
+# principal with the submit role and serve TLS (see docs/witness.md).
+anonymous = ["read"]

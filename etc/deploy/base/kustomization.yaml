@@ -1,0 +1,54 @@
+# Arbor on Kubernetes: the service on a tile log, prover workers, a witness, the explorer,
+# Prometheus, and Grafana. See etc/deploy/README.md.
+#
+# Reads etc/observability, so render with the load restrictor off:
+#   kubectl kustomize --load-restrictor LoadRestrictionsNone etc/deploy/base
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+namespace: arbor
+labels:
+  - pairs:
+      app.kubernetes.io/part-of: arbor
+    includeSelectors: false
+
+resources:
+  - namespace.yaml
+  - service.yaml
+  - provers.yaml
+  - witness.yaml
+  - explorer.yaml
+  - prometheus.yaml
+  - grafana.yaml
+
+# Every Arbor container uses the image named `arbor`. Point it at your build of
+# etc/docker/Dockerfile in an overlay, as etc/deploy/kind does:
+#   images: [{name: arbor, newName: registry.example.com/arbor, newTag: v1}]
+
+configMapGenerator:
+  # The log Arbor follows and the witness cosigns. Every overlay replaces these.
+  - name: arbor-config
+    literals:
+      - LOG_URL=https://log.example.com/
+      - LOG_ADD_URL=https://log.example.com/
+      - LOG_ORIGIN=log.example.com
+      - LOG_VKEY=log.example.com+00000000+REPLACE-WITH-THE-LOG-VKEY
+      - WITNESS_NAME=witness.example.com
+      # The witness's Ed25519 cosigner vkey: the first line of `arbor-witness vkeys`.
+      - WITNESS_COSIGN_VKEY=witness.example.com+00000000+REPLACE-WITH-THE-WITNESS-VKEY
+  # The witness serves cosigned checkpoints to anyone and accepts no pushes (pull mode).
+  - name: arbor-witness-auth
+    files:
+      - auth.toml=witness-auth.toml
+  - name: arbor-prometheus
+    files:
+      - prometheus.yml
+      - alerts.yml=../../observability/alerts.yml
+  - name: arbor-grafana-provisioning-datasources
+    files:
+      - ../../observability/grafana/provisioning/datasources/prometheus.yml
+  - name: arbor-grafana-provisioning-dashboards
+    files:
+      - ../../observability/grafana/provisioning/dashboards/arbor.yml
+  - name: arbor-grafana-dashboards
+    files:
+      - ../../observability/grafana/dashboards/arbor.json

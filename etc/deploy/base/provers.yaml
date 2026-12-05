@@ -1,0 +1,97 @@
+# Stateless prover workers (arbor-prover). A StatefulSet behind a headless Service gives each
+# worker a stable name (arbor-prover-0.arbor-prover:7400, ...), which a RemoteProver list
+# needs: it resolves each address once at startup. One worker per machine is the useful
+# unit; scale with `kubectl scale statefulset/arbor-prover --replicas=N`.
+apiVersion: v1
+kind: Service
+metadata:
+  name: arbor-prover
+spec:
+  clusterIP: None
+  selector:
+    app.kubernetes.io/name: arbor-prover
+  ports:
+    - name: prove
+      port: 7400
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: arbor-prover
+spec:
+  serviceName: arbor-prover
+  replicas: 2
+  podManagementPolicy: Parallel
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: arbor-prover
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: arbor-prover
+    spec:
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 999
+        runAsGroup: 999
+        seccompProfile:
+          type: RuntimeDefault
+      # Copy the image's baked Dory setups into the writable cache (the root filesystem is
+      # read-only), so startup only checks their hashes instead of deriving them.
+      initContainers:
+        - name: dory-cache
+          image: arbor
+          imagePullPolicy: IfNotPresent
+          command: [sh, -c, "cp /home/arbor/.cache/dory/*.urs /cache/"]
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: [ALL]
+          volumeMounts:
+            - name: cache
+              mountPath: /cache
+      containers:
+        - name: prover
+          image: arbor
+          imagePullPolicy: IfNotPresent
+          command: [tini, --, arbor-prover]
+          args:
+            - --listen=0.0.0.0:7400
+            - --precompiled-elf=/opt/arbor/guest-elf
+          ports:
+            - name: prove
+              containerPort: 7400
+          startupProbe:
+            tcpSocket:
+              port: prove
+            periodSeconds: 10
+            failureThreshold: 60
+          # /health answers on its own thread, also while a proof runs.
+          livenessProbe:
+            httpGet:
+              path: /health
+              port: prove
+            periodSeconds: 20
+            failureThreshold: 3
+          resources:
+            requests:
+              cpu: "4"
+              memory: 6Gi
+            limits:
+              memory: 8Gi
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: [ALL]
+          volumeMounts:
+            - name: tmp
+              mountPath: /tmp
+            - name: cache
+              mountPath: /home/arbor/.cache/dory
+      volumes:
+        - name: tmp
+          emptyDir: {}
+        - name: cache
+          emptyDir: {}

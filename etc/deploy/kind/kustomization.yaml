@@ -1,0 +1,47 @@
+# A self-contained demo on kind: the base plus a Tessera POSIX log with Tessera's public demo
+# key, sized for one machine. Run etc/deploy/kind/up.sh, which builds nothing: it loads
+# arbor:local and arbor-tessera:local (etc/docker), makes throwaway secrets, and applies this.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+namespace: arbor
+resources:
+  - ../base
+  - tessera.yaml
+
+images:
+  - name: arbor
+    newName: arbor
+    newTag: local
+
+configMapGenerator:
+  - name: arbor-config
+    behavior: merge
+    literals:
+      - LOG_URL=http://tessera:2025/
+      - LOG_ADD_URL=http://tessera:2025/
+      - LOG_ORIGIN=example.com/log/testdata
+      - LOG_VKEY=example.com/log/testdata+33d7b496+AeHTu4Q3hEIMHNqc6fASMsq3rKNx280NI+oO5xCFkkSx
+      - WITNESS_NAME=example.com/witness
+    # WITNESS_COSIGN_VKEY comes from up.sh, which generates the witness key.
+    envs:
+      - witness.env
+
+patches:
+  # One machine: a single small prover worker, and smaller requests everywhere.
+  - target:
+      kind: StatefulSet
+      name: arbor-prover
+    patch: |
+      - op: replace
+        path: /spec/replicas
+        value: 1
+      - op: replace
+        path: /spec/template/spec/containers/0/resources/requests
+        value: {cpu: 500m, memory: 1Gi}
+  - target:
+      kind: StatefulSet
+      name: arbor-service
+    patch: |
+      - op: replace
+        path: /spec/template/spec/containers/0/resources/requests
+        value: {cpu: 500m, memory: 1Gi}

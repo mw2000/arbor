@@ -1,0 +1,112 @@
+# Arbor Explorer: verifies the log, witness cosignatures, and proofs in the browser.
+#
+# Secrets the operator creates (see etc/deploy/README.md):
+#   arbor-service-ca       ca.crt (the CA that signed arbor-service-tls)
+#   arbor-explorer-token   token (a principal with read and audit in auth.toml; add disclose
+#                          only with --allow-receipt-lookup, see docs/security.md)
+# WITNESS_COSIGN_VKEY in arbor-config is the witness's Ed25519 cosigner vkey (the first line
+# of `arbor-witness vkeys`), which the page trusts by default.
+apiVersion: v1
+kind: Service
+metadata:
+  name: arbor-explorer
+spec:
+  selector:
+    app.kubernetes.io/name: arbor-explorer
+  ports:
+    - name: http
+      port: 8080
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: arbor-explorer
+spec:
+  serviceName: arbor-explorer
+  replicas: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: arbor-explorer
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: arbor-explorer
+    spec:
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 999
+        runAsGroup: 999
+        fsGroup: 999
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: explorer
+          image: arbor
+          imagePullPolicy: IfNotPresent
+          command: [tini, --, arbor-explorer]
+          envFrom:
+            - configMapRef:
+                name: arbor-config
+          args:
+            - --listen=0.0.0.0:8080
+            - --log-url=$(LOG_URL)
+            - --log-vkey=$(LOG_VKEY)
+            - --witness=$(WITNESS_NAME)=http://arbor-witness:7380/
+            - --witness-vkey=$(WITNESS_COSIGN_VKEY)
+            - --witness-quorum=1
+            - --service-grpc=https://arbor-service:50051
+            - --service-ca=/etc/arbor/service-ca/ca.crt
+            - --service-token-file=/etc/arbor/token/token
+            - --service-http=http://arbor-service:9090/
+            - --history-path=/data/explorer-history.json
+            - --web-dir=/opt/arbor/explorer-web
+          ports:
+            - name: http
+              containerPort: 8080
+          readinessProbe:
+            httpGet:
+              path: /api/config
+              port: http
+            periodSeconds: 10
+          livenessProbe:
+            httpGet:
+              path: /api/config
+              port: http
+            periodSeconds: 20
+            failureThreshold: 3
+          resources:
+            requests:
+              cpu: 100m
+              memory: 128Mi
+            limits:
+              memory: 512Mi
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: [ALL]
+          volumeMounts:
+            - name: data
+              mountPath: /data
+            - name: service-ca
+              mountPath: /etc/arbor/service-ca
+              readOnly: true
+            - name: token
+              mountPath: /etc/arbor/token
+              readOnly: true
+      volumes:
+        - name: service-ca
+          secret:
+            secretName: arbor-service-ca
+        - name: token
+          secret:
+            secretName: arbor-explorer-token
+            defaultMode: 0400
+  volumeClaimTemplates:
+    - metadata:
+        name: data
+      spec:
+        accessModes: [ReadWriteOnce]
+        resources:
+          requests:
+            storage: 1Gi

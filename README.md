@@ -295,7 +295,8 @@ bin/
 apps/explorer/ Arbor Explorer: browser-verified log, proofs, receipts (docs/explorer.md)
 examples/      Rust examples (bank-ledger, audit-log, tessera-tiles, ...)
 etc/docker/    Dockerfile and docker-compose
-docs/          cli.md, proof-format.md, privacy.md, benchmarks.md
+etc/deploy/    Kubernetes manifests (kustomize) and a kind demo
+docs/          cli.md, proof-format.md, privacy.md, witness.md, explorer.md, security.md, benchmarks.md
 ```
 
 ## Development

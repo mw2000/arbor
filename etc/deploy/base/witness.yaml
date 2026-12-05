@@ -1,0 +1,108 @@
+# A tlog-witness that follows the log in pull mode and serves cosigned checkpoints.
+#
+# Secret the operator creates (see etc/deploy/README.md):
+#   arbor-witness-key   witness.key (64 bytes from `arbor-witness keygen`)
+# For an HSM or Cloud KMS instead of a key file, see "Keys in an HSM or KMS" in
+# docs/witness.md and replace --key with the --signer flags.
+apiVersion: v1
+kind: Service
+metadata:
+  name: arbor-witness
+spec:
+  selector:
+    app.kubernetes.io/name: arbor-witness
+  ports:
+    - name: http
+      port: 7380
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: arbor-witness
+spec:
+  serviceName: arbor-witness
+  # One replica: two witnesses on one store could each cosign a different fork.
+  replicas: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: arbor-witness
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: arbor-witness
+    spec:
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 999
+        runAsGroup: 999
+        fsGroup: 999
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: witness
+          image: arbor
+          imagePullPolicy: IfNotPresent
+          command: [tini, --, arbor-witness]
+          envFrom:
+            - configMapRef:
+                name: arbor-config
+          args:
+            - serve
+            - --listen=0.0.0.0:7380
+            - --name=$(WITNESS_NAME)
+            - --key=/etc/arbor/witness/witness.key
+            - --store=/data/state
+            - --log-vkey=$(LOG_VKEY)
+            - --follow=$(LOG_ORIGIN)=$(LOG_URL)
+            - --auth-config=/etc/arbor/auth/auth.toml
+          ports:
+            - name: http
+              containerPort: 7380
+          # The witness has no /healthz; /metrics stays open under any auth policy.
+          readinessProbe:
+            httpGet:
+              path: /metrics
+              port: http
+            periodSeconds: 10
+          livenessProbe:
+            httpGet:
+              path: /metrics
+              port: http
+            periodSeconds: 20
+            failureThreshold: 3
+          resources:
+            requests:
+              cpu: 100m
+              memory: 128Mi
+            limits:
+              memory: 512Mi
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: [ALL]
+          volumeMounts:
+            - name: data
+              mountPath: /data
+            - name: key
+              mountPath: /etc/arbor/witness
+              readOnly: true
+            - name: auth
+              mountPath: /etc/arbor/auth
+              readOnly: true
+      volumes:
+        - name: key
+          secret:
+            secretName: arbor-witness-key
+            defaultMode: 0400
+        - name: auth
+          configMap:
+            name: arbor-witness-auth
+  volumeClaimTemplates:
+    - metadata:
+        name: data
+      spec:
+        accessModes: [ReadWriteOnce]
+        resources:
+          requests:
+            storage: 1Gi

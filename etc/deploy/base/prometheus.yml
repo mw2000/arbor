@@ -1,0 +1,17 @@
+# Scrapes the Kubernetes deployment in etc/deploy (Service DNS names in the arbor namespace).
+global:
+  scrape_interval: 15s
+  evaluation_interval: 15s
+
+rule_files:
+  - alerts.yml
+
+scrape_configs:
+  - job_name: arbor
+    metrics_path: /metrics
+    static_configs:
+      - targets: ["arbor-service:9090"]
+  - job_name: arbor-witness
+    metrics_path: /metrics
+    static_configs:
+      - targets: ["arbor-witness:7380"]
