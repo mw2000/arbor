@@ -16,7 +16,7 @@ use arbor_tiles::testing::{cosign, sign_checkpoint, signing_key, MemoryLog};
 use arbor_tiles::{CheckpointVerifier, EntryFormat, TileLog, VerifierKey, WitnessPolicy};
 
 use super::*;
-use crate::audit::{audit_chain, finish_with_live, AuditConfig, AuditReport};
+use crate::audit::{audit_chain, finish, AuditConfig, AuditReport, HeadEvidence, HeadPolicy};
 use crate::keys::{EntrySigner, Scheme};
 
 const KEY_ID: Hash = [7; 32];
@@ -144,11 +144,13 @@ fn config(log: &MemoryLog, quorum: usize) -> AuditConfig {
     } else {
         vec![witness_key()]
     };
-    let policy = WitnessPolicy::new(witnesses, quorum).unwrap();
+    // Per-note quorum 0: the audit enforces the quorum once, at the head.
+    let policy = WitnessPolicy::new(witnesses, 0).unwrap();
     AuditConfig {
         start: TrustedStart::genesis(),
         expect: Expect::default(),
         checkpoint: Some(CheckpointVerifier::new(ORIGIN, vec![log.log.key()], policy).unwrap()),
+        quorum,
     }
 }
 
@@ -164,7 +166,14 @@ fn run_audit(files: &[ProofFile], config: &AuditConfig) -> AuditReport {
     let dir = tempfile::tempdir().unwrap();
     write_files(dir.path(), files);
     let mut report = audit_chain(&[dir.path().to_path_buf()], &FakeCheck, config);
-    finish_with_live(&mut report, None, false);
+    finish(
+        &mut report,
+        HeadEvidence::none(),
+        HeadPolicy {
+            quorum: config.quorum,
+            allow_unanchored: false,
+        },
+    );
     report
 }
 
@@ -311,18 +320,39 @@ fn missing_or_unreadable_files_fail() {
     let config = config(&chain.log, 0);
     let empty = tempfile::tempdir().unwrap();
     let mut report = audit_chain(&[empty.path().to_path_buf()], &FakeCheck, &config);
-    finish_with_live(&mut report, None, false);
+    finish(
+        &mut report,
+        HeadEvidence::none(),
+        HeadPolicy {
+            quorum: config.quorum,
+            allow_unanchored: false,
+        },
+    );
     assert_eq!(failure(&report), "chain_empty");
 
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("x.arbor-proof.json");
     std::fs::write(&path, b"{\"format\":\"arbor-proof\",\"version\":9}").unwrap();
     let mut report = audit_chain(&[path], &FakeCheck, &config);
-    finish_with_live(&mut report, None, false);
+    finish(
+        &mut report,
+        HeadEvidence::none(),
+        HeadPolicy {
+            quorum: config.quorum,
+            allow_unanchored: false,
+        },
+    );
     assert_eq!(failure(&report), "format");
 
     let mut report = audit_chain(&[PathBuf::from("/nonexistent.json")], &FakeCheck, &config);
-    finish_with_live(&mut report, None, false);
+    finish(
+        &mut report,
+        HeadEvidence::none(),
+        HeadPolicy {
+            quorum: config.quorum,
+            allow_unanchored: false,
+        },
+    );
     assert_eq!(failure(&report), "read");
 }
 
@@ -339,7 +369,14 @@ fn unsigned_anchor_does_not_count_unless_allowed() {
     let dir = tempfile::tempdir().unwrap();
     write_files(dir.path(), &chain.files);
     let mut allowed = audit_chain(&[dir.path().to_path_buf()], &FakeCheck, &config);
-    finish_with_live(&mut allowed, None, true);
+    finish(
+        &mut allowed,
+        HeadEvidence::none(),
+        HeadPolicy {
+            quorum: 0,
+            allow_unanchored: true,
+        },
+    );
     assert_eq!(allowed.verdict, "pass");
     assert!(allowed.head.as_ref().unwrap().anchored_by.is_empty());
     assert!(crate::audit::render(&allowed).contains("NOT anchored"));
@@ -349,10 +386,7 @@ fn unsigned_anchor_does_not_count_unless_allowed() {
 fn witness_quorum_is_required_and_reported() {
     let chain = chain(&[2]);
     let quorum = config(&chain.log, 1);
-    assert_eq!(
-        failure(&run_audit(&chain.files, &quorum)),
-        "anchor_witness_quorum"
-    );
+    assert_eq!(failure(&run_audit(&chain.files, &quorum)), "witness_quorum");
 
     let mut files = chain.files.clone();
     let Some(Anchor::Checkpoint { note, .. }) = &mut files[0].anchor else {
@@ -509,4 +543,63 @@ fn receipts_open_only_the_owners_entry_in_the_trusted_batch() {
     let mut outside = receipt.clone();
     outside.leaf_index = 1; // In batch 0, not this batch.
     assert_eq!(code(&outside, statement), "receipt_index_outside_batch");
+}
+
+#[test]
+fn witness_quorum_counts_distinct_witnesses_across_sources() {
+    use crate::witness::WitnessCheckpointReport;
+    let chain = chain(&[2]);
+    let config = config(&chain.log, 1);
+    let witness_report = |counted: bool, name: &str| WitnessCheckpointReport {
+        url: "http://w".into(),
+        size: Some(2),
+        cosigners: vec![CosignerReport {
+            name: name.into(),
+            key_id: "00000000".into(),
+            timestamp: 1,
+        }],
+        counted,
+        reason: (!counted).then(|| "behind".to_string()),
+    };
+    let run = |witnesses: Result<Vec<WitnessCheckpointReport>, CheckError>| {
+        let dir = tempfile::tempdir().unwrap();
+        write_files(dir.path(), &chain.files);
+        let mut report = audit_chain(&[dir.path().to_path_buf()], &FakeCheck, &config);
+        let evidence = HeadEvidence {
+            witnesses,
+            ..HeadEvidence::none()
+        };
+        finish(
+            &mut report,
+            evidence,
+            HeadPolicy {
+                quorum: 1,
+                allow_unanchored: false,
+            },
+        );
+        report
+    };
+    // A witness URL's checkpoint that contains the head meets the quorum.
+    let report = run(Ok(vec![witness_report(true, WITNESS)]));
+    assert_eq!(report.verdict, "pass", "{:?}", report.failure);
+    assert_eq!(
+        report.witness_quorum.as_ref().unwrap().witnesses,
+        vec![WITNESS]
+    );
+    assert!(report
+        .head
+        .as_ref()
+        .unwrap()
+        .anchored_by
+        .contains(&"witness"));
+    // One that is behind the head does not.
+    assert_eq!(
+        failure(&run(Ok(vec![witness_report(false, WITNESS)]))),
+        "witness_quorum"
+    );
+    // A witness that cosigned a fork fails the audit outright.
+    assert_eq!(
+        failure(&run(Err(CheckError::LogForked { size: 2 }))),
+        "log_forked"
+    );
 }

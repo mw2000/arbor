@@ -399,6 +399,7 @@ dependencies = [
  "arbor-log",
  "arbor-policy",
  "arbor-proof-file",
+ "arbor-server",
  "arbor-tiles",
  "arbor-trillian",
  "arbor-verify",
@@ -415,6 +416,7 @@ dependencies = [
  "tempfile",
  "thiserror",
  "tokio",
+ "tonic",
  "tracing",
  "tracing-subscriber",
 ]

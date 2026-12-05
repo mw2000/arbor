@@ -17,6 +17,7 @@ use crate::check::{
     check_anchor, check_key, check_link, check_statement, check_zk, AnchorReport, CheckError,
     CosignerReport, Expect, ProofCheck, TreeHead, TrustedStart,
 };
+use crate::witness::{AttestationReport, WitnessCheckpointReport};
 
 /// Most proof files one audit reads: about 1.3 billion leaves at 1,280 each.
 pub const AUDIT_FILES_MAX: usize = 1 << 20;
@@ -39,7 +40,18 @@ pub struct AuditReport {
     pub entries_total: u64,
     pub head: Option<HeadReport>,
     pub live_log: Option<LiveReport>,
+    /// What each `--witness-url` showed.
+    pub witnesses: Vec<WitnessCheckpointReport>,
+    /// Distinct trusted witnesses that vouched for a tree head containing the head.
+    pub witness_quorum: Option<QuorumReport>,
+    pub attestation: Option<AttestationReport>,
     pub failure: Option<FailureReport>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct QuorumReport {
+    pub required: usize,
+    pub witnesses: Vec<String>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -68,7 +80,8 @@ pub struct HeadReport {
     pub root: String,
     pub state: Option<String>,
     /// What ties the head to the log: `anchor` (a signed checkpoint in the
-    /// last proof file), `live_log`, or both. Empty when nothing does.
+    /// last proof file), `live_log`, `witness` (a witness's cosigned
+    /// checkpoint). Empty when nothing does.
     pub anchored_by: Vec<&'static str>,
 }
 
@@ -93,7 +106,10 @@ pub struct AuditConfig {
     pub start: TrustedStart,
     pub expect: Expect,
     /// Verifies checkpoint anchors; `None` leaves their signatures unchecked.
+    /// Its witness policy has quorum 0: cosigners are verified and reported
+    /// per note, and `quorum` is enforced once, at the head.
     pub checkpoint: Option<CheckpointVerifier>,
+    pub quorum: usize,
 }
 
 /// Proof file paths from arguments: files as given, directories expanded
@@ -172,6 +188,9 @@ pub fn audit_chain(
         entries_total: 0,
         head: None,
         live_log: None,
+        witnesses: Vec::new(),
+        witness_quorum: None,
+        attestation: None,
         failure: None,
     };
     let fail = |report: &mut AuditReport, file: Option<&Path>, error: CheckError| {
@@ -288,18 +307,50 @@ fn check_batch(
     Ok((batch, file))
 }
 
-/// Record the live log check, then require the head to be anchored unless
-/// the auditor explicitly allowed otherwise.
-pub fn finish_with_live(
-    report: &mut AuditReport,
-    live: Option<Result<LiveReport, CheckError>>,
-    allow_unanchored: bool,
-) {
+/// Evidence about the head gathered after the chain verified.
+pub struct HeadEvidence {
+    pub live: Option<Result<LiveReport, CheckError>>,
+    /// Hard failures from witness checkpoints (a fork) come in as `Err`.
+    pub witnesses: Result<Vec<WitnessCheckpointReport>, CheckError>,
+    pub attestation: Option<Result<AttestationReport, CheckError>>,
+}
+
+impl HeadEvidence {
+    /// Nothing beyond the proof files.
+    pub fn none() -> HeadEvidence {
+        HeadEvidence {
+            live: None,
+            witnesses: Ok(Vec::new()),
+            attestation: None,
+        }
+    }
+}
+
+/// What the auditor requires of the head.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct HeadPolicy {
+    pub quorum: usize,
+    pub allow_unanchored: bool,
+}
+
+fn record_failure(report: &mut AuditReport, error: CheckError) {
+    if report.failure.is_none() {
+        report.failure = Some(FailureReport {
+            file: None,
+            check: error.code(),
+            reason: error.to_string(),
+        });
+    }
+}
+
+/// Record the head evidence, then require the head to be anchored (unless
+/// allowed otherwise), the witness quorum, and the attestation if asked for.
+pub fn finish(report: &mut AuditReport, evidence: HeadEvidence, policy: HeadPolicy) {
     if report.failure.is_some() {
         report.verdict = "fail";
         return;
     }
-    match live {
+    match evidence.live {
         Some(Ok(live)) => {
             assert!(live.consistent);
             if let Some(head) = report.head.as_mut() {
@@ -307,20 +358,30 @@ pub fn finish_with_live(
             }
             report.live_log = Some(live);
         }
-        Some(Err(error)) => {
-            report.failure = Some(FailureReport {
-                file: None,
-                check: error.code(),
-                reason: error.to_string(),
-            });
+        Some(Err(error)) => record_failure(report, error),
+        None => {}
+    }
+    match evidence.witnesses {
+        Ok(witnesses) => {
+            if witnesses.iter().any(|w| w.counted) {
+                if let Some(head) = report.head.as_mut() {
+                    head.anchored_by.push("witness");
+                }
+            }
+            report.witnesses = witnesses;
         }
+        Err(error) => record_failure(report, error),
+    }
+    match evidence.attestation {
+        Some(Ok(attestation)) => report.attestation = Some(attestation),
+        Some(Err(error)) => record_failure(report, error),
         None => {}
     }
     let anchored = report
         .head
         .as_ref()
         .is_some_and(|h| !h.anchored_by.is_empty());
-    if report.failure.is_none() && !anchored && !allow_unanchored {
+    if report.failure.is_none() && !anchored && !policy.allow_unanchored {
         let error = CheckError::HeadUnanchored;
         report.failure = Some(FailureReport {
             file: report.batches.last().map(|b| b.file.clone()),
@@ -328,11 +389,57 @@ pub fn finish_with_live(
             reason: error.to_string(),
         });
     }
+    if report.failure.is_none() && policy.quorum > 0 {
+        let witnesses = head_witnesses(report);
+        let verified = witnesses.len();
+        report.witness_quorum = Some(QuorumReport {
+            required: policy.quorum,
+            witnesses,
+        });
+        if verified < policy.quorum {
+            record_failure(
+                report,
+                CheckError::WitnessQuorum {
+                    verified,
+                    quorum: policy.quorum,
+                },
+            );
+        }
+    }
     report.verdict = if report.failure.is_none() {
         "pass"
     } else {
         "fail"
     };
+}
+
+/// Distinct trusted witnesses that cosigned a tree head containing the head:
+/// the last batch's verified anchor, the live checkpoint, and every counted
+/// `--witness-url` checkpoint. Earlier anchors are smaller trees and do not count.
+fn head_witnesses(report: &AuditReport) -> Vec<String> {
+    let mut names: Vec<String> = Vec::new();
+    let anchor = report
+        .batches
+        .last()
+        .and_then(|b| b.anchor.as_ref())
+        .filter(|a| a.signature_verified);
+    let sources = anchor
+        .map(|a| a.cosigners.as_slice())
+        .into_iter()
+        .chain(report.live_log.as_ref().map(|l| l.cosigners.as_slice()))
+        .chain(
+            report
+                .witnesses
+                .iter()
+                .filter(|w| w.counted)
+                .map(|w| w.cosigners.as_slice()),
+        );
+    for cosigners in sources {
+        names.extend(cosigners.iter().map(|c| c.name.clone()));
+    }
+    names.sort();
+    names.dedup();
+    names
 }
 
 /// The human-readable report.
@@ -392,6 +499,44 @@ pub fn render(report: &AuditReport) -> String {
         line(format!(
             "               witnesses: {}",
             cosigner_list(&live.cosigners)
+        ));
+    }
+    for witness in &report.witnesses {
+        let size = witness.size.map_or("-".to_string(), |s| s.to_string());
+        let status = if witness.counted {
+            "contains the head".to_string()
+        } else {
+            format!("not counted: {}", witness.reason.as_deref().unwrap_or(""))
+        };
+        line(format!(
+            "Witness        {} at size {size}: {status}",
+            witness.url
+        ));
+        line(format!(
+            "               cosigners: {}",
+            cosigner_list(&witness.cosigners)
+        ));
+    }
+    if let Some(quorum) = &report.witness_quorum {
+        let names = if quorum.witnesses.is_empty() {
+            "none".to_string()
+        } else {
+            quorum.witnesses.join(", ")
+        };
+        line(format!(
+            "Witness quorum {} of {} required: {names}",
+            quorum.witnesses.len(),
+            quorum.required
+        ));
+    }
+    if let Some(attestation) = &report.attestation {
+        line(format!(
+            "Attestation    {} attests leaves {}..{} followed policy {} (t={})",
+            attestation.witness,
+            attestation.attested_since,
+            attestation.size,
+            short(&attestation.policy_id),
+            attestation.time
         ));
     }
     line(String::new());

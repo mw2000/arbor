@@ -181,8 +181,16 @@ pub enum CheckError {
     AnchorMalformed(String),
     #[error("the anchor's checkpoint does not verify: {0}")]
     AnchorSignature(String),
-    #[error("only {verified} of the required {quorum} witnesses cosigned the anchor checkpoint")]
-    AnchorWitnessQuorum { verified: usize, quorum: usize },
+    #[error("only {verified} of the required {quorum} trusted witnesses cosigned a tree head that contains the head")]
+    WitnessQuorum { verified: usize, quorum: usize },
+    #[error("no valid attestation covers the head: {0}")]
+    AttestationMissing(String),
+    #[error("the attestation does not parse or its signature does not verify: {0}")]
+    AttestationInvalid(String),
+    #[error("the attestation does not match the audited chain: {0}")]
+    AttestationMismatch(String),
+    #[error("the Arbor service could not be read: {0}")]
+    ServerUnavailable(String),
     #[error(
         "the anchor's tree head has {anchor_size} leaves, fewer than the batch's {batch_size}"
     )]
@@ -236,7 +244,11 @@ impl CheckError {
             ChainTooLong { .. } => "chain_too_long",
             AnchorMalformed(_) => "anchor_malformed",
             AnchorSignature(_) => "anchor_signature",
-            AnchorWitnessQuorum { .. } => "anchor_witness_quorum",
+            WitnessQuorum { .. } => "witness_quorum",
+            AttestationMissing(_) => "attestation_missing",
+            AttestationInvalid(_) => "attestation_invalid",
+            AttestationMismatch(_) => "attestation_mismatch",
+            ServerUnavailable(_) => "server_unavailable",
             AnchorTooSmall { .. } => "anchor_too_small",
             AnchorInconsistent => "anchor_inconsistent",
             HeadUnanchored => "head_unanchored",
@@ -253,18 +265,8 @@ impl CheckError {
 /// The cheap checks on one file: statement shape, policy, window. Run
 /// before the zero-knowledge proof, which is the slow one.
 pub fn check_statement(file: &ProofFile, expect: &Expect) -> Result<(), CheckError> {
+    check_statement_shape(&file.statement)?;
     let statement = &file.statement;
-    if statement.version != APPEND_STATEMENT_VERSION {
-        return Err(CheckError::StatementVersion {
-            found: statement.version,
-        });
-    }
-    if statement.tree_size_new < statement.tree_size_old {
-        return Err(CheckError::StatementShrinks {
-            old: statement.tree_size_old,
-            new: statement.tree_size_new,
-        });
-    }
     if statement.leaf_mode == LeafMode::Plain && !expect.allow_plain_leaves {
         return Err(CheckError::LeafModePlain);
     }
@@ -274,18 +276,7 @@ pub fn check_statement(file: &ProofFile, expect: &Expect) -> Result<(), CheckErr
         }
         return Err(CheckError::PolicyMissing);
     };
-    let bytes = file
-        .policy_bytes
-        .as_deref()
-        .ok_or(CheckError::PolicyBytesMissing)?;
-    Policy::decode(bytes).map_err(|e| CheckError::PolicyBytesInvalid(format!("{e:?}")))?;
-    let bytes_id = PolicyId::of_bytes(bytes).0;
-    if bytes_id != policy.policy_id {
-        return Err(CheckError::PolicyBytesMismatch {
-            bytes_id: hex(&bytes_id),
-            statement_id: hex(&policy.policy_id),
-        });
-    }
+    check_policy_bytes(file)?;
     if let Some(expected) = expect.policy_id {
         if expected != policy.policy_id {
             return Err(CheckError::PolicyUnexpected {
@@ -302,6 +293,40 @@ pub fn check_statement(file: &ProofFile, expect: &Expect) -> Result<(), CheckErr
         });
     }
     check_window(policy.window_not_before, policy.window_not_after, expect)
+}
+
+/// The policy bytes the file carries are the ones its statement proves.
+fn check_policy_bytes(file: &ProofFile) -> Result<(), CheckError> {
+    let policy = file.statement.policy.expect("caller checked");
+    let bytes = file
+        .policy_bytes
+        .as_deref()
+        .ok_or(CheckError::PolicyBytesMissing)?;
+    Policy::decode(bytes).map_err(|e| CheckError::PolicyBytesInvalid(format!("{e:?}")))?;
+    let bytes_id = PolicyId::of_bytes(bytes).0;
+    if bytes_id != policy.policy_id {
+        return Err(CheckError::PolicyBytesMismatch {
+            bytes_id: hex(&bytes_id),
+            statement_id: hex(&policy.policy_id),
+        });
+    }
+    Ok(())
+}
+
+/// Version and growth only: what every reader of a statement checks.
+pub fn check_statement_shape(statement: &AppendStatement) -> Result<(), CheckError> {
+    if statement.version != APPEND_STATEMENT_VERSION {
+        return Err(CheckError::StatementVersion {
+            found: statement.version,
+        });
+    }
+    if statement.tree_size_new < statement.tree_size_old {
+        return Err(CheckError::StatementShrinks {
+            old: statement.tree_size_old,
+            new: statement.tree_size_new,
+        });
+    }
+    Ok(())
 }
 
 fn check_window(not_before: u64, not_after: u64, expect: &Expect) -> Result<(), CheckError> {
@@ -475,7 +500,7 @@ fn checkpoint_head(
         .verify(note.as_bytes(), None)
         .map_err(|e| match e {
             CheckpointError::WitnessQuorum { verified, quorum } => {
-                CheckError::AnchorWitnessQuorum { verified, quorum }
+                CheckError::WitnessQuorum { verified, quorum }
             }
             other => CheckError::AnchorSignature(other.to_string()),
         })?;

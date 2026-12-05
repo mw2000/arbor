@@ -186,7 +186,7 @@ Read it from top to bottom:
   consistent, but you have not seen the log commit to it."
 - **Verdict**: `PASS`, or `FAIL` naming the file and a stable check code such
   as `root_old_untrusted`, `state_not_chained`, `zk_proof_invalid`, or
-  `anchor_witness_quorum`. `--report audit.json` writes the same report as
+  `witness_quorum`. `--report audit.json` writes the same report as
   JSON for scripts.
 
 The full guide to commands, trust options, and every failure code is in

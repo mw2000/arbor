@@ -120,9 +120,23 @@ Other options:
 - `--window-bounds MIN:MAX` bounds every batch window.
 - `--allow-plain-leaves` accepts batches whose log leaves are the entries
   themselves. Without it, they fail with `leaf_mode_plain`.
-- `--witness VKEY` (repeatable) and `--quorum N` require N trusted witnesses
-  to have cosigned every checkpoint the audit uses. Cosigners show up in the
-  report. Run `arbor-witness` (`bin/witness`) to add your own witness.
+- `--witness VKEY` (repeatable) and `--quorum N` require N distinct trusted
+  witnesses to have cosigned a tree head that contains the audited head. The
+  audit counts cosigners from three places: the last batch's anchor, the live
+  log's checkpoint (`--log`), and every `--witness-url`.
+- `--witness-url URL` (repeatable) fetches a witness's latest cosigned
+  checkpoint of the log from `GET URL/<sha256(origin) hex>/checkpoint` (the
+  `arbor-witness` monitoring endpoint, port 7380 in compose). The note must
+  carry the log's signature. It counts when it equals the head, or is larger
+  and consistent with it (checked through `--log`). A witness checkpoint that
+  is behind is reported but not counted; one that disagrees with the head is
+  a fork and fails the audit (`log_forked`).
+- `--require-attestation VKEY` (repeatable) requires an
+  `arbor-attestation/v1` note signed by one of these keys, fetched from a
+  `--witness-url` (`GET URL/<sha256(origin) hex>/attestation`). It must name
+  this log, the chain's policy and verifier key, cover every leaf from the
+  trusted start (`attested-since` ≤ start), and end at the head or a tree that
+  contains it. See [witness.md](witness.md).
 - `--log` checks the head against the live log, and is the only way to anchor
   a Trillian log, whose roots are unsigned. Without `--log`, `audit` fails
   unless the last batch's checkpoint anchor verified. Pass
@@ -191,7 +205,9 @@ branch on `failure.check`, a stable code:
 | `root_old_untrusted` | The batch does not start at the trusted start or where the previous batch ended. This covers a gap, a replay, or a made-up history. |
 | `state_not_chained` | The hidden policy state does not continue from the previous batch. |
 | `chain_empty`, `chain_too_long` | No proof files were found, or more than 1,048,576 were. |
-| `anchor_malformed`, `anchor_signature`, `anchor_witness_quorum` | The anchor's tree head does not parse, its signature does not verify, or too few witnesses cosigned it. |
+| `anchor_malformed`, `anchor_signature` | The anchor's tree head does not parse, or its signature does not verify. |
+| `witness_quorum` | Fewer than `--quorum` trusted witnesses cosigned a tree head containing the head. |
+| `attestation_missing`, `attestation_invalid`, `attestation_mismatch` | No attestation covers the head, its signature does not verify, or it is for another log, policy, verifier key, or range. |
 | `anchor_too_small`, `anchor_inconsistent` | The anchored tree head does not contain `root_new`. |
 | `head_unanchored` | Nothing ties the head to the log. |
 | `log_unavailable`, `log_rolled_back`, `log_forked` | The live log cannot be read, is smaller than the proven head, or disagrees with it. |
@@ -212,6 +228,20 @@ arbor receipt receipts/000000000001.arbor-receipt.json \
 3. The batch's proof verifies.
 4. `root_new` is anchored to the log: by a signed checkpoint, or the live log
    with `--log`.
+
+With an Arbor service (`bin/service`), the owner fetches the receipt and the
+batch's proof instead of holding files. The service never returns the entry,
+so the owner supplies it:
+
+```sh
+arbor receipt --server http://localhost:50051 --job "$JOB_ID" --index 0 \
+  --entry my-entry.hex --verifier-key arbor-verifier.key \
+  --log http://localhost:2025/ --log-key "$LOG_VKEY" --out my.arbor-receipt.json
+```
+
+The service stores no anchor, so pass `--log` to tie the root to the log.
+`server_unavailable` means the service could not be reached, or the batch is
+still being proven.
 
 The failure codes are `receipt_statement_mismatch`,
 `receipt_index_outside_batch`, and `receipt_inclusion_invalid`, plus the proof

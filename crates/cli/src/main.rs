@@ -18,10 +18,13 @@ extern crate jolt_inlines_sha2;
 
 mod audit;
 mod check;
+mod evidence;
 mod keys;
 mod log;
 mod policy;
 mod prove;
+mod server;
+mod witness;
 
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -30,10 +33,8 @@ use arbor_policy::Window;
 use arbor_proof_file::{hex, unhex, unhex_hash, ProofFile, ReceiptFile};
 use clap::{Parser, Subcommand};
 
-use crate::audit::{AuditConfig, AuditReport, LiveReport};
-use crate::check::{
-    CheckError, CosignerReport, Expect, JoltCheck, ProofCheck, TreeHead, TrustedStart,
-};
+use crate::audit::{AuditConfig, AuditReport};
+use crate::check::{CheckError, Expect, JoltCheck, ProofCheck, TreeHead, TrustedStart};
 use crate::keys::{format_public_key, EntrySigner, Scheme};
 use crate::log::LogArgs;
 
@@ -252,10 +253,27 @@ struct AuditArgs {
 
 #[derive(clap::Args)]
 struct ReceiptArgs {
-    receipt: PathBuf,
-    /// The proof file of the batch that appended the entry.
+    /// The receipt file (from `arbor prove --receipts`). Omit with --server.
+    receipt: Option<PathBuf>,
+    /// The proof file of the batch that appended the entry. Omit with --server.
     #[arg(long)]
-    proof: PathBuf,
+    proof: Option<PathBuf>,
+    /// Fetch the receipt and the batch's proof from an Arbor service instead
+    /// (gRPC, such as http://localhost:50051), with --job, --index, and --entry.
+    #[arg(long, value_name = "URL")]
+    server: Option<String>,
+    /// The job ID SubmitAppend returned for your entries.
+    #[arg(long)]
+    job: Option<String>,
+    /// Your entry's position in that job's request, from 0.
+    #[arg(long)]
+    index: Option<u32>,
+    /// Your entry: hex, or a file holding its bytes. The service never sends entries.
+    #[arg(long)]
+    entry: Option<String>,
+    /// With --server, also save the fetched receipt here.
+    #[arg(long)]
+    out: Option<PathBuf>,
     #[arg(long)]
     verifier_key: PathBuf,
     #[command(flatten)]
@@ -518,52 +536,6 @@ fn expect(accept: &Accept) -> Result<Expect, String> {
     })
 }
 
-/// Compare the head with the live log: same tree, or one that extends it.
-async fn live_check(args: &LogArgs, head: &TreeHead) -> Option<Result<LiveReport, CheckError>> {
-    args.log.as_ref()?;
-    Some(live_check_inner(args, head).await)
-}
-
-async fn live_check_inner(args: &LogArgs, head: &TreeHead) -> Result<LiveReport, CheckError> {
-    let log = log::open(args).await.map_err(CheckError::LogUnavailable)?;
-    let live = log.latest().await.map_err(CheckError::LogUnavailable)?;
-    let live_head = TreeHead {
-        size: live.tree_size,
-        root: live.root_hash,
-    };
-    let consistency = if live.tree_size >= head.size {
-        log.consistency(head.size, live.tree_size)
-            .await
-            .map_err(CheckError::LogUnavailable)?
-    } else {
-        Vec::new()
-    };
-    check::check_live(head, &live_head, &consistency)?;
-    Ok(LiveReport {
-        log: log.locator().to_string(),
-        size: live.tree_size,
-        root: hex(&live.root_hash),
-        cosigners: live
-            .cosigners
-            .iter()
-            .map(|c| CosignerReport {
-                name: c.name.clone(),
-                key_id: format!("{:08x}", c.key_id),
-                timestamp: c.timestamp_s,
-            })
-            .collect(),
-        consistent: true,
-    })
-}
-
-fn report_head(report: &AuditReport) -> Option<TreeHead> {
-    let head = report.head.as_ref()?;
-    Some(TreeHead {
-        size: head.size,
-        root: unhex_hash(&head.root).expect("report hex"),
-    })
-}
-
 fn print_report(report: &AuditReport, json: bool) {
     if json {
         println!(
@@ -581,14 +553,16 @@ async fn verify(args: &VerifyArgs) -> Result<bool, String> {
         start: trusted_start(&args.trust, &args.accept, &args.log)?,
         expect: expect(&args.accept)?,
         checkpoint: args.log.checkpoint_verifier()?,
+        quorum: args.log.quorum,
     };
     let mut report = audit::audit_chain(std::slice::from_ref(&args.proof), &checker, &config);
-    let live = match report_head(&report) {
-        Some(head) if report.failure.is_none() => live_check(&args.log, &head).await,
-        _ => None,
-    };
+    let evidence = evidence::gather(&args.log, &report, checker.key_id()).await;
     // One proof checks the statement; anchoring is reported, not required.
-    audit::finish_with_live(&mut report, live, true);
+    let policy = audit::HeadPolicy {
+        quorum: config.quorum,
+        allow_unanchored: true,
+    };
+    audit::finish(&mut report, evidence, policy);
     print_report(&report, args.json);
     Ok(report.verdict == "pass")
 }
@@ -599,13 +573,15 @@ async fn audit_command(args: &AuditArgs) -> Result<bool, String> {
         start: trusted_start(&args.trust, &args.accept, &args.log)?,
         expect: expect(&args.accept)?,
         checkpoint: args.log.checkpoint_verifier()?,
+        quorum: args.log.quorum,
     };
     let mut report = audit::audit_chain(&args.proofs, &checker, &config);
-    let live = match report_head(&report) {
-        Some(head) if report.failure.is_none() => live_check(&args.log, &head).await,
-        _ => None,
+    let evidence = evidence::gather(&args.log, &report, checker.key_id()).await;
+    let policy = audit::HeadPolicy {
+        quorum: config.quorum,
+        allow_unanchored: args.allow_unanchored,
     };
-    audit::finish_with_live(&mut report, live, args.allow_unanchored);
+    audit::finish(&mut report, evidence, policy);
     if let Some(path) = &args.report {
         let json = serde_json::to_string_pretty(&report).expect("serializable") + "\n";
         std::fs::write(path, json).map_err(|e| format!("{}: {e}", path.display()))?;
@@ -617,7 +593,12 @@ async fn audit_command(args: &AuditArgs) -> Result<bool, String> {
 async fn receipt(args: &ReceiptArgs) -> Result<bool, String> {
     let checker = load_checker(&args.verifier_key)?;
     let checkpoint = args.log.checkpoint_verifier()?;
-    let result = receipt_checks(args, &checker, checkpoint.as_ref()).await;
+    let result = match load_receipt(args, &checker).await {
+        Ok((receipt, proof)) => {
+            receipt_checks(args, &checker, checkpoint.as_ref(), receipt, proof).await
+        }
+        Err(error) => Err(error),
+    };
     let (passed, text, json) = match result {
         Ok(summary) => (true, summary.text, summary.json),
         Err(error) => (
@@ -642,20 +623,48 @@ struct ReceiptSummary {
     json: serde_json::Value,
 }
 
+/// The receipt and the batch's proof: from files, or from an Arbor service.
+async fn load_receipt(
+    args: &ReceiptArgs,
+    checker: &dyn ProofCheck,
+) -> Result<(ReceiptFile, ProofFile), CheckError> {
+    let Some(server) = &args.server else {
+        let (Some(receipt), Some(proof)) = (&args.receipt, &args.proof) else {
+            return Err(CheckError::Read(
+                "give a receipt file and --proof, or --server with --job, --index, and --entry"
+                    .into(),
+            ));
+        };
+        let receipt = ReceiptFile::from_json(&audit::read_bounded(receipt)?)?;
+        return Ok((receipt, audit::read_proof_file(proof)?));
+    };
+    let (Some(job), Some(index), Some(entry)) = (&args.job, args.index, &args.entry) else {
+        return Err(CheckError::Read(
+            "--server needs --job, --index, and --entry".into(),
+        ));
+    };
+    let entry = match unhex(entry) {
+        Some(bytes) if !Path::new(entry).is_file() => bytes,
+        _ => audit::read_bounded(Path::new(entry))?,
+    };
+    let (receipt, proof) =
+        server::fetch_receipt(server, job, index, entry, checker.key_id()).await?;
+    if let Some(out) = &args.out {
+        std::fs::write(out, receipt.to_json())
+            .map_err(|e| CheckError::Read(format!("{}: {e}", out.display())))?;
+    }
+    Ok((receipt, proof))
+}
+
 async fn receipt_checks(
     args: &ReceiptArgs,
     checker: &dyn ProofCheck,
     checkpoint: Option<&arbor_tiles::CheckpointVerifier>,
+    receipt: ReceiptFile,
+    proof: ProofFile,
 ) -> Result<ReceiptSummary, CheckError> {
-    let receipt = ReceiptFile::from_json(&audit::read_bounded(&args.receipt)?)?;
-    let proof: ProofFile = audit::read_proof_file(&args.proof)?;
-    // The owner checks their own entry; the batch's policy and leaf mode are the auditor's concern.
-    let expect = Expect {
-        allow_no_policy: true,
-        allow_plain_leaves: true,
-        ..Expect::default()
-    };
-    check::check_statement(&proof, &expect)?;
+    // The owner checks their own entry; the batch's policy is the auditor's concern.
+    check::check_statement_shape(&proof.statement)?;
     check::check_key(&proof, checker)?;
     check::check_receipt(&receipt, &proof.statement)?;
     let anchor = match &proof.anchor {
@@ -667,7 +676,15 @@ async fn receipt_checks(
         size: proof.statement.tree_size_new,
         root: proof.statement.root_new,
     };
-    let live = live_check(&args.log, &head).await.transpose()?;
+    let live = match &args.log.log {
+        Some(_) => {
+            let log = log::open(&args.log)
+                .await
+                .map_err(CheckError::LogUnavailable)?;
+            Some(evidence::live(&log, &head).await?)
+        }
+        None => None,
+    };
     let signed = anchor.as_ref().is_some_and(|a| a.signature_verified);
     if !signed && live.is_none() && !args.allow_unanchored {
         return Err(CheckError::HeadUnanchored);

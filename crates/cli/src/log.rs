@@ -37,9 +37,19 @@ pub struct LogArgs {
     /// A trusted witness's cosigner vkey (repeatable).
     #[arg(long = "witness", value_name = "VKEY")]
     pub witnesses: Vec<String>,
-    /// How many of the --witness keys must cosign every checkpoint.
+    /// How many distinct --witness keys must have cosigned a tree head that
+    /// contains the audited head (counted across the anchor, the live log, and
+    /// every --witness-url).
     #[arg(long, default_value_t = 0)]
     pub quorum: usize,
+    /// A witness's monitoring prefix (arbor-witness, such as http://localhost:7380/).
+    /// Its latest cosigned checkpoint of this log is fetched and counted (repeatable).
+    #[arg(long = "witness-url", value_name = "URL")]
+    pub witness_urls: Vec<String>,
+    /// Require an arbor-attestation/v1 note, signed by this key, from one of the
+    /// --witness-url witnesses, covering the audited chain (repeatable: any key).
+    #[arg(long = "require-attestation", value_name = "VKEY")]
+    pub attestation_keys: Vec<String>,
 }
 
 /// A value given inline or as the path of a file holding it.
@@ -56,8 +66,15 @@ impl LogArgs {
     /// The checkpoint verifier from `--log-key` and the witness policy, if a key was given.
     pub fn checkpoint_verifier(&self) -> Result<Option<CheckpointVerifier>, String> {
         let Some(vkey) = &self.log_key else {
-            if !self.witnesses.is_empty() || self.quorum > 0 {
-                return Err("--witness and --quorum need --log-key".into());
+            let witness_options = !self.witnesses.is_empty()
+                || self.quorum > 0
+                || !self.witness_urls.is_empty()
+                || !self.attestation_keys.is_empty();
+            if witness_options {
+                return Err(
+                    "--witness, --quorum, --witness-url, and --require-attestation need --log-key"
+                        .into(),
+                );
             }
             return Ok(None);
         };
@@ -69,7 +86,27 @@ impl LogArgs {
             let text = text_or_file(witness)?;
             witnesses.push(VerifierKey::parse_vkey(&text).map_err(|e| format!("--witness: {e}"))?);
         }
-        let policy = WitnessPolicy::new(witnesses, self.quorum).map_err(|e| e.to_string())?;
+        if self.quorum > witnesses.len() {
+            return Err(format!(
+                "--quorum {} is more than the {} --witness keys",
+                self.quorum,
+                witnesses.len()
+            ));
+        }
+        if self.witness_urls.len() > crate::witness::WITNESS_URLS_MAX {
+            return Err(format!(
+                "at most {} --witness-url",
+                crate::witness::WITNESS_URLS_MAX
+            ));
+        }
+        if !self.attestation_keys.is_empty() && self.witness_urls.is_empty() {
+            return Err(
+                "--require-attestation needs a --witness-url to fetch the attestation from".into(),
+            );
+        }
+        // Quorum 0 per note: cosigners on every note are verified and reported,
+        // and the quorum is enforced once, over a tree head containing the head.
+        let policy = WitnessPolicy::new(witnesses, 0).map_err(|e| e.to_string())?;
         let verifier = CheckpointVerifier::new(&origin, vec![key], policy)
             .map_err(|e| format!("log key and witnesses: {e}"))?;
         Ok(Some(verifier))
@@ -86,6 +123,20 @@ pub enum Log {
         writer: TesseraWriter,
         locator: String,
     },
+}
+
+impl LogArgs {
+    /// The trusted attestation keys from --require-attestation.
+    pub fn attestation_verifier_keys(&self) -> Result<Vec<VerifierKey>, String> {
+        let mut keys = Vec::with_capacity(self.attestation_keys.len());
+        for text in &self.attestation_keys {
+            keys.push(
+                VerifierKey::parse_vkey(&text_or_file(text)?)
+                    .map_err(|e| format!("--require-attestation: {e}"))?,
+            );
+        }
+        Ok(keys)
+    }
 }
 
 pub fn now_s() -> u64 {
