@@ -83,11 +83,14 @@ RUN apps/explorer/build-wasm.sh
 # This produces the RISC-V ELF that the server loads at startup via
 # --precompiled-elf, removing the need for the jolt CLI at runtime.
 #
-# The guest crate attributes (stack_size, heap_size) must match the
-# #[jolt::provable] annotation in crates/guest/src/lib.rs.
+# These flags must be exactly the ones jolt-sdk's compile_prove_append passes
+# (including --backtrace off), so the ELF is byte-identical to the one pinned in
+# arbor_verify::APPEND_GUEST_ELF_SHA256 and `arbor setup --guest-elf` accepts it.
+# stack_size and heap_size match #[jolt::provable] in crates/guest/src/lib.rs.
 RUN mkdir -p /app/guest-elf && \
     JOLT_FUNC_NAME=prove_append \
     jolt build -p arbor-guest \
+        --backtrace off \
         --stack-size 65536 \
         --heap-size 4194304 \
         -- --release \
@@ -95,6 +98,20 @@ RUN mkdir -p /app/guest-elf && \
            --features guest && \
     cp /tmp/jolt-guest/arbor-guest-prove_append/riscv64imac-unknown-none-elf/release/arbor-guest \
        /app/guest-elf/guest.elf
+
+# The disclosure guest, so `arbor setup --disclosure-elf /opt/arbor/guest-elf` and
+# `arbor disclose --guest-elf` work without the jolt CLI. Sizes match the
+# #[jolt::provable] annotation in crates/disclosure/src/lib.rs.
+RUN JOLT_FUNC_NAME=prove_disclosure \
+    jolt build -p arbor-disclosure \
+        --backtrace off \
+        --stack-size 65536 \
+        --heap-size 8388608 \
+        -- --release \
+           --target-dir /tmp/jolt-guest/arbor-disclosure-prove_disclosure \
+           --features guest && \
+    cp /tmp/jolt-guest/arbor-disclosure-prove_disclosure/riscv64imac-unknown-none-elf/release/arbor-disclosure \
+       /app/guest-elf/disclosure.elf
 
 
 # ---- Stage 2: runtime (minimal image) ------------------------------------

@@ -15,6 +15,18 @@ on:
       - "crates/tiles/**"
       - "crates/witness/**"
       - ".github/workflows/docker.yml"
+      # The bank demo (below) runs the CLI and both guests on every format.
+      - "crates/core/**"
+      - "crates/policy/**"
+      - "crates/chain/**"
+      - "crates/disclosure/**"
+      - "crates/verify/**"
+      - "crates/proof-file/**"
+      - "crates/cli/**"
+      - "scripts/demo.sh"
+  # Nightly too, so a change outside these paths cannot break the demo unseen.
+  schedule:
+    - cron: "17 4 * * *"
   workflow_dispatch:
 
 concurrency:
@@ -64,6 +76,12 @@ jobs:
             sleep 2
           done
           echo "no cosigned checkpoint"; exit 1
+      # The README's pitch, end to end with real proofs: signers, private batches, witnesses,
+      # an audit, receipts, disclosures, and every rejected attack. Fails on any drift.
+      - name: Build the arbor CLI
+        run: cargo build --release -p arbor-cli
+      - name: Run the bank demo
+        run: DEMO_PACE=0 scripts/demo.sh
       - name: Stack logs
         if: failure()
         run: docker compose -f etc/docker/docker-compose.examples.yml logs --tail 100
