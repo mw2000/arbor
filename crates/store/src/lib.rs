@@ -35,6 +35,10 @@ pub enum StoreError {
     #[error("job not found: {0}")]
     JobNotFound(String),
 
+    /// The storage device failed. A failed write may or may not have applied.
+    #[error("I/O error: {0}")]
+    Io(String),
+
     /// The write conflicts with stored state (a moved checkpoint, a duplicate ID, a full queue).
     #[error("conflict: {0}")]
     Conflict(String),

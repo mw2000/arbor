@@ -607,6 +607,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "arbor-sim"
+version = "0.1.0"
+dependencies = [
+ "arbor-chain",
+ "arbor-core",
+ "arbor-guest",
+ "arbor-log",
+ "arbor-policy",
+ "arbor-server",
+ "arbor-store",
+ "ed25519-dalek",
+ "jolt-inlines-sha2",
+]
+
+[[package]]
 name = "arbor-store"
 version = "0.1.0"
 dependencies = [

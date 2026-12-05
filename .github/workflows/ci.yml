@@ -77,6 +77,8 @@ jobs:
         run: sudo apt-get update -qq && sudo apt-get install -y -qq protobuf-compiler libprotobuf-dev
       - run: rustup toolchain install
       - uses: Swatinem/rust-cache@v2
-      # Runs once crates/sim lands; until then the job is a no-op.
-      - if: hashFiles('crates/sim/Cargo.toml') != ''
-        run: cargo run --release -p arbor-sim -- --seeds ${DST_SEEDS:-500}
+      - run: cargo build --release -p arbor-sim
+      # The first 500 seeds every run, then a fresh range per run so coverage keeps growing.
+      # A failure prints the seed; replay it with `cargo run -p arbor-sim -- --seed N`.
+      - run: ./target/release/arbor-sim --seeds 500
+      - run: ./target/release/arbor-sim --seeds 2000 --start $(( 1000000 + ${{ github.run_number }} * 2000 ))

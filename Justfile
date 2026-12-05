@@ -66,5 +66,5 @@ example name:
 # CI-style checks (run before pushing)
 # --------------------------------------------------------------------------
 
-# Run all CI checks: format, lint, check, test
-ci: fmt-check lint check test
+# Run all CI checks: format, lint, check, test, DST
+ci: fmt-check lint check test dst

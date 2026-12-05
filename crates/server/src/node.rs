@@ -41,7 +41,7 @@ use arbor_core::{
     EntriesNew, EntryReceipt, Hash, LeafMode, Nonce, PolicyWitness,
 };
 use arbor_log::{LogBackend, LogError, LogWriter, LEAF_BYTES_MAX, LEAVES_PER_FETCH_MAX};
-use arbor_policy::{check_batch, Policy, Salt, State, Window};
+use arbor_policy::{Checker, Policy, Salt, State, Window};
 use arbor_store::engine::SUBMISSION_LEAVES_MAX;
 use arbor_store::{
     Checkpoint, LeafMatch, PolicyCursor, ProofJob, ProofJobState, Store, StoreError, Submission,
@@ -458,12 +458,6 @@ impl<L: LogBackend, W: LogWriter, S: Store, P: Prover> Node<L, W, S, P> {
             return Ok(SyncOutcome::NoProgress);
         }
         let mut owners = self.leaf_owners(&leaves)?;
-        if self.config.policy.is_some() {
-            if let Some(incident) = self.check_admission_order(local_size, &owners)? {
-                self.halt(incident.clone());
-                return Ok(SyncOutcome::Halted(incident));
-            }
-        }
         let job_leaves = self.job_prefix(&leaves, &owners)?;
         leaves.truncate(job_leaves);
         owners.truncate(job_leaves);
@@ -499,6 +493,14 @@ impl<L: LogBackend, W: LogWriter, S: Store, P: Prover> Node<L, W, S, P> {
             }
         }
 
+        // Judge ownership and order only on leaves the signed root vouches for: a corrupted
+        // read must be a mismatch (transient), never an incident (which halts the log).
+        if self.config.policy.is_some() {
+            if let Some(incident) = self.check_admission_order(local_size, &owners)? {
+                self.halt(incident.clone());
+                return Ok(SyncOutcome::Halted(incident));
+            }
+        }
         let leaf_matches: Vec<LeafMatch> = owners
             .iter()
             .enumerate()
@@ -1045,25 +1047,19 @@ fn validate_submission(id: &str, entries: &[Vec<u8>], nonces: &[Nonce]) -> Resul
     Ok(())
 }
 
-/// Apply a whole submission to the policy state, or explain the first violation.
-/// TODO(policy): switch to `arbor_policy::Checker::apply` once it lands; verdicts are identical.
+/// Apply a whole submission to the policy state, or explain the first violation. Checking
+/// submissions one by one from the carried state gives the same verdicts and final state as
+/// proving them in one batch at any split (`arbor_policy::check_batch` documents this).
 fn policy_apply(
     config: &PolicyConfig,
-    state: State,
+    mut state: State,
     entries: &[CommittedEntry],
 ) -> Result<State, String> {
-    // Salts only shape the commitment, which admission does not need.
-    let salt = [0u8; 32];
-    match check_batch(
-        &config.policy_bytes,
-        state,
-        &salt,
-        &salt,
-        config.window,
-        entries,
-    ) {
-        Ok((_, state_after)) => Ok(state_after),
-        Err(rejection) => Err(format!("{rejection:?}")),
+    let mut checker =
+        Checker::new(&config.policy_bytes, config.window).expect("config checked at startup");
+    match checker.apply_all(&mut state, entries) {
+        Ok(()) => Ok(state),
+        Err((index, violation)) => Err(format!("entry {index}: {violation:?}")),
     }
 }
 

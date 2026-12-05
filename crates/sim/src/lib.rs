@@ -1,0 +1,909 @@
+//! Deterministic simulation testing (DST) for the Arbor engine.
+//!
+//! [`run`] drives the real [`arbor_server::node::Node`] for one seed: a seeded clock and PRNG,
+//! a simulated log that delays, drops, reorders, lies about, and forks its history
+//! ([`log::SimLog`]), a store that fails before or after writes ([`store::FaultyStore`]),
+//! process crashes and restarts, and a stub prover that runs the guest's exact computation
+//! natively. Invariants are checked after every step; a healing phase then turns faults off and
+//! checks that everything settles. Every choice comes from the seed, so a failing seed replays
+//! exactly: `cargo run -p arbor-sim -- --seed N`.
+
+pub mod log;
+pub mod prng;
+pub mod store;
+
+use std::collections::BTreeMap;
+use std::future::Future;
+use std::pin::pin;
+use std::sync::{Arc, Mutex};
+use std::task::{Context, Poll, Waker};
+
+use arbor_chain::{check_links, ChainHead, ChainRules, PolicyRequirement};
+use arbor_core::{AppendProof, AppendWitness, LeafMode};
+use arbor_log::LogError;
+use arbor_policy::rules::ledger::{encode_postings, Posting, Side};
+use arbor_policy::{
+    EntryBuilder, LedgerRule, Policy, SignerKey, SignerRule, State, TimeRule, Window,
+};
+use arbor_server::node::{
+    Incident, Node, NodeConfig, NodeError, PolicyConfig, ProveOutcome, Prover, SyncOutcome,
+    REQUEUE_INTERVAL_MS,
+};
+use arbor_store::{Checkpoint, MemoryStore, ProofJobState, Submission, SubmissionState};
+use ed25519_dalek::{Signer, SigningKey};
+
+use crate::log::{LogFaults, SimLog, View};
+use crate::prng::Prng;
+use crate::store::{FaultState, FaultyStore};
+
+/// Most leaves one write call carries: one submission.
+pub const LEAVES_PER_CALL_MAX: usize = arbor_store::engine::SUBMISSION_LEAVES_MAX;
+/// Bounds on chaos steps per seed.
+pub const STEPS_MIN: u64 = 200;
+pub const STEPS_MAX: u64 = 800;
+/// Most entries one simulated submission holds.
+const SUBMISSION_ENTRIES_MAX: u64 = 4;
+/// Most open submissions the workload keeps; it stops submitting above this.
+const OPEN_SUBMISSIONS_MAX: usize = 64;
+/// Healing rounds before a seed that has not settled fails.
+const HEAL_ROUNDS_MAX: u64 = 64;
+/// Most sync steps one healing round takes to catch up.
+const HEAL_SYNCS_MAX: u64 = 4096;
+/// Largest clock advance per step.
+const TICK_MS_MAX: u64 = 3000;
+
+const TAG_POSTINGS: u16 = 1;
+const ISSUER: u64 = 0;
+const ACCOUNTS: u64 = 4;
+const WINDOW: Window = Window {
+    not_before: 0,
+    not_after: 1 << 40,
+};
+
+type SimNode = Node<SimLog, SimLog, FaultyStore, StubProver>;
+
+/// A policed-log incident the scenario provokes on purpose.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Provoke {
+    /// Another writer appends to the policed log.
+    ForeignLeaf,
+    /// The log sequences one write call's leaves in reverse.
+    Reorder,
+}
+
+/// Everything the seed decides up front.
+#[derive(Clone, Debug)]
+pub struct Scenario {
+    pub policed: bool,
+    pub steps: u64,
+    pub proof_job_leaves_max: u64,
+    pub log_faults: LogFaults,
+    pub store_fault_per_mille: u32,
+    pub crash_per_mille: u32,
+    pub prover_fault_per_mille: u32,
+    /// Unpoliced logs: chance per step that another writer appends.
+    pub foreign_per_mille: u32,
+    pub provoke: Option<Provoke>,
+    /// Unpoliced logs: split the log's history once, and show syncs either side.
+    pub fork: bool,
+}
+
+impl Scenario {
+    pub fn generate(prng: &mut Prng) -> Self {
+        let policed = prng.chance(500);
+        // A fifth of seeds run without faults, so the happy path is swept too.
+        let calm = prng.chance(200);
+        let rate = |prng: &mut Prng, max: u64| if calm { 0 } else { prng.below(max + 1) as u32 };
+        let log_faults = LogFaults {
+            error: rate(prng, 100),
+            stale_root: rate(prng, 150),
+            forged_root: rate(prng, 50),
+            short_read: rate(prng, 200),
+            corrupt_leaf: rate(prng, 50),
+            corrupt_proof: rate(prng, 50),
+            drop_write: rate(prng, 150),
+            ack_lost: rate(prng, 150),
+        };
+        let provoke = match (policed && !calm, prng.below(10)) {
+            (true, 0) => Some(Provoke::ForeignLeaf),
+            (true, 1) => Some(Provoke::Reorder),
+            _ => None,
+        };
+        Scenario {
+            policed,
+            steps: prng.range(STEPS_MIN, STEPS_MAX),
+            proof_job_leaves_max: prng.range(1, 8),
+            log_faults,
+            store_fault_per_mille: rate(prng, 50),
+            crash_per_mille: rate(prng, 30),
+            // A failed proof is terminal, which a policed log treats as a gap; only unpoliced
+            // seeds inject prover failures.
+            prover_fault_per_mille: if policed { 0 } else { rate(prng, 100) },
+            foreign_per_mille: if policed { 0 } else { rate(prng, 100) },
+            provoke,
+            fork: !policed && !calm && prng.chance(150),
+        }
+    }
+}
+
+/// Counts reported per seed.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Summary {
+    pub seed: u64,
+    pub policed: bool,
+    pub steps: u64,
+    pub submitted: u64,
+    pub rejected: u64,
+    pub crashes: u64,
+    pub store_faults: u64,
+    pub log_faults: u64,
+    pub mismatches: u64,
+    pub incident: Option<&'static str>,
+    pub tree_size: u64,
+    pub proofs: u64,
+}
+
+impl std::fmt::Display for Summary {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "seed {} {}: {} steps, {} submitted, {} rejected, {} crashes, {} store faults, \
+             {} log faults, {} mismatches detected, incident {:?}, tree {}, {} proofs",
+            self.seed,
+            if self.policed { "policed" } else { "open" },
+            self.steps,
+            self.submitted,
+            self.rejected,
+            self.crashes,
+            self.store_faults,
+            self.log_faults,
+            self.mismatches,
+            self.incident,
+            self.tree_size,
+            self.proofs,
+        )
+    }
+}
+
+/// Runs the guest's computation natively, failing on demand.
+#[derive(Clone)]
+pub struct StubProver {
+    faults: Arc<Mutex<(Prng, u32)>>,
+}
+
+impl Prover for StubProver {
+    fn prove(&self, witness: &AppendWitness) -> Result<AppendProof, String> {
+        {
+            let mut faults = self.faults.lock().expect("prover lock");
+            let rate = faults.1;
+            if faults.0.chance(rate) {
+                return Err("injected prover failure".into());
+            }
+        }
+        let statement = guest::append_checked(witness).map_err(|e| format!("{e:?}"))?;
+        Ok(AppendProof::new(statement, vec![0xAB]))
+    }
+}
+
+/// Poll a future that never waits: every simulated component answers immediately.
+fn ready<F: Future>(future: F) -> F::Output {
+    let mut future = pin!(future);
+    match future
+        .as_mut()
+        .poll(&mut Context::from_waker(Waker::noop()))
+    {
+        Poll::Ready(output) => output,
+        Poll::Pending => panic!("a simulated call must not wait"),
+    }
+}
+
+/// What the simulator knows the client was told about a submission.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Told {
+    /// `submit` returned Ok: the submission must exist from now on.
+    Accepted,
+    /// `submit` failed in the store: it may or may not exist.
+    Unknown,
+}
+
+/// The policed workload: signed ledger transfers.
+struct Ledger {
+    key: SigningKey,
+    policy: Policy,
+    timestamp: u64,
+}
+
+impl Ledger {
+    fn new(prng: &mut Prng) -> Self {
+        let key = SigningKey::from_bytes(&prng.bytes32());
+        let policy = Policy {
+            signer: Some(SignerRule::new(vec![SignerKey::Ed25519(
+                key.verifying_key().to_bytes(),
+            )])),
+            schema: None,
+            time: Some(TimeRule { strict: true }),
+            ledger: Some(LedgerRule {
+                postings_tag: TAG_POSTINGS,
+                issuers: vec![ISSUER],
+            }),
+            manifest: None,
+        };
+        Ledger {
+            key,
+            policy,
+            timestamp: 1,
+        }
+    }
+
+    /// A transfer that may overdraw or reuse a timestamp, so admission rejects some.
+    fn transfer(&mut self, prng: &mut Prng) -> Vec<u8> {
+        let from = prng.below(ACCOUNTS);
+        let to = (from + prng.range(1, ACCOUNTS - 1)) % ACCOUNTS;
+        let amount = prng.range(1, 30);
+        let timestamp = if prng.chance(50) {
+            self.timestamp.saturating_sub(prng.below(3))
+        } else {
+            self.timestamp += 1;
+            self.timestamp
+        };
+        let posting = |account, side| Posting {
+            account,
+            side,
+            amount,
+        };
+        EntryBuilder::new(timestamp)
+            .field(
+                TAG_POSTINGS,
+                encode_postings(&[posting(from, Side::Debit), posting(to, Side::Credit)]),
+            )
+            .build(&self.key.verifying_key().to_bytes(), |m| {
+                self.key.sign(m).to_bytes()
+            })
+    }
+}
+
+struct Sim {
+    seed: u64,
+    scenario: Scenario,
+    prng: Prng,
+    clock_ms: u64,
+    config: NodeConfig,
+    log: SimLog,
+    store: FaultyStore,
+    prover: StubProver,
+    node: SimNode,
+    ledger: Option<Ledger>,
+    // What the simulator observed, checked against the store every step.
+    told: BTreeMap<String, Told>,
+    first_leaves: BTreeMap<String, Vec<Vec<u8>>>,
+    log_indexes: BTreeMap<(String, usize), u64>,
+    terminal: BTreeMap<String, SubmissionState>,
+    proofs: BTreeMap<u64, AppendProof>,
+    checkpoint_size: u64,
+    /// The history the node committed to past a fork, once it has.
+    adopted: Option<View>,
+    /// The incident the scenario provoked, with the first log index it applies to.
+    provoked_at: Option<u64>,
+    summary: Summary,
+}
+
+/// Run one seed. Panics, with the seed in the message, on any invariant violation.
+pub fn run(seed: u64) -> Summary {
+    let mut sim = Sim::new(seed);
+    for _ in 0..sim.scenario.steps {
+        sim.step();
+        sim.check();
+    }
+    sim.heal();
+    sim.summary.steps = sim.scenario.steps;
+    sim.summary.tree_size = sim.checkpoint().tree_size;
+    sim.summary.proofs = sim.proofs.len() as u64;
+    sim.summary.log_faults = sim.log.state().stats.faults;
+    sim.summary
+}
+
+impl Sim {
+    fn new(seed: u64) -> Self {
+        let mut prng = Prng::new(seed);
+        let scenario = Scenario::generate(&mut prng);
+        let ledger = scenario.policed.then(|| Ledger::new(&mut prng));
+        let config = NodeConfig {
+            proof_job_leaves_max: scenario.proof_job_leaves_max,
+            policy: ledger.as_ref().map(|ledger| PolicyConfig {
+                policy_bytes: ledger.policy.encode(),
+                window: WINDOW,
+            }),
+            ..NodeConfig::default()
+        };
+        let log = SimLog::new(prng.fork(1));
+        log.state().faults = scenario.log_faults;
+        let store = FaultyStore {
+            inner: Arc::new(MemoryStore::new()),
+            faults: Arc::new(Mutex::new(FaultState {
+                prng: prng.fork(2),
+                rate_per_mille: scenario.store_fault_per_mille,
+                fired: Vec::new(),
+            })),
+        };
+        let prover = StubProver {
+            faults: Arc::new(Mutex::new((prng.fork(3), scenario.prover_fault_per_mille))),
+        };
+        let node = Node::new(
+            log.clone(),
+            log.clone(),
+            store.clone(),
+            prover.clone(),
+            config.clone(),
+        );
+        Sim {
+            seed,
+            summary: Summary {
+                seed,
+                policed: scenario.policed,
+                ..Summary::default()
+            },
+            scenario,
+            prng,
+            clock_ms: 0,
+            config,
+            log,
+            store,
+            prover,
+            node,
+            ledger,
+            told: BTreeMap::new(),
+            first_leaves: BTreeMap::new(),
+            log_indexes: BTreeMap::new(),
+            terminal: BTreeMap::new(),
+            proofs: BTreeMap::new(),
+            checkpoint_size: 0,
+            adopted: None,
+            provoked_at: None,
+        }
+    }
+
+    fn fail(&self, message: impl std::fmt::Display) -> ! {
+        panic!("seed {}: {message}", self.seed);
+    }
+
+    /// The durable checkpoint, read past the fault injector.
+    fn checkpoint(&self) -> Checkpoint {
+        use arbor_store::Store;
+        self.store
+            .inner
+            .checkpoint()
+            .expect("memory store reads")
+            .unwrap_or_else(Checkpoint::empty)
+    }
+
+    fn restart(&mut self) {
+        self.summary.crashes += 1;
+        self.node = Node::new(
+            self.log.clone(),
+            self.log.clone(),
+            self.store.clone(),
+            self.prover.clone(),
+            self.config.clone(),
+        );
+    }
+
+    fn step(&mut self) {
+        self.clock_ms += self.prng.below(TICK_MS_MAX + 1);
+        match self.prng.below(100) {
+            0..=17 => self.submit(),
+            18..=42 => self.sync(),
+            43..=57 => self.prove(),
+            58..=64 => self.settle(),
+            65..=79 => self.requeue(),
+            80..=96 => {
+                let reverse = self.scenario.provoke == Some(Provoke::Reorder)
+                    && self.provoked_at.is_none()
+                    && self.prng.chance(200);
+                if let Some(first) = self.log.state().integrate_one(reverse) {
+                    self.provoked_at = Some(first);
+                }
+            }
+            _ => self.disturb(),
+        }
+        let fired: Vec<_> = std::mem::take(&mut self.store.faults.lock().expect("faults").fired);
+        self.summary.store_faults += fired.len() as u64;
+        // A storage fault is often a crash at that exact point.
+        let crash_now = !fired.is_empty() && self.prng.chance(500);
+        if crash_now || self.prng.chance(self.scenario.crash_per_mille) {
+            self.restart();
+        }
+    }
+
+    /// Foreign writers and forks.
+    fn disturb(&mut self) {
+        let leaf = self.prng.bytes32().to_vec();
+        if self.scenario.provoke == Some(Provoke::ForeignLeaf) && self.provoked_at.is_none() {
+            if self.prng.chance(100) {
+                let mut log = self.log.state();
+                self.provoked_at = Some(log.honest.size());
+                log.append_foreign(leaf);
+            }
+            return;
+        }
+        if self.scenario.fork && self.log.state().fork.is_none() && self.prng.chance(100) {
+            let count = self.prng.range(1, 6);
+            let fork_leaves = (0..count).map(|i| {
+                let mut leaf = leaf.clone();
+                leaf[0] = leaf[0].wrapping_add(1 + i as u8);
+                leaf
+            });
+            self.log.state().fork(fork_leaves.collect(), leaf);
+            return;
+        }
+        if self
+            .prng
+            .chance(self.scenario.foreign_per_mille.saturating_mul(10).min(1000))
+        {
+            self.log.state().append_foreign(leaf);
+        }
+    }
+
+    fn submit(&mut self) {
+        let open = self
+            .told
+            .keys()
+            .filter(|id| !self.terminal.contains_key(*id))
+            .count();
+        if open >= OPEN_SUBMISSIONS_MAX {
+            return;
+        }
+        // Sometimes reuse an accepted ID: the store must refuse it and keep the original.
+        let accepted: Vec<String> = self
+            .told
+            .iter()
+            .filter(|(_, told)| **told == Told::Accepted)
+            .map(|(id, _)| id.clone())
+            .collect();
+        let duplicate = !accepted.is_empty() && self.prng.chance(30);
+        let id = if duplicate {
+            accepted[self.prng.below(accepted.len() as u64) as usize].clone()
+        } else {
+            format!("job-{}", self.told.len())
+        };
+        let count = self.prng.range(1, SUBMISSION_ENTRIES_MAX);
+        let mut entries = Vec::with_capacity(count as usize);
+        let mut nonces = Vec::with_capacity(count as usize);
+        for _ in 0..count {
+            let entry = match &mut self.ledger {
+                Some(ledger) => ledger.transfer(&mut self.prng),
+                None => {
+                    let len = self.prng.range(1, 48);
+                    (0..len).map(|_| self.prng.below(256) as u8).collect()
+                }
+            };
+            let nonce = self.prng.bytes32();
+            let mut log = self.log.state();
+            log.forbidden.insert(entry.clone());
+            log.forbidden.insert(nonce.to_vec());
+            entries.push(entry);
+            nonces.push(nonce);
+        }
+        let result = ready(self.node.submit(&id, entries, nonces, self.clock_ms));
+        if duplicate {
+            if result.is_ok() {
+                self.fail(format!("duplicate ID {id} was accepted"));
+            }
+            return;
+        }
+        match result {
+            Ok(()) => {
+                self.summary.submitted += 1;
+                self.told.insert(id, Told::Accepted);
+            }
+            Err(NodeError::PolicyRejected(_)) => {
+                self.summary.rejected += 1;
+                // Rejected whole and never stored; the ID is not reused.
+                self.told.insert(id.clone(), Told::Unknown);
+                self.terminal.insert(
+                    id,
+                    SubmissionState::Failed {
+                        error: "rejected".into(),
+                    },
+                );
+            }
+            Err(NodeError::Store(_)) | Err(NodeError::Halted(_)) => {
+                self.told.insert(id, Told::Unknown);
+            }
+            Err(error) => self.fail(format!("submit failed unexpectedly: {error}")),
+        }
+    }
+
+    fn sync(&mut self) {
+        let view = {
+            let mut log = self.log.state();
+            log.view = if log.fork.is_some() && self.prng.chance(300) {
+                View::Fork
+            } else {
+                View::Honest
+            };
+            log.view
+        };
+        let faults_before = self.log.state().stats.faults;
+        let result = ready(self.node.sync_step(self.prng.bytes32()));
+        let lied = self.log.state().stats.faults > faults_before;
+        let last_root_honest = self.log.state().last_root_honest;
+        self.log.state().view = View::Honest;
+        let outcome = match result {
+            Ok(outcome) => outcome,
+            Err(NodeError::Log(_)) | Err(NodeError::Store(_)) => return,
+            Err(error) => self.fail(format!("sync failed unexpectedly: {error}")),
+        };
+        match outcome {
+            SyncOutcome::UpToDate { .. } if !last_root_honest => {
+                self.fail("a forged root was accepted as up to date")
+            }
+            SyncOutcome::Mismatch(mismatch) => {
+                let crossed = self.adopted.is_some_and(|adopted| adopted != view);
+                if !lied && !crossed {
+                    self.fail(format!("false mismatch from an honest log: {mismatch:?}"));
+                }
+                self.summary.mismatches += 1;
+            }
+            SyncOutcome::Halted(incident) => {
+                self.summary.incident = Some(incident.kind());
+                self.check_incident(&incident, lied);
+            }
+            _ => {}
+        }
+    }
+
+    /// A halt must be the incident the scenario provoked, at the index it provoked it.
+    fn check_incident(&self, incident: &Incident, lied: bool) {
+        let expected = match (self.scenario.provoke, self.provoked_at) {
+            (Some(Provoke::ForeignLeaf), Some(at)) => Incident::ForeignLeaf { log_index: at },
+            (Some(Provoke::Reorder), Some(at)) => Incident::OutOfOrder { log_index: at },
+            _ => {
+                let cause = if lied {
+                    "after a transient log fault"
+                } else {
+                    "with nothing provoked"
+                };
+                self.fail(format!("policed log halted {cause}: {incident:?}"))
+            }
+        };
+        if *incident != expected {
+            self.fail(format!("halted with {incident:?}, expected {expected:?}"));
+        }
+    }
+
+    fn prove(&mut self) {
+        match self.node.prove_step() {
+            Ok(ProveOutcome::Failed { job_id, error }) => {
+                if self.scenario.prover_fault_per_mille == 0 {
+                    self.fail(format!(
+                        "job {job_id} failed with a reliable prover: {error}"
+                    ));
+                }
+            }
+            Ok(_) | Err(NodeError::Store(_)) => {}
+            Err(error) => self.fail(format!("prove failed unexpectedly: {error}")),
+        }
+    }
+
+    fn settle(&mut self) {
+        match self.node.settle_step(self.clock_ms) {
+            Ok(_) | Err(NodeError::Store(_)) => {}
+            Err(error) => self.fail(format!("settle failed unexpectedly: {error}")),
+        }
+    }
+
+    fn requeue(&mut self) {
+        match ready(self.node.requeue_step(self.clock_ms)) {
+            Ok(_) | Err(NodeError::Store(_)) | Err(NodeError::Log(LogError::Unavailable(_))) => {}
+            Err(error) => self.fail(format!("requeue failed unexpectedly: {error}")),
+        }
+    }
+
+    /// Every invariant, against the durable store and the log's true history.
+    fn check(&mut self) {
+        self.check_checkpoint();
+        self.check_jobs();
+        self.check_submissions();
+    }
+
+    /// The checkpoint only grows, and always equals a prefix of one history the log served:
+    /// the node never commits a lie, and never crosses from one side of a fork to the other.
+    fn check_checkpoint(&mut self) {
+        let checkpoint = self.checkpoint();
+        let size = checkpoint.tree_size;
+        if size < self.checkpoint_size {
+            self.fail(format!(
+                "checkpoint shrank from {} to {size}",
+                self.checkpoint_size
+            ));
+        }
+        self.checkpoint_size = size;
+        let log = self.log.state();
+        let on = |branch: &log::Branch| {
+            size <= branch.size() && branch.roots[size as usize] == checkpoint.root
+        };
+        let honest = on(&log.honest);
+        let fork = log.fork.as_ref().is_some_and(on);
+        let past_fork = log.fork.is_some() && size > log.fork_at;
+        drop(log);
+        if !honest && !fork {
+            self.fail(format!("checkpoint at {size} is on no history the log has"));
+        }
+        if past_fork {
+            let side = if honest { View::Honest } else { View::Fork };
+            if self.adopted.is_some_and(|adopted| adopted != side) {
+                self.fail("checkpoint crossed a fork");
+            }
+            self.adopted = Some(side);
+        }
+    }
+
+    /// Proof jobs tile `0..checkpoint` with no gap or overlap; a terminal job stays terminal;
+    /// a stored proof never changes or disappears, across any crash.
+    fn check_jobs(&mut self) {
+        let jobs = self.store.inner.proof_jobs();
+        let mut size = 0;
+        for (index, job) in jobs.iter().enumerate() {
+            if job.id != index as u64 || job.size_old != size || job.size_new <= job.size_old {
+                self.fail(format!("proof jobs do not tile the log at job {index}"));
+            }
+            size = job.size_new;
+            let recorded = self.proofs.get(&job.id);
+            match job.state {
+                ProofJobState::Completed => {
+                    use arbor_store::Store;
+                    let proof = self
+                        .store
+                        .inner
+                        .proof(job.size_old, job.size_new)
+                        .expect("memory store reads")
+                        .unwrap_or_else(|| self.fail(format!("job {} lost its proof", job.id)));
+                    let statement = &proof.statement;
+                    if statement.root_old != job.root_old || statement.root_new != job.root_new {
+                        self.fail(format!("job {} stored a proof of another range", job.id));
+                    }
+                    if recorded.is_some_and(|recorded| *recorded != proof) {
+                        self.fail(format!("job {}'s proof changed", job.id));
+                    }
+                    self.proofs.insert(job.id, proof);
+                }
+                _ if recorded.is_some() => {
+                    self.fail(format!("job {} left the completed state", job.id))
+                }
+                _ => {}
+            }
+        }
+        if size != self.checkpoint_size {
+            self.fail(format!(
+                "proof jobs end at {size}, checkpoint at {}",
+                self.checkpoint_size
+            ));
+        }
+    }
+
+    /// Accepted submissions are never lost; matched log indexes and terminal states never
+    /// change; every match points at the submission's own leaf in the log.
+    fn check_submissions(&mut self) {
+        let submissions = self.store.inner.submissions();
+        let stored: BTreeMap<&str, &Submission> =
+            submissions.iter().map(|s| (s.id.as_str(), s)).collect();
+        if stored.len() != submissions.len() {
+            self.fail("two stored submissions share an ID");
+        }
+        for (id, told) in &self.told {
+            if *told == Told::Accepted && !stored.contains_key(id.as_str()) {
+                self.fail(format!("accepted submission {id} was lost"));
+            }
+        }
+        let log = self.log.state();
+        let adopted_fork = self.adopted == Some(View::Fork);
+        let history = if adopted_fork {
+            log.fork.as_ref().expect("adopted fork exists")
+        } else {
+            &log.honest
+        };
+        let mut failures = Vec::new();
+        for submission in &submissions {
+            if !self.told.contains_key(&submission.id) {
+                failures.push(format!("store holds unknown submission {}", submission.id));
+            }
+            let first = self
+                .first_leaves
+                .entry(submission.id.clone())
+                .or_insert_with(|| submission.leaves.clone());
+            if *first != submission.leaves {
+                failures.push(format!("submission {} changed its leaves", submission.id));
+            }
+            for (ordinal, log_index) in submission.log_indexes.iter().enumerate() {
+                let key = (submission.id.clone(), ordinal);
+                match (log_index, self.log_indexes.get(&key)) {
+                    (Some(index), _)
+                        if history.leaves.get(*index as usize)
+                            != Some(&submission.leaves[ordinal]) =>
+                    {
+                        failures.push(format!(
+                            "{}#{ordinal} matched the wrong leaf",
+                            submission.id
+                        ))
+                    }
+                    (Some(index), Some(known)) if index != known => {
+                        failures.push(format!("{}#{ordinal} moved", submission.id))
+                    }
+                    (None, Some(_)) => {
+                        failures.push(format!("{}#{ordinal} unmatched", submission.id))
+                    }
+                    (Some(index), None) => {
+                        self.log_indexes.insert(key, *index);
+                    }
+                    _ => {}
+                }
+            }
+            if submission.state.is_terminal() {
+                match self.terminal.get(&submission.id) {
+                    Some(known) if *known != submission.state => {
+                        failures.push(format!("submission {} changed its outcome", submission.id))
+                    }
+                    Some(_) => {}
+                    None => {
+                        if self.scenario.policed
+                            && matches!(submission.state, SubmissionState::Failed { .. })
+                        {
+                            failures.push(format!(
+                                "admitted submission {} failed: {:?}",
+                                submission.id, submission.state
+                            ));
+                        }
+                        self.terminal
+                            .insert(submission.id.clone(), submission.state.clone());
+                    }
+                }
+            } else if self.terminal.contains_key(&submission.id) {
+                failures.push(format!("submission {} reopened", submission.id));
+            }
+        }
+        drop(log);
+        if let Some(failure) = failures.first() {
+            self.fail(failure);
+        }
+    }
+
+    /// Turn every fault off and run the node until it settles, then check liveness.
+    fn heal(&mut self) {
+        self.log.state().faults = LogFaults::default();
+        self.store.faults.lock().expect("faults").rate_per_mille = 0;
+        self.prover.faults.lock().expect("prover").1 = 0;
+        self.restart();
+        for _ in 0..HEAL_ROUNDS_MAX {
+            self.clock_ms += REQUEUE_INTERVAL_MS;
+            for _ in 0..OPEN_SUBMISSIONS_MAX * 2 {
+                let sent = ready(self.node.requeue_step(self.clock_ms))
+                    .unwrap_or_else(|e| self.fail(format!("healed requeue: {e}")));
+                self.log.state().integrate_all();
+                if !self.sync_to_date() {
+                    break;
+                }
+                if sent == 0 {
+                    break;
+                }
+            }
+            loop {
+                match self.node.prove_step() {
+                    Ok(ProveOutcome::Idle) => break,
+                    Ok(ProveOutcome::Completed { .. }) => {}
+                    other => self.fail(format!("healed prove: {other:?}")),
+                }
+            }
+            self.node
+                .settle_step(self.clock_ms)
+                .unwrap_or_else(|e| self.fail(format!("healed settle: {e}")));
+            self.check();
+            if self.settled() {
+                break;
+            }
+        }
+        self.check_settled();
+    }
+
+    /// Sync until up to date; false when the node cannot progress (halted or forked).
+    fn sync_to_date(&mut self) -> bool {
+        for _ in 0..HEAL_SYNCS_MAX {
+            let outcome = ready(self.node.sync_step(self.prng.bytes32()))
+                .unwrap_or_else(|e| self.fail(format!("healed sync: {e}")));
+            match outcome {
+                SyncOutcome::Advanced { .. } => {}
+                SyncOutcome::UpToDate { .. } => return true,
+                SyncOutcome::Halted(incident) => {
+                    self.summary.incident = Some(incident.kind());
+                    self.check_incident(&incident, false);
+                    return false;
+                }
+                SyncOutcome::Mismatch(_) if self.adopted == Some(View::Fork) => return false,
+                other => self.fail(format!("healed sync: {other:?}")),
+            }
+        }
+        self.fail("sync did not catch up")
+    }
+
+    fn stuck(&self) -> bool {
+        self.node.incident().is_some() || self.adopted == Some(View::Fork)
+    }
+
+    fn settled(&self) -> bool {
+        if self.stuck() {
+            return true;
+        }
+        let log = self.log.state();
+        log.queue.is_empty()
+            && self.checkpoint_size == log.honest.size()
+            && self
+                .store
+                .inner
+                .submissions()
+                .iter()
+                .all(|s| s.state.is_terminal())
+            && self
+                .store
+                .inner
+                .proof_jobs()
+                .iter()
+                .all(|job| job.state != ProofJobState::Pending)
+    }
+
+    fn check_settled(&mut self) {
+        if let (Some(_), Some(_)) = (self.scenario.provoke, self.provoked_at) {
+            if self.node.incident().is_none() {
+                self.fail("a provoked incident went undetected");
+            }
+            return;
+        }
+        if self.adopted == Some(View::Fork) {
+            // The node committed to the fork; the honest log contradicts it from now on.
+            return;
+        }
+        if !self.settled() {
+            self.fail("did not settle after healing");
+        }
+        if !self.scenario.policed {
+            return;
+        }
+        for submission in self.store.inner.submissions() {
+            if !matches!(submission.state, SubmissionState::Completed { .. }) {
+                self.fail(format!(
+                    "admitted {} ended {:?}",
+                    submission.id, submission.state
+                ));
+            }
+        }
+        // Speculative state equals the proven state once everything is settled.
+        let checkpoint = self.checkpoint();
+        let proven = match &checkpoint.policy {
+            Some(cursor) => State::decode(&cursor.state).expect("stored state decodes"),
+            None => State::default(),
+        };
+        let speculative = self
+            .node
+            .speculative_state()
+            .unwrap_or_else(|e| self.fail(format!("speculative state: {e}")));
+        if speculative != Some(proven) {
+            self.fail("speculative state differs from the proven state");
+        }
+        // An auditor accepts the whole proof chain.
+        if self.proofs.is_empty() {
+            return;
+        }
+        let ledger = self.ledger.as_ref().expect("policed");
+        let rules = ChainRules {
+            leaf_mode: LeafMode::Committed,
+            policy: Some(PolicyRequirement {
+                policy_id: ledger.policy.id(),
+                window: WINDOW,
+            }),
+        };
+        let statements: Vec<_> = self.proofs.values().map(|p| p.statement).collect();
+        let head = check_links(&ChainHead::genesis(), &rules, &statements)
+            .unwrap_or_else(|e| self.fail(format!("an auditor rejects the chain: {e:?}")));
+        if head.tree_size != checkpoint.tree_size || head.root != checkpoint.root {
+            self.fail("the proof chain does not end at the checkpoint");
+        }
+    }
+}

@@ -19,7 +19,7 @@ Order of priorities: safety, performance, developer experience.
 | `crates/store` | Durable engine state (`Store`: checkpoint, proof jobs, proofs, submissions) |
 | `crates/server` | Engine (`node`: sync, proof jobs, settle), gRPC service, server metrics |
 | `crates/metrics` | The shared Prometheus registry and metric naming conventions |
-| `crates/sim` | Deterministic simulation testing (DST) of the engine (landing) |
+| `crates/sim` | Deterministic simulation testing (DST) of the engine |
 | `crates/witness` | C2SP tlog-witness: verify consistency, cosign (Ed25519 and ML-DSA-44), per-log state behind `WitnessStore` |
 | `bin/witness` | The `arbor-witness` HTTP server (push `add-checkpoint`, pull `--follow`, monitoring) |
 | `bin/service` | The `arbor-service-bin` binary |
@@ -32,10 +32,10 @@ Run before every push (CI runs the same):
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
-just dst                      # DST seed sweep, once crates/sim lands
+just dst                      # DST seed sweep
 ```
 
-`just ci` runs all but `just dst`. `just example bank-ledger` builds the Docker image and runs the
+`just ci` runs all of these. `just example bank-ledger` builds the Docker image and runs the
 full stack (MySQL, Trillian, Arbor); in an orb, start the daemon first with
 `amp orb service start dockerd --command 'sudo dockerd --group user'`. Tests that need Docker (Trillian) or `--release` proving are
 `#[ignore]`d; run them explicitly when you change that path.
@@ -43,20 +43,22 @@ full stack (MySQL, Trillian, Arbor); in an orb, start the daemon first with
 ## Deterministic simulation testing
 
 `crates/sim` runs the real engine (`arbor_server::node`) against a simulated log, store, clock,
-and prover, all driven by one seed. Faults: dropped, delayed, and failed RPCs, stale roots, forked
-(equivocating) logs, storage errors, and process crashes with restart from durable state.
-Invariants are checked after every step.
+and prover, all driven by one seed. Faults: failed, dropped, delayed, and reordered writes; lost
+acknowledgments; stale, forged, and forked (equivocating) roots; short and corrupted reads; storage
+errors before or after a write; prover failures; and process crashes with restart from durable
+state. Policed seeds also provoke foreign-leaf and out-of-order incidents. Invariants are checked
+after every step, then a healing phase turns faults off and checks that everything settles.
 
 ```sh
 just dst                              # sweep seeds 0..200 (just dst 1000 for more)
-cargo run -p arbor-sim -- --seed 42   # replay one seed exactly, prints the event log
+cargo run -p arbor-sim -- --seed 42   # replay one seed exactly, prints its summary
 cargo run -p arbor-sim -- --seeds 1000 --start 5000
 ```
 
 A failing seed prints its replay command. Every bug DST finds gets a fix plus a regression seed in
 `crates/sim/tests/regressions.rs`. Simulated code must stay deterministic: no wall clock, no OS
-randomness, no `HashMap` iteration in decisions, no threads or real I/O inside the engine. Time and
-randomness come in through `Clock` and the seeded PRNG.
+randomness, no `HashMap` iteration in decisions, no threads or real I/O inside the engine. Time, nonces,
+and salts are parameters of every engine step; the simulator draws them from the seeded PRNG.
 
 ## TigerStyle Rust rules
 
