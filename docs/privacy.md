@@ -140,10 +140,10 @@ end. The repo pins all four values in `arbor-verify`:
 
 | Pin | Value |
 | --- | --- |
-| `APPEND_GUEST_ELF_SHA256` | `6d4792fb99e34ec7c4fbe84fb092840ff5f88317184653a736de0776a2612984` |
-| `APPEND_VERIFIER_KEY_ID` | `11a25257249ed3f45ec21081965e714d709d84aaa50ce34cd1904c339aa76c6e` |
-| `DISCLOSURE_GUEST_ELF_SHA256` | `4ba87c34cff678c2b09c9abdf0b1f4143d9ebce31d0983bdef78ea7a97531608` |
-| `DISCLOSURE_VERIFIER_KEY_ID` | `bc4b6763f97e97d41e906a4abacf8af883d5bcf2665b74c6c32cf52a1b525f8d` |
+| `APPEND_GUEST_ELF_SHA256` | `683f106d51ef9eb5ca50eb21d6908c8510b550848352dbe51c60fd58ac1427c4` |
+| `APPEND_VERIFIER_KEY_ID` | `9dddece90f8b60023ba2f3daf7110d55e946efe79b3700624e3abfdb844de14e` |
+| `DISCLOSURE_GUEST_ELF_SHA256` | `7bff9d64778235fb555fecdfd85832da9c8f85b422c9e59df2c09bf544cb9898` |
+| `DISCLOSURE_VERIFIER_KEY_ID` | `5e322c8bcb0f9cccd06d337a32f4f6fcb29ff1f9aeff92ee6ee00d425f3e3172` |
 
 The CI job "Verifier keys reproduce from public data" deletes the Dory cache,
 rebuilds both guests in an empty directory, and compares all four.
