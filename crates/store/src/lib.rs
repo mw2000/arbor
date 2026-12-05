@@ -15,7 +15,7 @@ pub use engine::{
     Checkpoint, LeafMatch, MemoryStore, PolicyCursor, ProofJob, ProofJobState, ProofListing, Store,
     Submission, SubmissionState, SyncCommit,
 };
-pub use engine_sqlite::SqliteStore;
+pub use engine_sqlite::{SqliteStore, STORE_SCHEMA_VERSION, WITNESS_VERSION};
 pub use sqlite::SqliteProofStore;
 
 use arbor_core::{AppendProof, Hash};
@@ -38,6 +38,10 @@ pub enum StoreError {
     /// The storage device failed. A failed write may or may not have applied.
     #[error("I/O error: {0}")]
     Io(String),
+
+    /// The store was written by a binary with another schema or witness encoding.
+    #[error("{0}")]
+    Schema(String),
 
     /// The write conflicts with stored state (a moved checkpoint, a duplicate ID, a full queue).
     #[error("conflict: {0}")]

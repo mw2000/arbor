@@ -406,12 +406,21 @@ impl<L: LogBackend, W: LogWriter, S: Store, P: Prover> Node<L, W, S, P> {
 
     async fn send(&self, id: &str, leaves: &[Vec<u8>], now_ms: u64) {
         assert!(!leaves.is_empty());
-        match self.writer.queue_leaves(leaves).await {
-            Ok(()) => {
-                let mut queued = self.queued_ms.lock().expect("queued lock");
+        // Recorded before the await, so a concurrent requeue does not resend while this send
+        // is in flight; cleared on failure, so the next requeue retries at once.
+        let queued = |sent: bool| {
+            let mut queued = self.queued_ms.lock().expect("queued lock");
+            if sent {
                 queued.insert(id.to_string(), now_ms);
+            } else {
+                queued.remove(id);
             }
+        };
+        queued(true);
+        match self.writer.queue_leaves(leaves).await {
+            Ok(()) => {}
             Err(error) => {
+                queued(false);
                 metrics::LOG_ERRORS
                     .with_label_values(&["queue_leaves"])
                     .inc();

@@ -685,6 +685,7 @@ impl Sim {
     /// change; every match points at the submission's own leaf in the log.
     fn check_submissions(&mut self) {
         let submissions = self.store.inner.submissions();
+        let jobs = self.store.inner.proof_jobs();
         let stored: BTreeMap<&str, &Submission> =
             submissions.iter().map(|s| (s.id.as_str(), s)).collect();
         if stored.len() != submissions.len() {
@@ -736,6 +737,24 @@ impl Sim {
                         self.log_indexes.insert(key, *index);
                     }
                     _ => {}
+                }
+            }
+            if let SubmissionState::Completed { proof_size_new, .. } = submission.state {
+                // Completed means proven: every leaf sits in a completed job, the last ending
+                // where the reported proof ends.
+                let covered = |index: u64| {
+                    jobs.iter()
+                        .find(|job| job.size_old <= index && index < job.size_new)
+                };
+                let proven = submission.log_indexes.iter().all(|index| {
+                    index
+                        .and_then(covered)
+                        .is_some_and(|job| job.state == ProofJobState::Completed)
+                });
+                let last = submission.log_indexes.iter().flatten().max().copied();
+                if !proven || last.and_then(covered).map(|job| job.size_new) != Some(proof_size_new)
+                {
+                    failures.push(format!("{} completed before its proofs", submission.id));
                 }
             }
             if submission.state.is_terminal() {

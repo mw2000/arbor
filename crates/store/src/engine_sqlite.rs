@@ -15,7 +15,18 @@ use crate::engine::{
 };
 use crate::StoreError;
 
+/// Version of this file's tables. Bump on any table or column change.
+pub const STORE_SCHEMA_VERSION: u32 = 1;
+/// Version of the stored witness encoding: the append statement version, which changes
+/// whenever the witness the guest decodes changes shape.
+pub const WITNESS_VERSION: u32 = arbor_core::APPEND_STATEMENT_VERSION;
+
 const SCHEMA: &str = "
+CREATE TABLE IF NOT EXISTS meta (
+    id              INTEGER PRIMARY KEY CHECK (id = 0),
+    schema_version  INTEGER NOT NULL,
+    witness_version INTEGER NOT NULL
+);
 CREATE TABLE IF NOT EXISTS checkpoint (
     id          INTEGER PRIMARY KEY CHECK (id = 0),
     tree_size   INTEGER NOT NULL,
@@ -82,8 +93,33 @@ impl SqliteStore {
         Self::with_connection(Connection::open_in_memory()?)
     }
 
-    fn with_connection(conn: Connection) -> Result<Self, StoreError> {
-        conn.execute_batch(SCHEMA)?;
+    fn with_connection(mut conn: Connection) -> Result<Self, StoreError> {
+        let transaction = conn.transaction()?;
+        let legacy = transaction
+            .query_row(
+                "SELECT 1 FROM sqlite_master WHERE name = 'proof_jobs'",
+                [],
+                |_| Ok(()),
+            )
+            .optional()?
+            .is_some()
+            && transaction
+                .query_row(
+                    "SELECT 1 FROM sqlite_master WHERE name = 'meta'",
+                    [],
+                    |_| Ok(()),
+                )
+                .optional()?
+                .is_none();
+        if legacy {
+            return Err(StoreError::Schema(format!(
+                "store written by an unversioned binary (schema v0), this binary expects \
+                 schema v{STORE_SCHEMA_VERSION}; start from a new store"
+            )));
+        }
+        transaction.execute_batch(SCHEMA)?;
+        check_versions(&transaction)?;
+        transaction.commit()?;
         Ok(Self {
             conn: Mutex::new(conn),
         })
@@ -201,6 +237,51 @@ impl From<SubmissionStateRecord> for SubmissionState {
             SubmissionStateRecord::Failed { error } => SubmissionState::Failed { error },
         }
     }
+}
+
+/// Record this binary's versions in a new store, or check an existing store's. A witness
+/// version change migrates the store when no job is pending (stored witnesses of finished jobs
+/// are never proven again) and refuses it otherwise, so an old witness never reaches the prover.
+fn check_versions(tx: &Transaction<'_>) -> Result<(), StoreError> {
+    let stored: Option<(u32, u32)> = tx
+        .query_row(
+            "SELECT schema_version, witness_version FROM meta WHERE id = 0",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()?;
+    let Some((schema_version, witness_version)) = stored else {
+        tx.execute(
+            "INSERT INTO meta (id, schema_version, witness_version) VALUES (0, ?1, ?2)",
+            params![STORE_SCHEMA_VERSION, WITNESS_VERSION],
+        )?;
+        return Ok(());
+    };
+    if schema_version != STORE_SCHEMA_VERSION {
+        return Err(StoreError::Schema(format!(
+            "store written by schema v{schema_version}, this binary expects \
+             v{STORE_SCHEMA_VERSION}"
+        )));
+    }
+    if witness_version == WITNESS_VERSION {
+        return Ok(());
+    }
+    let pending: u64 = tx.query_row(
+        "SELECT COUNT(*) FROM proof_jobs WHERE state = ?1",
+        params![job_state_str(ProofJobState::Pending)],
+        |row| row.get(0),
+    )?;
+    if pending > 0 {
+        return Err(StoreError::Schema(format!(
+            "store holds {pending} pending proof jobs with witnesses written by v{witness_version}, \
+             this binary expects v{WITNESS_VERSION}; finish them with the old binary first"
+        )));
+    }
+    tx.execute(
+        "UPDATE meta SET witness_version = ?1 WHERE id = 0",
+        params![WITNESS_VERSION],
+    )?;
+    Ok(())
 }
 
 fn read_checkpoint(conn: &Connection) -> Result<Option<Checkpoint>, StoreError> {
@@ -587,5 +668,69 @@ impl Store for SqliteStore {
             assert!(listings.len() <= PROOFS_LIST_MAX);
             Ok(listings)
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn open(path: &Path) -> Result<SqliteStore, String> {
+        SqliteStore::open(path)
+            .map(|_| ())
+            .map_err(|e| e.to_string())?;
+        SqliteStore::open(path).map_err(|e| e.to_string())
+    }
+
+    fn sql(path: &Path, statements: &str) {
+        Connection::open(path)
+            .unwrap()
+            .execute_batch(statements)
+            .unwrap();
+    }
+
+    #[test]
+    fn upgrades_refuse_old_stores_before_any_witness_reaches_the_prover() {
+        let directory = tempfile::tempdir().unwrap();
+
+        // A store from before versioning: its witnesses are an unknown shape.
+        let legacy = directory.path().join("legacy.db");
+        sql(&legacy, "CREATE TABLE proof_jobs (id INTEGER PRIMARY KEY);");
+        let error = open(&legacy).err().unwrap();
+        assert!(error.contains("schema v0"), "{error}");
+
+        // Another table schema.
+        let schema = directory.path().join("schema.db");
+        open(&schema).unwrap();
+        sql(&schema, "UPDATE meta SET schema_version = 99;");
+        let error = open(&schema).err().unwrap();
+        assert!(
+            error.contains("store written by schema v99, this binary expects v1"),
+            "{error}"
+        );
+
+        // An older witness encoding with a pending job: refused, the job untouched.
+        let pending = directory.path().join("pending.db");
+        open(&pending).unwrap();
+        let old = WITNESS_VERSION - 1;
+        sql(
+            &pending,
+            &format!(
+                "UPDATE meta SET witness_version = {old};
+                 INSERT INTO proof_jobs VALUES (0, 0, 1, x'00', x'00', x'7b7d', 'pending', NULL);"
+            ),
+        );
+        let error = open(&pending).err().unwrap();
+        assert!(error.contains("1 pending proof jobs"), "{error}");
+        assert!(error.contains(&format!("written by v{old}")), "{error}");
+
+        // Once nothing is pending, the store migrates to this binary's witness version.
+        sql(&pending, "UPDATE proof_jobs SET state = 'completed';");
+        open(&pending).unwrap();
+        let version: u32 = Connection::open(&pending)
+            .unwrap()
+            .query_row("SELECT witness_version FROM meta", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(version, WITNESS_VERSION);
     }
 }
