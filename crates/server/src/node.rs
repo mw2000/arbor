@@ -74,6 +74,10 @@ pub const SYNC_FETCH_CALLS_MAX: u64 = PROOF_JOB_LEAVES_MAX;
 pub const SUBMISSION_DEADLINE_MS: u64 = 10 * 60 * 1000;
 /// How long to wait before resubmitting leaves the log has not sequenced.
 pub const REQUEUE_INTERVAL_MS: u64 = 30 * 1000;
+/// Consecutive syncs that see a signed root smaller than the checkpoint before the node
+/// reports a rollback instead of waiting for a lagging replica (16 s at the service's default
+/// 250 ms poll, which syncs once per tick when stale).
+pub const STALE_SYNCS_ROLLBACK_MAX: u64 = 64;
 /// Longest client-chosen job ID, in bytes.
 pub const JOB_ID_BYTES_MAX: usize = 64;
 
@@ -202,6 +206,10 @@ pub enum Mismatch {
     RootDiffers { tree_size: u64 },
     /// The log's consistency proof does not connect the leaves it served to its signed root.
     InconsistentProof { size_old: u64, size_new: u64 },
+    /// The log has signed only roots smaller than the verified checkpoint for
+    /// [`STALE_SYNCS_ROLLBACK_MAX`] syncs in a row: it lost or reset history it once signed
+    /// (for example a recreated tree behind a store that persisted).
+    Rollback { signed_size: u64, local_size: u64 },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -249,6 +257,8 @@ pub struct Node<L, W, S, P> {
     /// Policed logs: the incident that halted the log. In memory only; the next sync after a
     /// restart detects it again from the log's contents.
     halted: Mutex<Option<Incident>>,
+    /// Consecutive syncs that saw a signed root smaller than the checkpoint.
+    stale_syncs: std::sync::atomic::AtomicU64,
 }
 
 impl<L: LogBackend, W: LogWriter, S: Store, P: Prover> Node<L, W, S, P> {
@@ -262,6 +272,7 @@ impl<L: LogBackend, W: LogWriter, S: Store, P: Prover> Node<L, W, S, P> {
             config,
             queued_ms: Mutex::new(BTreeMap::new()),
             speculative: Mutex::new(None),
+            stale_syncs: std::sync::atomic::AtomicU64::new(0),
             halted: Mutex::new(None),
         }
     }
@@ -464,16 +475,10 @@ impl<L: LogBackend, W: LogWriter, S: Store, P: Prover> Node<L, W, S, P> {
         metrics::SYNC_LAG_LEAVES.set(signed.tree_size.saturating_sub(local_size) as i64);
 
         if signed.tree_size < local_size {
-            metrics::STALE_ROOTS.inc();
-            debug!(
-                signed_size = signed.tree_size,
-                local_size, "stale signed root"
-            );
-            return Ok(SyncOutcome::StaleRoot {
-                signed_size: signed.tree_size,
-                local_size,
-            });
+            return self.stale(&checkpoint, &signed).await;
         }
+        self.stale_syncs
+            .store(0, std::sync::atomic::Ordering::Relaxed);
         if signed.tree_size == local_size {
             if signed.root_hash != checkpoint.root {
                 return Ok(self.mismatch(Mismatch::Equivocation {
@@ -711,6 +716,55 @@ impl<L: LogBackend, W: LogWriter, S: Store, P: Prover> Node<L, W, S, P> {
             first_log_index,
             opened_ms,
         }))
+    }
+
+    /// A signed root smaller than the checkpoint: a lagging replica, which catches up, or a log
+    /// that lost history, which never does. A smaller root that does not extend to our verified
+    /// root is a contradiction at once; one that stays smaller is a rollback after
+    /// [`STALE_SYNCS_ROLLBACK_MAX`] syncs. Never a silent wait forever.
+    async fn stale(
+        &self,
+        checkpoint: &Checkpoint,
+        signed: &arbor_log::SignedRoot,
+    ) -> Result<SyncOutcome, NodeError> {
+        let local_size = checkpoint.tree_size;
+        let signed_size = signed.tree_size;
+        assert!(signed_size < local_size);
+        metrics::STALE_ROOTS.inc();
+        debug!(signed_size, local_size, "stale signed root");
+        if signed_size > 0 {
+            // A replica that lags still holds our checkpoint's tree; a log that lost it cannot
+            // prove consistency and errors, which only the rollback count settles.
+            let proof = log_call(
+                "consistency_proof",
+                self.log.consistency_proof(signed_size, local_size),
+            )
+            .await;
+            if let Ok(proof) = proof {
+                if !proof.verify(&signed.root_hash, &checkpoint.root) {
+                    self.stale_syncs
+                        .store(0, std::sync::atomic::Ordering::Relaxed);
+                    return Ok(self.mismatch(Mismatch::InconsistentProof {
+                        size_old: signed_size,
+                        size_new: local_size,
+                    }));
+                }
+            }
+        }
+        let stale_syncs = self
+            .stale_syncs
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            + 1;
+        if stale_syncs >= STALE_SYNCS_ROLLBACK_MAX {
+            return Ok(self.mismatch(Mismatch::Rollback {
+                signed_size,
+                local_size,
+            }));
+        }
+        Ok(SyncOutcome::StaleRoot {
+            signed_size,
+            local_size,
+        })
     }
 
     fn mismatch(&self, mismatch: Mismatch) -> SyncOutcome {

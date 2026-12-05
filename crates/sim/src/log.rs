@@ -83,6 +83,8 @@ pub struct LogState {
     pub faults: LogFaults,
     pub honest: Branch,
     pub fork: Option<Branch>,
+    /// The history the log had before it rolled back, if it did.
+    pub lost: Option<Branch>,
     /// Where the fork diverges from the honest history.
     pub fork_at: u64,
     pub view: View,
@@ -112,6 +114,7 @@ impl SimLog {
             faults: LogFaults::default(),
             honest: Branch::new(),
             fork: None,
+            lost: None,
             fork_at: 0,
             view: View::Honest,
             queue: VecDeque::new(),
@@ -189,6 +192,19 @@ impl LogState {
     pub fn append_foreign(&mut self, leaf: Vec<u8>) {
         assert!(!self.known(&leaf));
         self.honest.push(leaf);
+    }
+
+    /// The log loses every leaf from `size` on, as a recreated tree or a restored backup does,
+    /// along with its write queue.
+    pub fn rollback(&mut self, size: u64) {
+        assert!(size < self.honest.size());
+        assert!(self.fork.is_none() && self.lost.is_none());
+        let mut kept = Branch::new();
+        for leaf in &self.honest.leaves[..size as usize] {
+            kept.push(leaf.clone());
+        }
+        self.lost = Some(std::mem::replace(&mut self.honest, kept));
+        self.queue.clear();
     }
 
     /// Split history: the fork gets `fork_leaves`, the honest history a different leaf.

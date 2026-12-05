@@ -27,7 +27,9 @@ fn main() -> ExitCode {
     let mut failed = Vec::new();
     for seed in start..start + seeds {
         match catch_unwind(AssertUnwindSafe(|| arbor_sim::run(seed))) {
-            Ok(summary) if seed % 50 == 0 => println!("{summary}"),
+            Ok(summary) if seed % 50 == 0 || std::env::var_os("ARBOR_SIM_VERBOSE").is_some() => {
+                println!("{summary}")
+            }
             Ok(_) => {}
             Err(_) => failed.push(seed),
         }

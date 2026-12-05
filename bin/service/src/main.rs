@@ -165,7 +165,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     metrics::init();
 
     let args = Args::parse();
-    let (backend, writer) = match &args.tiles_url {
+    let (backend, writer, log_identity) = match &args.tiles_url {
         Some(url) => connect_tiles(&args, url).await?,
         None => connect_trillian(&args).await?,
     };
@@ -224,7 +224,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let store = SqliteStore::open(&args.store_path)
         .map_err(|e| format!("failed to open store {}: {e}", args.store_path))?;
-    info!(path = args.store_path, "store ready");
+    store
+        .bind_log(&log_identity)
+        .map_err(|e| format!("refusing to start: {e}"))?;
+    info!(path = args.store_path, log = log_identity, "store ready");
 
     let node = Arc::new(Node::new(
         backend,
@@ -260,7 +263,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
-async fn connect_trillian(args: &Args) -> Result<(Backend, Writer), Box<dyn std::error::Error>> {
+/// A backend, its writer, and the log identity the store is bound to.
+type Connected = (Backend, Writer, String);
+
+async fn connect_trillian(args: &Args) -> Result<Connected, Box<dyn std::error::Error>> {
     let backend = match (args.create_tree, args.log_id) {
         (true, _) => TrillianBackend::create_tree(&args.trillian_endpoint).await?,
         (false, Some(log_id)) => TrillianBackend::connect(&args.trillian_endpoint, log_id).await?,
@@ -273,16 +279,15 @@ async fn connect_trillian(args: &Args) -> Result<(Backend, Writer), Box<dyn std:
         endpoint = args.trillian_endpoint,
         "connected to Trillian"
     );
+    let identity = format!("trillian:{}", backend.log_id());
     Ok((
         Backend::Trillian(backend.clone()),
         Writer::Trillian(backend),
+        identity,
     ))
 }
 
-async fn connect_tiles(
-    args: &Args,
-    url: &str,
-) -> Result<(Backend, Writer), Box<dyn std::error::Error>> {
+async fn connect_tiles(args: &Args, url: &str) -> Result<Connected, Box<dyn std::error::Error>> {
     let vkey = args
         .tiles_vkey
         .as_deref()
@@ -331,7 +336,7 @@ async fn connect_tiles(
         quorum,
         "following tile log"
     );
-    Ok((Backend::Tiles(log), writer))
+    Ok((Backend::Tiles(log), writer, format!("tlog-tiles:{vkey}")))
 }
 
 /// Largest policy file the service reads.

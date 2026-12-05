@@ -27,8 +27,8 @@ use arbor_policy::{
     TimeRule, Window,
 };
 use arbor_server::node::{
-    Incident, Node, NodeConfig, NodeError, PolicyConfig, ProveOutcome, Prover, SyncOutcome,
-    REQUEUE_INTERVAL_MS,
+    Incident, Mismatch, Node, NodeConfig, NodeError, PolicyConfig, ProveOutcome, Prover,
+    SyncOutcome, REQUEUE_INTERVAL_MS,
 };
 use arbor_store::{
     Checkpoint, ManifestOpen, MemoryStore, ProofJobState, Submission, SubmissionState,
@@ -92,6 +92,8 @@ pub struct Scenario {
     pub provoke: Option<Provoke>,
     /// Unpoliced logs: split the log's history once, and show syncs either side.
     pub fork: bool,
+    /// Roll the log back once to a size below the verified checkpoint (sometimes to empty).
+    pub rollback: bool,
 }
 
 impl Scenario {
@@ -129,6 +131,7 @@ impl Scenario {
             misconfigured_per_mille: rate(prng, 300),
             provoke,
             fork: !policed && !calm && prng.chance(150),
+            rollback: false,
         }
     }
 }
@@ -152,6 +155,8 @@ pub struct Summary {
     pub proofs: u64,
     /// Checkpoints seen ending inside a signed manifest.
     pub manifests_open_seen: u64,
+    /// The log rolled back below the checkpoint, and the node reported it.
+    pub rollback_detected: bool,
 }
 
 impl std::fmt::Display for Summary {
@@ -160,7 +165,7 @@ impl std::fmt::Display for Summary {
             f,
             "seed {} {}: {} steps, {} submitted, {} rejected, {} crashes ({} refused prover starts), {} store faults, \
              {} log faults, {} mismatches detected, incident {:?}, tree {}, {} proofs, \
-             {} checks inside an open manifest",
+             {} checks inside an open manifest, rollback detected {}",
             self.seed,
             if self.policed { "policed" } else { "open" },
             self.steps,
@@ -175,6 +180,7 @@ impl std::fmt::Display for Summary {
             self.tree_size,
             self.proofs,
             self.manifests_open_seen,
+            self.rollback_detected,
         )
     }
 }
@@ -409,6 +415,8 @@ struct Sim {
     adopted: Option<View>,
     /// The incident the scenario provoked, with the first log index it applies to.
     provoked_at: Option<u64>,
+    /// Whether the node reported a mismatch after the log rolled back.
+    rollback_detected: bool,
     /// The open manifest at the last checked checkpoint.
     manifest_open: Option<ManifestOpen>,
     summary: Summary,
@@ -426,13 +434,19 @@ pub fn run(seed: u64) -> Summary {
     sim.summary.tree_size = sim.checkpoint().tree_size;
     sim.summary.proofs = sim.proofs.len() as u64;
     sim.summary.log_faults = sim.log.state().stats.faults;
+    sim.summary.rollback_detected = sim.rollback_detected;
     sim.summary
 }
 
 impl Sim {
     fn new(seed: u64) -> Self {
         let mut prng = Prng::new(seed);
-        let scenario = Scenario::generate(&mut prng);
+        let mut scenario = Scenario::generate(&mut prng);
+        let calm = scenario.log_faults.error == 0 && scenario.store_fault_per_mille == 0;
+        scenario.rollback = !calm
+            && scenario.provoke.is_none()
+            && !scenario.fork
+            && Prng::new(seed ^ 0x726F_6C6C_6261_636B).chance(150);
         let ledger = scenario.policed.then(|| Ledger::new(&mut prng));
         let config = NodeConfig {
             proof_job_leaves_max: scenario.proof_job_leaves_max,
@@ -489,6 +503,7 @@ impl Sim {
             adopted: None,
             provoked_at: None,
             manifest_open: None,
+            rollback_detected: false,
         }
     }
 
@@ -571,6 +586,19 @@ impl Sim {
                 leaf
             });
             self.log.state().fork(fork_leaves.collect(), leaf);
+            return;
+        }
+        if self.scenario.rollback
+            && self.log.state().lost.is_none()
+            && self.checkpoint_size > 0
+            && self.prng.chance(100)
+        {
+            let size = if self.prng.chance(500) {
+                0
+            } else {
+                self.prng.below(self.checkpoint_size)
+            };
+            self.log.state().rollback(size);
             return;
         }
         if self
@@ -711,8 +739,15 @@ impl Sim {
                 self.fail("a forged root was accepted as up to date")
             }
             SyncOutcome::Mismatch(mismatch) => {
+                let rolled_back = self.log.state().lost.is_some();
+                if matches!(mismatch, Mismatch::Rollback { .. }) && !rolled_back {
+                    self.fail(format!(
+                        "rollback reported for a log that kept history: {mismatch:?}"
+                    ));
+                }
+                self.rollback_detected |= rolled_back;
                 let crossed = self.adopted.is_some_and(|adopted| adopted != view);
-                if !lied && !crossed {
+                if !lied && !crossed && !rolled_back {
                     self.fail(format!("false mismatch from an honest log: {mismatch:?}"));
                 }
                 self.summary.mismatches += 1;
@@ -799,7 +834,7 @@ impl Sim {
             size <= branch.size() && branch.roots[size as usize] == checkpoint.root
         };
         let honest = on(&log.honest);
-        let fork = log.fork.as_ref().is_some_and(on);
+        let fork = log.fork.as_ref().is_some_and(on) || log.lost.as_ref().is_some_and(on);
         let past_fork = log.fork.is_some() && size > log.fork_at;
         drop(log);
         if !honest && !fork {
@@ -928,6 +963,9 @@ impl Sim {
         let adopted_fork = self.adopted == Some(View::Fork);
         let history = if adopted_fork {
             log.fork.as_ref().expect("adopted fork exists")
+        } else if let Some(lost) = &log.lost {
+            // Every match was made before the rollback, against the history the log lost.
+            lost
         } else {
             &log.honest
         };
@@ -1066,6 +1104,13 @@ impl Sim {
                     return false;
                 }
                 SyncOutcome::Mismatch(_) if self.adopted == Some(View::Fork) => return false,
+                // A rolled-back log must surface as a mismatch within a bounded number of
+                // syncs, never as a stale root forever.
+                SyncOutcome::StaleRoot { .. } if self.log.state().lost.is_some() => {}
+                SyncOutcome::Mismatch(_) if self.log.state().lost.is_some() => {
+                    self.rollback_detected = true;
+                    return false;
+                }
                 other => self.fail(format!("healed sync: {other:?}")),
             }
         }
@@ -1073,7 +1118,9 @@ impl Sim {
     }
 
     fn stuck(&self) -> bool {
-        self.node.incident().is_some() || self.adopted == Some(View::Fork)
+        self.node.incident().is_some()
+            || self.adopted == Some(View::Fork)
+            || self.log.state().lost.is_some()
     }
 
     fn settled(&self) -> bool {
@@ -1101,6 +1148,12 @@ impl Sim {
         if let (Some(_), Some(_)) = (self.scenario.provoke, self.provoked_at) {
             if self.node.incident().is_none() {
                 self.fail("a provoked incident went undetected");
+            }
+            return;
+        }
+        if self.log.state().lost.is_some() {
+            if !self.rollback_detected {
+                self.fail("a log rollback went undetected");
             }
             return;
         }

@@ -91,6 +91,9 @@ impl LogBackend for &MemLog {
         size_new: u64,
     ) -> Result<ConsistencyProof, LogError> {
         let leaves = self.leaves.lock().unwrap();
+        if size_new as usize > leaves.len() {
+            return Err(LogError::OutOfRange(format!("{size_old}..{size_new}")));
+        }
         let hashes: Vec<Hash> = leaves[..size_new as usize]
             .iter()
             .map(|leaf| hash_rfc6962_leaf(leaf))
@@ -233,6 +236,49 @@ async fn memory_store_end_to_end() {
 #[tokio::test]
 async fn sqlite_store_end_to_end() {
     submit_sync_prove_settle(SqliteStore::in_memory().unwrap()).await;
+}
+
+/// A log that loses history (a recreated tree behind a persisted store) is reported as a
+/// rollback within a bounded number of syncs, never waited on forever as a stale replica.
+#[tokio::test]
+async fn shrunk_or_reset_log_is_a_rollback_not_a_stall() {
+    use arbor_server::node::STALE_SYNCS_ROLLBACK_MAX;
+    for kept in [1usize, 0] {
+        let log = MemLog::default();
+        let node = Node::new(
+            &log,
+            &log,
+            MemoryStore::new(),
+            StubProver,
+            NodeConfig::default(),
+        );
+        for leaf in [b"x0", b"x1", b"x2"] {
+            log.append_foreign(leaf);
+        }
+        assert!(matches!(
+            node.sync_step(SALT).await.unwrap(),
+            SyncOutcome::Advanced { size_new: 3, .. }
+        ));
+        log.leaves.lock().unwrap().truncate(kept);
+        for _ in 1..STALE_SYNCS_ROLLBACK_MAX {
+            assert!(matches!(
+                node.sync_step(SALT).await.unwrap(),
+                SyncOutcome::StaleRoot { .. }
+            ));
+        }
+        assert_eq!(
+            node.sync_step(SALT).await.unwrap(),
+            SyncOutcome::Mismatch(Mismatch::Rollback {
+                signed_size: kept as u64,
+                local_size: 3
+            })
+        );
+        assert_eq!(
+            node.checkpoint().unwrap().tree_size,
+            3,
+            "nothing rolled back locally"
+        );
+    }
 }
 
 #[tokio::test]

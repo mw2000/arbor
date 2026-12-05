@@ -30,6 +30,11 @@ CREATE TABLE IF NOT EXISTS meta (
     schema_version  INTEGER NOT NULL,
     witness_version INTEGER NOT NULL
 );
+-- The log this store's checkpoint and proofs belong to; bound on first start.
+CREATE TABLE IF NOT EXISTS log_binding (
+    id          INTEGER PRIMARY KEY CHECK (id = 0),
+    identity    TEXT NOT NULL
+);
 CREATE TABLE IF NOT EXISTS checkpoint (
     id          INTEGER PRIMARY KEY CHECK (id = 0),
     tree_size   INTEGER NOT NULL,
@@ -125,6 +130,35 @@ impl SqliteStore {
         transaction.commit()?;
         Ok(Self {
             conn: Mutex::new(conn),
+        })
+    }
+
+    /// Bind this store to the log named `identity` (such as `trillian:<tree id>` or
+    /// `tlog-tiles:<verifier key>`), or check that it is already bound to it. A store's
+    /// checkpoint and proofs describe one log; syncing them against another would stall or
+    /// mislead, so a mismatch is refused with both identities named.
+    pub fn bind_log(&self, identity: &str) -> Result<(), StoreError> {
+        assert!(!identity.is_empty());
+        self.write("bind_log", |tx| {
+            let bound: Option<String> = tx
+                .query_row("SELECT identity FROM log_binding WHERE id = 0", [], |row| {
+                    row.get(0)
+                })
+                .optional()?;
+            match bound {
+                Some(bound) if bound == identity => Ok(()),
+                Some(bound) => Err(StoreError::Schema(format!(
+                    "store belongs to log {bound}, but this service is configured for log \
+                     {identity}; use that log's store, or a new --store-path for this log"
+                ))),
+                None => {
+                    tx.execute(
+                        "INSERT INTO log_binding (id, identity) VALUES (0, ?1)",
+                        params![identity],
+                    )?;
+                    Ok(())
+                }
+            }
         })
     }
 
@@ -770,6 +804,13 @@ mod tests {
         let error = open(&pending).err().unwrap();
         assert!(error.contains("1 pending proof jobs"), "{error}");
         assert!(error.contains(&format!("written by v{old}")), "{error}");
+
+        // A store is bound to one log.
+        let bound = SqliteStore::open(schema.with_extension("bound")).unwrap();
+        bound.bind_log("trillian:1").unwrap();
+        bound.bind_log("trillian:1").unwrap();
+        let error = bound.bind_log("trillian:2").unwrap_err().to_string();
+        assert!(error.contains("store belongs to log trillian:1"), "{error}");
 
         // Once nothing is pending, the store migrates to this binary's witness version.
         sql(&pending, "UPDATE proof_jobs SET state = 'completed';");
