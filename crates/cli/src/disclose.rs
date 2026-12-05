@@ -191,23 +191,42 @@ pub async fn range_witness(
     Ok((witness, files))
 }
 
+/// Largest query log `admit` replays, in bytes. A log past it must be
+/// rotated: start a new one once a whole `requester_window_ms` has passed
+/// since its last line, so no budget window spans the two.
+pub const QUERY_LOG_BYTES_MAX: u64 = 64 << 20;
+
 /// A JSON-lines file of every query decision the guard makes: the evidence
-/// that the declared budgets were respected. Holds only public data.
+/// that the declared budgets were respected. Holds only public data. Every
+/// line names its query policy, and one file holds one policy's decisions.
 pub struct FileQueryLog {
     path: PathBuf,
+    query_policy_id: Hash,
+    /// Set while `replay` feeds old decisions back through the guard, so
+    /// they are not written twice.
+    replaying: std::cell::Cell<bool>,
     error: Option<String>,
 }
 
 impl FileQueryLog {
-    pub fn new(path: PathBuf) -> FileQueryLog {
-        FileQueryLog { path, error: None }
+    pub fn new(path: PathBuf, query_policy_id: Hash) -> FileQueryLog {
+        FileQueryLog {
+            path,
+            query_policy_id,
+            replaying: std::cell::Cell::new(false),
+            error: None,
+        }
     }
 }
 
 impl QueryLog for FileQueryLog {
     fn record(&mut self, record: &QueryRecord) {
         use std::io::Write as _;
+        if self.replaying.get() {
+            return;
+        }
         let line = serde_json::json!({
+            "query_policy_id": hex(&self.query_policy_id),
             "time_ms": record.time_ms,
             "requester": record.requester,
             "account": record.account,
@@ -225,14 +244,105 @@ impl QueryLog for FileQueryLog {
     }
 }
 
+/// The fields of a logged decision that budgets depend on.
+#[derive(serde::Deserialize)]
+struct LoggedQuery {
+    query_policy_id: Option<String>,
+    time_ms: u64,
+    requester: String,
+    account: Option<u64>,
+    refusal: Option<String>,
+}
+
+/// Feed every decision in the guard's log back through the guard, so budgets
+/// count queries from earlier runs, refusals included. `QueryGuard` counts an
+/// attempt before it reads the witness, so a stand-in witness that names the
+/// same account rebuilds the same counts. Each replayed decision must count
+/// exactly as the logged one did, or the log was edited or written under
+/// another policy. Returns the number of lines replayed.
+fn replay(guard: &mut QueryGuard<FileQueryLog>) -> Result<u64, String> {
+    let path = guard.log().path.clone();
+    let policy_id = hex(&guard.policy().id());
+    let size_bytes = match std::fs::metadata(&path) {
+        Ok(metadata) => metadata.len(),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(0),
+        Err(e) => return Err(format!("{}: {e}", path.display())),
+    };
+    if size_bytes > QUERY_LOG_BYTES_MAX {
+        return Err(format!(
+            "{} is {size_bytes} bytes, over {QUERY_LOG_BYTES_MAX}; start a new log once a whole \
+             budget window has passed since its last line",
+            path.display()
+        ));
+    }
+    let text = std::fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+    guard.log().replaying.set(true);
+    let mut replayed = 0u64;
+    for (index, line) in text.lines().enumerate() {
+        let at = format!("{} line {}", path.display(), index + 1);
+        let logged: LoggedQuery = serde_json::from_str(line).map_err(|e| format!("{at}: {e}"))?;
+        if logged.query_policy_id.as_deref() != Some(policy_id.as_str()) {
+            return Err(format!(
+                "{at} was not logged under query policy {policy_id}; use one log per query policy"
+            ));
+        }
+        let counted_logged = logged
+            .refusal
+            .as_deref()
+            .is_none_or(|r| r.starts_with("Claim(") || r.starts_with("Witness("));
+        let result = guard.check(&logged.requester, stand_in(logged.account), logged.time_ms);
+        let counted_replayed = matches!(
+            result,
+            Ok(_) | Err(QueryRefusal::Claim(_)) | Err(QueryRefusal::Witness(_))
+        );
+        if counted_logged != counted_replayed {
+            return Err(format!(
+                "{at} does not replay: logged {:?}, replays as {:?}; the log was edited",
+                logged.refusal,
+                result.err()
+            ));
+        }
+        replayed += 1;
+    }
+    guard.log().replaying.set(false);
+    assert_eq!(replayed, text.lines().count() as u64);
+    Ok(replayed)
+}
+
+/// A witness that names `account` the way a real query did and fails right
+/// after the guard counts it: a balance witness with no state, or a range
+/// witness whose time window is empty.
+fn stand_in(account: Option<u64>) -> DisclosureWitness {
+    match account {
+        Some(account) => DisclosureWitness::Balance(BalanceWitness {
+            state: Vec::new(),
+            salt: [0; 32],
+            account,
+            bound: BalanceBound::AtLeast(0),
+        }),
+        None => DisclosureWitness::Range(RangeWitness {
+            range: AppendWitness {
+                frontier_old: Vec::new(),
+                tree_size_old: 0,
+                entries_new: EntriesNew::Plain(Vec::new()),
+                policy: None,
+            },
+            filter: Filter {
+                time_not_before: 1,
+                time_not_after: 0,
+                ..Filter::ANY
+            },
+        }),
+    }
+}
+
 /// Run the query through the operator's guard under `policy`, log the
 /// decision, and check that the claim links to `statements`, so a
 /// disclosure that would not verify fails before proving. Returns the guest
 /// input and the statement it must prove.
 ///
-/// Budgets count only the queries this run sees: the guard keeps no history
-/// across runs yet, so `--query-log` records decisions but does not refuse on
-/// earlier ones.
+/// With `log`, the guard first replays every decision in it, so budgets span
+/// runs; without it they count only this query.
 pub fn admit(
     witness: DisclosureWitness,
     policy: QueryPolicy,
@@ -243,20 +353,19 @@ pub fn admit(
     assert!(!statements.is_empty());
     assert!(policy.is_valid());
     let time_ms = log::now_s().saturating_mul(1000);
-    let (input, mut file_log) = match log {
+    let input = match log {
         Some(path) => {
-            let mut guard = QueryGuard::new(policy, FileQueryLog::new(path));
+            let mut guard = QueryGuard::new(policy, FileQueryLog::new(path, policy.id()));
+            replay(&mut guard)?;
+            assert!(!guard.log().replaying.get());
             let result = guard.check(requester, witness, time_ms);
-            (result, Some(guard))
+            if let Some(error) = &guard.log().error {
+                return Err(format!("could not log the query decision: {error}"));
+            }
+            result
         }
-        None => (
-            QueryGuard::new(policy, Vec::new()).check(requester, witness, time_ms),
-            None,
-        ),
+        None => QueryGuard::new(policy, Vec::new()).check(requester, witness, time_ms),
     };
-    if let Some(error) = file_log.as_mut().and_then(|g| g.log().error.clone()) {
-        return Err(format!("could not log the query decision: {error}"));
-    }
     let input = input.map_err(refusal_message)?;
     let statement = arbor_disclosure::disclose(&input).map_err(|e| format!("{e:?}"))?;
     assert_eq!(statement.query_policy_id, policy.id());

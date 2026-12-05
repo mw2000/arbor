@@ -217,7 +217,20 @@ fn a_query_the_policy_forbids_is_refused_and_logged() {
     assert!(refused.contains("BalanceExactNotAllowed"), "{refused}");
     // The unrestricted policy allows the claim; it then fails only on the
     // link, because the fixture chain never left this state.
+    // The unrestricted policy allows the claim; it then fails only on the
+    // link, because the fixture chain never left this state. It needs its
+    // own log: one log holds one policy's decisions.
+    let log_open = dir.path().join("open.jsonl");
     let unlinked = admit(
+        witness(),
+        QueryPolicy::UNRESTRICTED,
+        "regulator",
+        Some(log_open.clone()),
+        &chain(),
+    )
+    .unwrap_err();
+    assert!(unlinked.contains("state"), "{unlinked}");
+    let mixed = admit(
         witness(),
         QueryPolicy::UNRESTRICTED,
         "regulator",
@@ -225,19 +238,76 @@ fn a_query_the_policy_forbids_is_refused_and_logged() {
         &chain(),
     )
     .unwrap_err();
-    assert!(unlinked.contains("state"), "{unlinked}");
-    let lines: Vec<serde_json::Value> = std::fs::read_to_string(&log)
-        .unwrap()
-        .lines()
-        .map(|line| serde_json::from_str(line).unwrap())
-        .collect();
-    assert_eq!(lines.len(), 2);
-    assert_eq!(lines[0]["requester"], "regulator");
-    assert_eq!(lines[0]["account"], 1001);
-    assert!(lines[0]["refusal"]
+    assert!(mixed.contains("one log per query policy"), "{mixed}");
+    let lines = |path: &std::path::Path| -> Vec<serde_json::Value> {
+        std::fs::read_to_string(path)
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect()
+    };
+    let refusals = lines(&log);
+    assert_eq!(refusals.len(), 1);
+    assert_eq!(refusals[0]["requester"], "regulator");
+    assert_eq!(refusals[0]["account"], 1001);
+    assert_eq!(refusals[0]["query_policy_id"], hex(&no_exact.id()));
+    assert!(refusals[0]["refusal"]
         .as_str()
         .unwrap()
         .contains("BalanceExactNotAllowed"));
-    assert!(lines[0]["statement"].is_null());
-    assert!(lines[1]["refusal"].is_null());
+    assert!(refusals[0]["statement"].is_null());
+    let allowed = lines(&log_open);
+    assert_eq!(allowed.len(), 1);
+    assert!(allowed[0]["refusal"].is_null());
+    assert!(!allowed[0]["statement"].is_null());
+}
+
+#[test]
+fn query_budgets_span_runs_through_the_log() {
+    let dir = tempfile::tempdir().unwrap();
+    let log = dir.path().join("queries.jsonl");
+    let balance = |account: u64| {
+        DisclosureWitness::Balance(BalanceWitness {
+            state: arbor_policy::State::default().encode(),
+            salt: [0; 32],
+            account,
+            bound: BalanceBound::Exact(0),
+        })
+    };
+    // Two queries per requester per day, one per account; exact balances
+    // refused, and a refusal still spends the budget.
+    let policy = QueryPolicy {
+        balance_exact: false,
+        requester_queries_max: 2,
+        requester_window_ms: 86_400_000,
+        account_queries_max: 1,
+        ..QueryPolicy::UNRESTRICTED
+    };
+    let ask = |requester: &str, account: u64| {
+        admit(
+            balance(account),
+            policy,
+            requester,
+            Some(log.clone()),
+            &chain(),
+        )
+        .unwrap_err()
+    };
+    // Each call is a separate run: a fresh guard rebuilt from the log.
+    assert!(ask("regulator", 1001).contains("BalanceExactNotAllowed"));
+    assert!(ask("regulator", 1001).contains("AccountBudgetExhausted"));
+    assert!(ask("regulator", 2002).contains("BalanceExactNotAllowed"));
+    assert!(ask("regulator", 3003).contains("BudgetExhausted"));
+    // Budgets are per requester.
+    assert!(ask("auditor", 1001).contains("BalanceExactNotAllowed"));
+    let text = std::fs::read_to_string(&log).unwrap();
+    assert_eq!(text.lines().count(), 5);
+
+    // Deleting a counted refusal makes a later uncounted one replay
+    // differently, so the edit is caught.
+    let edited: Vec<&str> = text.lines().skip(1).collect();
+    std::fs::write(&log, edited.join("\n") + "\n").unwrap();
+    let error = ask("regulator", 4004);
+    assert!(error.contains("line 1 does not replay"), "{error}");
+    assert!(error.contains("edited"), "{error}");
 }

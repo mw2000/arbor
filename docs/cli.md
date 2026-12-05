@@ -356,9 +356,17 @@ arbor verify-disclosure ... --query-policy bank-queries.policy
   its time filter must cover whole B-second buckets. Aligned ranges differ by
   whole epochs or buckets, never by one chosen entry. 0 turns either off.
 - Declared and enforced by the operator before proving: query budgets per
-  requester and per account. `--query-log` appends every decision, refusals
-  included, as JSON lines. The CLI does not yet replay that log, so budgets
-  count only the queries of one run.
+  requester and per account. `--query-policy` requires `--query-log`, a
+  JSON-lines file of every decision, refusals included (a refused "at least"
+  claim still tells the requester something). Each run replays the log before
+  deciding, so budgets span runs. Keep one log per query policy: every line
+  names its `query_policy_id`, and a line under another policy, or a decision
+  that replays differently (an edit that changes a later decision), stops the
+  run. Replay cannot catch every deleted line, so the log is evidence only as
+  far as the operator keeps it append-only. A log
+  over 64 MiB is refused; start a new one once a whole budget window has
+  passed since its last line. Deleting the log resets the budgets, so it
+  belongs with the operator's other durable records.
 - `disclose` without `--query-policy` answers under the unrestricted policy,
   and the report says so.
 

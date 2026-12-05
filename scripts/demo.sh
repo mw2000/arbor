@@ -192,9 +192,11 @@ fi
 
 scene "8. A regulator asks questions, and gets proofs instead of data"
 say "The bank publishes which questions it answers: no exact balances, amounts only over 2+ entries,"
-say "time windows in whole hours. The guest enforces these rules; the policy's ID is in every answer."
+say "time windows in whole hours, two questions per account a day. The guest enforces the rules, the"
+say "bank enforces the quota from its query log, and the policy's ID is in every answer."
 run arbor query-policy create --out bank-queries.policy --deny-balance-exact \
-  --amounts-matched-min 2 --time-bucket 3600 --requester-queries-max 10 --requester-window-ms 86400000
+  --amounts-matched-min 2 --time-bucket 3600 --requester-queries-max 10 --requester-window-ms 86400000 \
+  --account-queries-max 2
 answer() { arbor disclose "$@" --guest-elf guest-elf --query-policy bank-queries.policy \
   --requester regulator.example --query-log queries.jsonl; }
 say "answer = arbor disclose ... --query-policy bank-queries.policy --requester regulator.example --query-log queries.jsonl"
@@ -215,6 +217,9 @@ expect_fail answer balance --proof proofs/000000000003-000000000004.arbor-proof.
 say "Asking for an exact balance is outside the published policy, so the bank cannot answer it:"
 expect_fail answer balance --proof proofs/000000000003-000000000004.arbor-proof.json \
   --account 5500 --exact 400000 --out exact.arbor-disclosure.json
+say "That refusal still counts: a third question about 5500 today is over the budget, even in a new run:"
+expect_fail answer balance --proof proofs/000000000003-000000000004.arbor-proof.json \
+  --account 5500 --at-least 200000 --out again.arbor-disclosure.json
 echo "${bold}\$ wc -l queries.jsonl   # every decision, refusals included${reset}"
 wc -l < queries.jsonl
 say "The regulator audits the chain, then checks each answer and links it to that chain:"

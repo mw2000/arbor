@@ -220,13 +220,16 @@ struct DiscloseCommon {
     guest_elf: Option<PathBuf>,
     /// The query policy to answer under (`arbor query-policy create`). The guest
     /// refuses claims it forbids, including ranges off epoch checkpoints or time
-    /// buckets. Default: the unrestricted policy.
-    #[arg(long)]
+    /// buckets. Requires --query-log, which carries the budgets across runs.
+    /// Default: the unrestricted policy.
+    #[arg(long, requires = "query_log")]
     query_policy: Option<PathBuf>,
     /// Who is asking; the query budgets count per requester.
     #[arg(long, default_value = "anonymous")]
     requester: String,
     /// Append every decision, allowed or refused, to this JSON-lines file.
+    /// Earlier decisions in it count against the budgets: keep one log per
+    /// query policy, and keep it.
     #[arg(long)]
     query_log: Option<PathBuf>,
 }
