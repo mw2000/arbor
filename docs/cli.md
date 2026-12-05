@@ -62,6 +62,29 @@ Options for each command:
   balance. No account other than the issuers may go negative.
 - `sign` signs the canonical `arbor/e1` envelope. P-256 signatures are
   normalized to low s.
+- `--manifest-entries-max N` lets an allowed signer vouch for up to N
+  entries with one signed `arbor/m2` manifest instead of one signature each
+  (an HSM signing a whole run of payments). Entries outside a manifest still
+  need their own signature.
+
+Signing a batch with one manifest:
+
+```sh
+arbor sign --key hsm.key --entries day1.entries --pending --field "1=Payroll deposit" ...
+arbor sign --key hsm.key --entries day1.entries --pending --field "1=Payroll deposit" ...
+arbor sign --key hsm.key --entries day1.entries --manifest --policy bank.policy \
+  --state arbor-operator-state.json        # reports the manifest's sequence number
+```
+
+`--pending` adds the entry with the key's ID and an all-zero signature.
+`--manifest` covers this key's trailing run of pending entries. It draws
+their nonces (the `<entries>.nonces` file `arbor prove` reuses), chains the
+leaf commitments, signs once, and inserts the manifest leaf before them. The
+manifest is a log leaf of its own and is not counted as an entry. Its
+sequence number is one more than the signer's last, read from the operator
+state (`arbor prove` saves it after each batch) and any earlier manifest in
+the same batch file. The guest rejects a skipped, replayed, or reordered
+number, and any covered entry or nonce changed after signing.
 
 `arbor prove` does the following, in this order:
 
@@ -217,6 +240,12 @@ PASS: 4 entries in 2 batches were appended under the policy, from the trusted st
    or both. `NOT anchored` means the chain is internally valid but you have
    not seen the log commit to it.
 
+When the head batch ends inside a signed manifest that continues into the
+next batch, the PASS line adds "The last N of them are under a signed
+manifest that the next batch checks: not yet proven signed." (`head.entries_pending`
+in JSON). Those entries are appended and policed, but their signature is
+proven only once the next batch closes the manifest.
+
 On failure the report names the file and the check, for example:
 
 ```text
@@ -227,7 +256,7 @@ FAIL: do not trust this log beyond the last verified batch.
 
 `--json` prints, and `--report FILE` writes, the same report as JSON
 (`arbor-audit-report` version 1). The JSON fields are `verdict`, `batches[]`,
-`head.anchored_by`, `live_log.cosigners`, and `failure.check`. Scripts should
+`head.anchored_by`, `head.entries_pending`, `live_log.cosigners`, and `failure.check`. Scripts should
 branch on `failure.check`, a stable code:
 
 | Code | Meaning |

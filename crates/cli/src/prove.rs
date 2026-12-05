@@ -13,7 +13,7 @@ use arbor_core::{
     AppendStatement, AppendWitness, BatchTree, CommittedEntry, CompactRange, EntriesNew, Hash,
     Nonce, PolicyWitness,
 };
-use arbor_policy::{check_batch, Entry, Policy, PolicyId, State, Window};
+use arbor_policy::{check_batch, Entry, Manifest, Policy, PolicyId, State, Window};
 use arbor_proof_file::{hex, unhex, unhex_hash, ProofFile, ReceiptFile};
 use arbor_verify::Verifier;
 use jolt_sdk::PrivateInput;
@@ -262,9 +262,17 @@ pub fn default_window(entries: &[Vec<u8>]) -> Result<Window, String> {
     let mut first = u64::MAX;
     let mut last = 0;
     for (index, bytes) in entries.iter().enumerate() {
-        let entry = Entry::parse(bytes).map_err(|e| format!("entry {index}: {e:?}"))?;
-        first = first.min(entry.timestamp);
-        last = last.max(entry.timestamp);
+        let timestamp = if Manifest::is_manifest(bytes) {
+            Manifest::parse(bytes)
+                .map_err(|e| format!("leaf {index}: manifest {e:?}"))?
+                .time
+        } else {
+            Entry::parse(bytes)
+                .map_err(|e| format!("entry {index}: {e:?}"))?
+                .timestamp
+        };
+        first = first.min(timestamp);
+        last = last.max(timestamp);
     }
     assert!(first <= last);
     Ok(Window {
@@ -273,7 +281,7 @@ pub fn default_window(entries: &[Vec<u8>]) -> Result<Window, String> {
     })
 }
 
-fn fresh_salt() -> Result<Hash, String> {
+pub fn fresh_salt() -> Result<Hash, String> {
     let mut salt = [0u8; 32];
     getrandom::getrandom(&mut salt).map_err(|e| format!("OS randomness: {e}"))?;
     Ok(salt)
@@ -303,20 +311,55 @@ fn batch_nonces(entries_path: &Path, count: usize) -> Result<Vec<Nonce>, String>
     if let Some(nonces) = read_nonces(entries_path, count)? {
         return Ok(nonces);
     }
-    let path = nonces_path(entries_path);
     let mut nonces = Vec::with_capacity(count);
-    let mut text = String::with_capacity(count * 65);
     for _ in 0..count {
-        let nonce = fresh_salt()?;
-        text.push_str(&hex(&nonce));
-        text.push('\n');
-        nonces.push(nonce);
+        nonces.push(fresh_salt()?);
     }
-    write_private(&path, text.as_bytes())?;
+    write_nonces(entries_path, &nonces)?;
     Ok(nonces)
 }
 
-fn nonces_path(entries_path: &Path) -> PathBuf {
+/// Extend a batch's nonces file to `count` nonces, drawing fresh ones for
+/// the new leaves and creating the file if needed. Existing nonces are kept:
+/// a manifest may already commit to the leaves they hide.
+pub fn extend_nonces(entries_path: &Path, count: usize) -> Result<Vec<Nonce>, String> {
+    assert!(count <= BATCH_ENTRIES_MAX + 1);
+    let path = nonces_path(entries_path);
+    let mut nonces = Vec::with_capacity(count);
+    if path.exists() {
+        let text =
+            std::fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+        for line in text.lines().filter(|l| !l.trim().is_empty()) {
+            if nonces.len() == count {
+                return Err(format!(
+                    "{} has more nonces than its batch has leaves",
+                    path.display()
+                ));
+            }
+            nonces.push(
+                unhex_hash(line.trim()).ok_or(format!("{}: not hex nonces", path.display()))?,
+            );
+        }
+    }
+    while nonces.len() < count {
+        nonces.push(fresh_salt()?);
+    }
+    write_nonces(entries_path, &nonces)?;
+    assert_eq!(nonces.len(), count);
+    Ok(nonces)
+}
+
+/// Replace a batch's nonces file (0600).
+pub fn write_nonces(entries_path: &Path, nonces: &[Nonce]) -> Result<(), String> {
+    let mut text = String::with_capacity(nonces.len() * 65);
+    for nonce in nonces {
+        text.push_str(&hex(nonce));
+        text.push('\n');
+    }
+    write_private(&nonces_path(entries_path), text.as_bytes())
+}
+
+pub fn nonces_path(entries_path: &Path) -> PathBuf {
     PathBuf::from(format!("{}.nonces", entries_path.display()))
 }
 
@@ -373,18 +416,6 @@ pub async fn prove(options: &ProveOptions) -> Result<PathBuf, String> {
     let size_old = operator.tree.size();
     let size_new = size_old + entries.len() as u64;
 
-    // Native check first: a bad batch fails fast, with the reason.
-    let salt_after = fresh_salt()?;
-    let (_, policy_state_after) = check_batch(
-        &policy_bytes,
-        operator.policy_state.clone(),
-        &operator.salt,
-        &salt_after,
-        window,
-        &entries,
-    )
-    .map_err(|rejection| format!("the batch breaks the policy: {rejection:?}"))?;
-
     let entries_new = if options.plain_leaves {
         EntriesNew::Plain(entries.clone())
     } else {
@@ -400,6 +431,29 @@ pub async fn prove(options: &ProveOptions) -> Result<PathBuf, String> {
                 .collect(),
         )
     };
+    // Native check first: a bad batch fails fast, with the reason. It sees
+    // the leaf commitments, which signed manifests chain over.
+    let salt_after = fresh_salt()?;
+    let checked = match &entries_new {
+        EntriesNew::Committed(leaves) => check_batch(
+            &policy_bytes,
+            operator.policy_state.clone(),
+            &operator.salt,
+            &salt_after,
+            window,
+            leaves,
+        ),
+        EntriesNew::Plain(leaves) => check_batch(
+            &policy_bytes,
+            operator.policy_state.clone(),
+            &operator.salt,
+            &salt_after,
+            window,
+            leaves,
+        ),
+    };
+    let (_, policy_state_after) =
+        checked.map_err(|rejection| format!("the batch breaks the policy: {rejection:?}"))?;
     // What the log stores: commitments, unless --plain-leaves.
     let log_leaves = entries_new.log_leaves();
 

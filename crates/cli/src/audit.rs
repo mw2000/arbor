@@ -87,6 +87,9 @@ pub struct HeadReport {
     /// last proof file), `live_log`, `witness` (a witness's cosigned
     /// checkpoint). Empty when nothing does.
     pub anchored_by: Vec<&'static str>,
+    /// Entries at the end of the log under a signed manifest whose digest
+    /// the next batch checks: appended and policed, not yet proven signed.
+    pub entries_pending: u32,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -247,6 +250,7 @@ pub fn audit_chain(
         root: hex(&head.root),
         state: head.policy_state.map(|s| hex(&s)),
         anchored_by: if anchored { vec!["anchor"] } else { vec![] },
+        entries_pending: head.entries_pending,
     });
     report.verdict = "pass";
     report
@@ -561,6 +565,13 @@ pub fn render(report: &AuditReport) -> String {
         ),
         _ => "FAIL: do not trust this log beyond the last verified batch.".to_string(),
     });
+    let pending = report.head.as_ref().map_or(0, |h| h.entries_pending);
+    if report.verdict == "pass" && pending > 0 {
+        line(format!(
+            "      The last {pending} of them are under a signed manifest that the next batch checks: \
+             not yet proven signed."
+        ));
+    }
     out
 }
 

@@ -22,6 +22,7 @@ mod disclose;
 mod evidence;
 mod keys;
 mod log;
+mod manifest;
 mod policy;
 mod prove;
 mod query_policy;
@@ -154,6 +155,20 @@ struct SignArgs {
     /// A ledger posting, ACCOUNT:debit|credit:AMOUNT (repeatable).
     #[arg(long = "posting", value_name = "ACCOUNT:SIDE:AMOUNT")]
     postings: Vec<String>,
+    /// Add the entry unsigned, for a later --manifest by this key to vouch for.
+    #[arg(long, conflicts_with = "manifest")]
+    pending: bool,
+    /// Sign one manifest over this key's pending entries at the end of the
+    /// batch file, instead of adding an entry. --timestamp is the manifest's time.
+    #[arg(long, requires = "policy", conflicts_with_all = ["fields", "fields_hex", "postings"])]
+    manifest: bool,
+    /// The policy file (with --manifest): its ID and manifest rule.
+    #[arg(long)]
+    policy: Option<PathBuf>,
+    /// The operator state file (with --manifest): the signer's last sequence
+    /// number. Absent or missing: this signer has no proven manifests yet.
+    #[arg(long)]
+    state: Option<PathBuf>,
 }
 
 #[derive(Subcommand)]
@@ -543,6 +558,26 @@ fn sign(args: &SignArgs) -> Result<(), String> {
         std::fs::read_to_string(&args.key).map_err(|e| format!("{}: {e}", args.key.display()))?;
     let signer = EntrySigner::from_file_json(&key_text)?;
     let timestamp = args.timestamp.unwrap_or_else(log::now_s);
+    if args.manifest {
+        let policy = args.policy.as_deref().expect("clap requires --policy");
+        let signed = manifest::sign(
+            &signer,
+            &args.entries,
+            policy,
+            args.state.as_deref(),
+            timestamp,
+        )?;
+        eprintln!(
+            "Signed manifest #{} at {} over {} pending entries with {}, inserted at line {} of {}.",
+            signed.seq,
+            signed.time,
+            signed.count,
+            signer.scheme().name(),
+            signed.index + 1,
+            args.entries.display()
+        );
+        return Ok(());
+    }
     let mut entry = arbor_policy::EntryBuilder::new(timestamp);
     for field in &args.fields {
         let (tag, value) = split_tag(field)?;
@@ -556,7 +591,11 @@ fn sign(args: &SignArgs) -> Result<(), String> {
         let tag = args.postings_tag.ok_or("--posting needs --postings-tag")?;
         entry = entry.field(tag, policy::encode_postings(&args.postings)?);
     }
-    let leaf = signer.sign(&entry);
+    let leaf = if args.pending {
+        signer.pending(&entry)
+    } else {
+        signer.sign(&entry)
+    };
     if leaf.len() > arbor_policy::ENTRY_BYTES_MAX as usize {
         return Err("entry is over the 16 KiB envelope limit".into());
     }
@@ -567,8 +606,18 @@ fn sign(args: &SignArgs) -> Result<(), String> {
         .open(&args.entries)
         .map_err(|e| format!("{}: {e}", args.entries.display()))?;
     writeln!(file, "{}", hex(&leaf)).map_err(|e| e.to_string())?;
+    // Once a manifest drew nonces for this batch, every leaf needs one.
+    if prove::nonces_path(&args.entries).exists() {
+        let count = prove::read_entries(&args.entries)?.len();
+        prove::extend_nonces(&args.entries, count)?;
+    }
     eprintln!(
-        "Signed a {}-byte entry at {timestamp} with {} and appended it to {}.",
+        "{} a {}-byte entry at {timestamp} with {} and appended it to {}.",
+        if args.pending {
+            "Added (pending a manifest)"
+        } else {
+            "Signed"
+        },
         leaf.len(),
         signer.scheme().name(),
         args.entries.display()

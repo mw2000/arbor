@@ -197,6 +197,28 @@ fn honest_chain_passes_in_any_file_order() {
     assert!(crate::audit::render(&report).contains("PASS: 6 entries in 3 batches"));
 }
 
+#[test]
+fn a_head_under_an_open_manifest_is_reported_as_not_yet_signed() {
+    let mut chain = chain(&[3, 2]);
+    let report = run_audit(&chain.files, &config(&chain.log, 0));
+    assert_eq!(report.head.as_ref().unwrap().entries_pending, 0);
+    assert!(!crate::audit::render(&report).contains("not yet proven signed"));
+    // The guest sets entries_pending when a manifest spans into the next
+    // batch; the fake checker accepts the proof, so only the report changes.
+    chain.files[1]
+        .statement
+        .policy
+        .as_mut()
+        .unwrap()
+        .entries_pending = 2;
+    let report = run_audit(&chain.files, &config(&chain.log, 0));
+    assert_eq!(report.verdict, "pass", "{:?}", report.failure);
+    assert_eq!(report.head.as_ref().unwrap().entries_pending, 2);
+    let text = crate::audit::render(&report);
+    assert!(text.contains("The last 2 of them"), "{text}");
+    assert!(text.contains("not yet proven signed"), "{text}");
+}
+
 /// Each case breaks one thing in an honest two-batch chain and names the
 /// check that must catch it.
 #[test]

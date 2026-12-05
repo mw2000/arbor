@@ -93,21 +93,33 @@ impl EntrySigner {
 
     /// Sign an entry envelope and return the leaf bytes.
     pub fn sign(&self, entry: &EntryBuilder) -> Vec<u8> {
-        let signer_id = self.public_key().id();
-        let leaf = match self {
-            EntrySigner::P256(key) => entry.build(&signer_id, |message| {
+        let leaf = entry.build(&self.public_key().id(), |message| self.sign_bytes(message));
+        assert!(arbor_policy::Entry::parse(&leaf).is_ok());
+        leaf
+    }
+
+    /// An entry this key will vouch for in a manifest instead of signing it:
+    /// its signer ID with an all-zero signature.
+    pub fn pending(&self, entry: &EntryBuilder) -> Vec<u8> {
+        let leaf = entry.build(&self.public_key().id(), |_| [0; 64]);
+        assert!(arbor_policy::Entry::parse(&leaf).is_ok());
+        leaf
+    }
+
+    /// Sign raw bytes: an entry envelope's or a manifest's signed message.
+    pub fn sign_bytes(&self, message: &[u8]) -> [u8; 64] {
+        match self {
+            EntrySigner::P256(key) => {
                 use p256::ecdsa::signature::Signer as _;
                 let signature: p256::ecdsa::Signature = key.sign(message);
                 // The policy accepts only low-s signatures.
                 arbor_policy::rules::p256::normalize_s(&signature.to_bytes().into())
-            }),
-            EntrySigner::Ed25519(key) => entry.build(&signer_id, |message| {
+            }
+            EntrySigner::Ed25519(key) => {
                 use ed25519_dalek::Signer as _;
                 key.sign(message).to_bytes()
-            }),
-        };
-        assert!(arbor_policy::Entry::parse(&leaf).is_ok());
-        leaf
+            }
+        }
     }
 
     pub fn to_file_json(&self) -> String {

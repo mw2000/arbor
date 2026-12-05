@@ -7,8 +7,8 @@ use std::path::PathBuf;
 
 use arbor_policy::rules::ledger::{Posting, Side};
 use arbor_policy::{
-    FieldKind, FieldRule, LedgerRule, Policy, SchemaRule, SignerKey, SignerRule, TimeRule,
-    ENTRY_BYTES_MAX, LEDGER_POSTINGS_MAX,
+    FieldKind, FieldRule, LedgerRule, ManifestRule, Policy, SchemaRule, SignerKey, SignerRule,
+    TimeRule, ENTRY_BYTES_MAX, LEDGER_POSTINGS_MAX,
 };
 use arbor_proof_file::hex;
 
@@ -55,6 +55,10 @@ pub struct CreateArgs {
     /// An account allowed to go negative, such as external cash (repeatable).
     #[arg(long = "issuer", value_name = "ACCOUNT")]
     issuers: Vec<u64>,
+    /// Let allowed signers vouch for up to N entries with one signed manifest
+    /// (`arbor sign --manifest`) instead of signing each. Needs --signer.
+    #[arg(long, value_name = "N")]
+    manifest_entries_max: Option<u16>,
 }
 
 pub fn run(command: PolicyCommand) -> Result<(), String> {
@@ -135,6 +139,9 @@ fn build(args: &CreateArgs) -> Result<Policy, String> {
     } else if !args.issuers.is_empty() {
         return Err("--issuer needs --ledger-tag".into());
     }
+    policy.manifest = args
+        .manifest_entries_max
+        .map(|entries_max| ManifestRule { entries_max });
     policy.validate().map_err(|e| {
         format!("invalid policy (duplicate key, issuer, or field, or a limit): {e:?}")
     })?;
@@ -266,6 +273,13 @@ pub fn describe(policy: &Policy) -> String {
         )),
         None => out.push_str("ledger    unchecked\n"),
     }
+    match &policy.manifest {
+        Some(rule) => out.push_str(&format!(
+            "manifest  a signer may vouch for up to {} entries with one signed manifest\n",
+            rule.entries_max
+        )),
+        None => out.push_str("manifest  none: every entry carries its own signature\n"),
+    }
     out
 }
 
@@ -285,5 +299,6 @@ fn describe_json(policy: &Policy) -> serde_json::Value {
         "ledger": policy.ledger.as_ref().map(|r| serde_json::json!({
             "postings_tag": r.postings_tag, "issuers": r.issuers,
         })),
+        "manifest": policy.manifest.map(|r| serde_json::json!({ "entries_max": r.entries_max })),
     })
 }
