@@ -1,0 +1,10 @@
+		{
+  "format": "arbor-receipt",
+  "version": 2,
+  
+    "inclusion": [
+    "6a6a6r34f144",
+    "",  "8c22c9c31c5d"
+  ],
+  "entry"	: "6172626f44600020200000222"
+}

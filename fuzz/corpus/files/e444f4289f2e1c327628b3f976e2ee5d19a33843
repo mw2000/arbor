@@ -1,13 +1,0 @@
-{
-  "format": "arbor-receipt",
-  "version": 2,
-  "statement": {
- 
-    "leaf_mode": "committed",
-    "po|icy": null
-  },
-  "lcaf_indeinc": [
-    "6a0f91b4315d"
-  ],
-  "nonce": "612"
-}

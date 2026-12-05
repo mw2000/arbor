@@ -1,0 +1,11 @@
+{
+  "format": "arbor-disclosure",
+  "version": 1, "statement": {
+    "version": 1,
+    "claim":{ 
+      "balance":	      { "bound":     	"exact" 
+     
+}     }
+  },
+  "di_iD": "04040404040404"
+}

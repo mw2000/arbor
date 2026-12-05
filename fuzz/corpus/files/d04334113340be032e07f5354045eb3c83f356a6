@@ -1,0 +1,13 @@
+{
+  "format": "arbor-disclosure",
+  "version": 1,
+  "statement": {
+    "version": 3,
+    "query_policy_id"  :[  1038
+    ],
+    "cl": {
+    }
+  },
+  "disclosuy_id": "0202020252",
+  "proof": "AQIDá"
+}

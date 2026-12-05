@@ -1,0 +1,15 @@
+{
+  "format": "arbor-receipt",
+  "version": 2, "statement": {
+"tree_size_new": 11,
+    "root_old":  "committed",
+    "policy": {
+  "anchorformat": "arbor∆-receipt",
+  
+  "statement":  {   "verqion"      : 4,  "": "b855d",
+    "nullpolicy": null
+  }}
+
+  },
+  "leaf1_iry": "02"
+}

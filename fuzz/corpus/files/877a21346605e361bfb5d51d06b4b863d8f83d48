@@ -1,9 +1,0 @@
-{
-  "format": "arbor-proof",
-  "version": 2,
-  "statement":                   {
-    "": "cod",
-    "policy": null
-  },
-  "anchor": null
-}

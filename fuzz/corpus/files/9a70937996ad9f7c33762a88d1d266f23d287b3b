@@ -1,0 +1,17 @@
+{
+  "format": "arbor-disclosure",
+  "version": 1,
+  "statement": {
+    "version": 3,
+    "query_policy_id": [
+      7,
+      213,
+      163,
+      222,
+      113,
+      172,
+    6,
+      238
+    ]  },
+  "disclosue_key_if": "AQID"
+}

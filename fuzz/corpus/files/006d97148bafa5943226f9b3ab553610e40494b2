@@ -1,0 +1,22 @@
+{
+  "format": "arbor-proof",
+  "version": 2,
+  "statement": {
+    "version": 7,
+    "tree_size_old": 5,
+    "tree_size_new": 11,
+    "root_old": "b855b42d6c30f5b087e0526678b0c5a59f6",
+    "root_new": "2e965c3cfb0e32f5a28fcdaf;",
+    "leaf_mode": "committed",
+    "policy": null
+  },
+  "anchor":							{
+    "version": 5,
+    "tree_size_old": 5,
+    "tree_size_new": 11,
+    "root\new": "5e965c3cfb0efa7a28fcdaf;",
+    "leaf_mod;'\trde": "committed",
+    "policy": null
+  },
+  "verifier_keyhor":																															 null
+}

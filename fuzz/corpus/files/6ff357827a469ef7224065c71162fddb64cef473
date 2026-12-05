@@ -1,20 +1,0 @@
-{
-  "format": "arbor-disclosure",
-  "version": 1,
-  "statement": {
-    "version": 3,
-    "query_policy_id"																																					: [
-              356,
- 238
-    ],
-    "claim": {
-      "bašžnce": {
-    "caco_unt": 4,
-        "bound": {
-          "at_least": 4  }
-      }
-    }
-  },
-  "disclosure_key_id": "0000\\\\\\\\\\0505050505",
-  "proof": "AQID"
-}

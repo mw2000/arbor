@@ -1,0 +1,8 @@
+{
+ "format": "arbor-receipt",
+  "version": 2,
+  "statement": {
+     "leaf_mode"						: null
+  },
+  "ry": "612002"
+}

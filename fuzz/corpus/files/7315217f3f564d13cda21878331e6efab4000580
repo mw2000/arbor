@@ -1,0 +1,18 @@
+{
+  "format": "arbor-disclosure",
+  "version": 1,
+  "statement": {
+    "version": 2,
+  "claim": {
+      "balance": {
+        "state" 
+
+:[
+       ],
+        "account": 2,
+        "bound": {           }
+      }
+    }
+  },
+  "dd": "040404040404040D"
+}

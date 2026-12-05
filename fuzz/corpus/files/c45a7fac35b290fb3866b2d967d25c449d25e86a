@@ -1,0 +1,10 @@
+{
+  "format": "arbor-proof",
+  "version": 2,
+  "statement": {
+        "tree_size_new":1,
+    "root_old": "b5b6\\\u000301\uFFF111111ve11111111111\uFFFcfb0efô2ad67tomitted",
+    "pgolicy": null
+  },
+  "verifir": null
+}

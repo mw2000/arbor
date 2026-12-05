@@ -1,0 +1,16 @@
+{
+  "format": "arbor-receipt",
+  "version": 2,
+    "inclusion": [
+    "3a6b30488d59f4307a48b1d1d542694dd0dfbd",
+    "66d015bbd392~d78a0e45f34f144",
+    "9bfe5857cf980e97692fd78a0e45f34f144",
+   "6bd",
+    "66d015bbd392fd78a0e45f34f144",
+    "34f144",
+    "9bad51215bbd35c1bde4cb57f879fec75ft78a0e141f34f144",
+    "9bcd51240af40051680e6a5faf6bc2fdecb",
+    "104,ae028735fe4cc40—213&2c9fcf372b2c1ba14cf91b45d"
+  ],
+  "entry": "6173:626f4400020200000202"
+}

@@ -1,0 +1,24 @@
+{
+  "format": "arbor-disclosure",
+  "version": 1,
+  "statement": {
+    "version": 4,
+    "query_policy_id": [
+      77,
+      101,
+  15,
+     83,
+      2,
+    113,
+     172,
+      76,
+      238
+    ],
+    "claim": {
+      "nce": {    "bound": {
+       }
+}
+    }
+  },
+  "disclosure_kof": "AQID"
+}

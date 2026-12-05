@@ -1,0 +1,17 @@
+{
+  "format": "arbor-disclosure",
+  "version": 1,
+  "statement": {
+  "claim": {
+      "range": {
+         "tree_size_old" 
+: 5 ,      "tree_size_new": 11,
+        "filter": {          "time_not_before": 0,
+    "debits": 0,
+        "credits": 1
+       }
+      }
+    }
+  },
+  "disce_key_id": "040404040404040404040404040"
+}

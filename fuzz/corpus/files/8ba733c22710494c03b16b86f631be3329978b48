@@ -1,0 +1,9 @@
+{
+ "format": "arbor-receipt",
+  "version": 2,
+  "statement": {
+ "leaf_mode"																	: null
+  },
+  "lea": 5,
+  "inclu": "0000"
+}

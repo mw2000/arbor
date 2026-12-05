@@ -1,0 +1,51 @@
+{
+ "format": "arbor-disclosure",
+  "version": 1,
+  "statement": {
+    "version": 3,
+    "query_policy_id": [
+      77,
+      101,
+      255,
+      179,
+      4,
+      100,
+      231,
+      127,
+      66,
+      90,
+      93,
+      30,
+      88,
+      160,
+      64,
+      93,
+      97,
+      157,
+      83,
+      2,
+      145,
+      166,
+      217,
+      92,
+      0,
+      213,
+      163,
+ 22,
+      113,
+      172,
+      76,
+      238
+    ],
+    "claim": {
+      "range": {
+        "root_oldDDyyyyyyyyyyyyyyyyyyyyyyyyy\uD999\uDDDDD'\uD000\uDDDDyyyyyyyyyyyyyyyyyyyyyyyyy": [
+          184,
+          84,
+             63,
+     1,
+          175  ],
+        "": 11     }
+    }
+  }, "proof": "AQID"
+}

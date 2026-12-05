@@ -1,0 +1,15 @@
+{
+  "format": "arbor-proof",
+  "version": 2,
+  "statement": {
+    "version": 7,
+    "tree_size_old": 5,
+    "tree_size_new": 11,  "root_old": "b855b42d6c30f5b087e05266783fbd6e394f7b926013ccaa67700a8b0c5a596f",
+    "root_new" :"6e965c3cfb0efc40d6f6ece32f5b890e27172ad67be42ac9b1359fa7a28fcdaf",
+    "leaf_mode": "committed",
+    "policy": null
+  },
+  "verifier_key_id": "0606060606060606060606060606060606060606060606060606060606060606",
+  "proof": "CQkwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwJCJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJlllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllp",
+  "anchor": null
+}

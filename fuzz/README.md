@@ -37,14 +37,15 @@ witnesses, policies, states, leaves, and files written by
 
 ## Runs
 
-8-vCPU Amp orb, all seven targets in parallel, Jolt rev `00df7b6`:
+8-vCPU Amp orb, all seven targets in parallel, Jolt rev `00df7b6`, on
+envelope v2 and state v4 (signer records in the state tree):
 
 | Target | Time | Executions | Crashes |
 | --- | ---: | ---: | ---: |
-| append_witness | 15 min | 3.2 M | 0 |
-| policy_state | 15 min | 19.8 M | 0 (1 before the `PartialState::decode` fix, F6 in `docs/soundness.md`) |
-| policy | 15 min | 140.8 M | 0 |
-| leaves | 15 min | 167.9 M | 0 |
-| disclosure_input | 15 min | 33.1 M | 0 |
-| query_policy | 15 min | 331.3 M | 0 |
-| files | 15 min | 16.8 M | 0 |
+| append_witness | 10 min | 2.4 M | 0 |
+| policy_state | 10 min | 15.0 M | 0 (1 before the `PartialState::decode` fix, F6 in `docs/soundness.md`) |
+| policy | 10 min | 98.8 M | 0 |
+| leaves | 10 min | 120.5 M | 0 |
+| disclosure_input | 10 min | 20.7 M | 0 |
+| query_policy | 10 min | 254.0 M | 0 |
+| files | 10 min | 13.1 M | 0 |

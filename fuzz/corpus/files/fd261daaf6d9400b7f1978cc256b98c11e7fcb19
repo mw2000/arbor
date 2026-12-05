@@ -1,0 +1,16 @@
+{
+  "format": "arbor-disclosure",
+  "version": 1,
+  "statement": {
+  "claim": {
+      "range": {
+     "tree_size_old" : 5
+ ,      "tree_size_new" :11,
+        "leaf_mode": "committed",
+        "filter": {
+    }
+      }
+    }
+  },
+  "disclosure_ke_id": "04048"
+}

@@ -1,39 +1,0 @@
-{
-  "format": "arbor-disclosure",
-  "version": 1,
-  "statement": {
-    "version": 3,
-    "query_policy_id": [
-      77,   527,
-      66,
-      90,
-      93,
-      30,
-          76,
-      238
-    ],
-    "claim": {
-      "range": {
-        "root_old": [
-          184,
-          85,
-          180,
-       48,
-          245,
-          15,
-          175
-        ],
-        "tree_size_old": 5,
-        "tree_size_new": 11,
-        "ler": {
-          "time_not_be&ore": 0,
-          "time_not_after": 18446744073709551615,
-                "entries_unreadabše": 4,
-       "credits": 1
-        }
-      }
-    }
-  },
-  "disclosure_key_id": "0incnusionÏËÏËÏË40Ï/04ËÕ040404040404040úúú505",
-  "proof": "AQID"
-}

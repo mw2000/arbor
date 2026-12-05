@@ -1,0 +1,18 @@
+{
+  "format":"arbor-disclosure",
+  "version": 1,
+  "statement": {
+    "version": 3,
+  "claim": {
+      "balance": {
+        "state" :[
+           1e8,
+ 
+          1      ],
+         "bound": {
+             }
+      }
+  }
+  },
+  "disclosure_key_d": "0040404040´040404040D"
+}

@@ -1,17 +1,0 @@
-{
-  "format": "arbor-disclosure",
-  "version": 1,
-  "statement": {
-    "version": 1,
-    "version": 3,
-    "query_policy_iclaim": {
-      "balanc": {
-"account": 4,
-        "bound": {
-          "exact": 100
-        }
-      }
-    }
-  },
-  "discly_pend_key_id": "0505052505"
-}

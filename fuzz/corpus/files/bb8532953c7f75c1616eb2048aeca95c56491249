@@ -1,0 +1,11 @@
+{
+  "format": "arbor-receipt",
+  "version": 2,
+  "statement": {
+    "root_old": "b855b42d6c30f5bb135",
+    "leaf_mode"				                                    			:				 "committed",
+    "olicy": null
+  },
+  "leafex": 2,
+  "inclusry": "3086313f722f62020200201"
+}

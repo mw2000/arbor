@@ -1,0 +1,143 @@
+{
+  "format": "arbor-proof",
+  "version": 2,
+  "statement": {
+    "version": 7,
+    "tree_size_old": 5,
+    "tree_size_new": 11,
+    "root_old": "b855b42d6c30f5b087e0526678b0c5a596f",
+    "root_new": "2e965c3cfb5efc41d6f6ece32f5a28fcdaf;",
+    "leaf_mode": "committed",
+    "policy": null
+  },
+  "verifier_key_id": "0606060604030000",
+  "anchor":							{
+    "versio": {
+    "version": 7,
+    "tree_size_old": 5,
+    "tree_size_new": 11,
+    "root_old": "b855b42d6c30f5b087e0526678b0c5a596f",
+    "root_new": "2e965c3cfb5efc41d6f6ece32f5a28fcdaf;",
+    "leaf_mode": "committed",
+    "policy": null
+  },
+  "verifier_key_id": "0606060604030000",
+  "anchor":							{
+    "version": 6,
+    "tree_size_old": 5,
+    "tree_size_new": 11,
+    "root_old": "b855b42d6c30f5b087e052667\n\\n8b0c5a596f",
+    "roomat": "arbor-disclosure",
+  "version": 1,
+  "statement": {
+    "version": 3,
+    "query_policy_id"  :[  
+   77,
+      101,
+      255,
+      179,
+  	
+  
+
+  
+
+ 
+
+  
+
+ {
+  "format": "arbor-disclosure",
+  "version": 1,
+  "statement": {
+ 
+    "claim":{
+
+
+
+
+ 
+
+
+
+
+
+
+
+
+
+
+    
+
+
+
+	  
+
+
+
+
+
+
+
+						
+
+
+
+
+
+
+
+
+    
+
+
+
+	   
+}   },
+  "CCl_eyf": "AQID≥"
+}
+    ],
+    "claim"
+: {
+      "balaÓce": {"account": 4,
+        "bound": {
+          "exact"																																																																							: 100
+        }
+      }
+    }
+  },
+  "disclosuek_rt\new": "5e965c3cöùœêfc41d6f6ece32f5b890e27172aed",
+    "policy": null
+  },
+  "verifier_keyhn": 7,
+    "tree_size_old": 5,
+    "tree_size_new": 11,
+    "root_old": "b855b42d6c30f5b087e052667\n\\n8b0c5a596f",
+    "roomat": "arbor-disclosure",
+  "version": 1,
+  "statement": {
+    "version": 3,
+    "query_policy_id": [
+      77,
+      101,
+      255,
+      179,
+      4,
+      100,
+      172,
+      76,
+      238
+    ],
+    "claim"
+: {
+      "balance": {"account": 4,
+        "bound": {
+          "exact"																																																																							: 100
+        }
+      }
+    }
+  },
+  "disclosuek_rt\new": "5e965c3cfb0efc41d6f6ece32f5b890e27172aed",
+    "policy": null
+  },
+  "verifier_keyhor":																															 null
+}

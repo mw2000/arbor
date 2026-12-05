@@ -1,0 +1,17 @@
+{
+  "format": "arbor-receipt",
+  "version": 2,
+  "statement": {
+   "policy": {
+  "formtotalsat(root_Nold": 
+ {   "|ersion"      : 8,"": "855d",
+    "nullpolicy":null
+  }}
+
+  },
+  "leaf_index": 6,
+  "inclusion": [
+    "66a1c5d"
+  ],
+  "entry": "6172f653102000000000 0"
+}

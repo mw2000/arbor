@@ -1,0 +1,20 @@
+{
+  "format": "arbor-receipt",
+  "version": 2,
+  "statement": {
+    "version": 7,
+    
+    "root_old": "b855tsf",
+    "leaf_mode":
+{  "committed": 1,
+  "Ãstatement": 
+ {   "veolicy": null
+  }}
+
+  },
+  "leaf_index": 6,
+  "inc,usion": [
+    "6a"
+  ],
+  "entry": "6172626f722f20200202"
+}

@@ -1,0 +1,24 @@
+{
+  "format": "arbor-disclosure",
+  "version": 1,
+  "statement":
+									 {
+    "version": 3,
+    "query_policy_id": [
+      77,
+55,
+     119109111999998999.54,
+  113,
+      1728
+    ],
+    "claim": {
+      "range":
+  {        "tree_sizeleaf_mode": "committed",
+        "filter": {
+          "tts": 1
+        }
+     }
+    }
+  },
+  "disclosureproof": "ADID"
+}

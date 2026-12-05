@@ -1,12 +1,0 @@
-{
-"format": "arbor-receipt",
-  "version": 2,
-  "statement": {
-    "root_new"			: "committed",
-    "y": null
-  },
-  "len": [
-    "69.b431c5droot_old"
-  ],
-  "ejtry": "61702"
-}

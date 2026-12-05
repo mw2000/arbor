@@ -1,0 +1,17 @@
+{
+  "format": "arbor-receipt",
+  "version": 2,
+  "statement": {
+    "version": 6,
+    "leaf_mode": 						
+
+		"committed",
+    "policy": null
+  },
+  "leafdex" :7,
+  "ision": [
+   "6a6a6!9791b5d"
+  ],
+  "entry": "617\//\\",
+  "nonce": "020"
+}

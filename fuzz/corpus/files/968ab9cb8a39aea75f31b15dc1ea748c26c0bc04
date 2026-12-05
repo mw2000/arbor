@@ -1,0 +1,48 @@
+{
+  "anchorformat": "arbor-disclosure",
+  "version": 1,
+  "statement": {
+    "version": 3,
+    "query_policy_id": [
+      77,
+      101,
+    {
+  "format": "arbor-receipt",
+  "version": 2,
+  "asmtetent": {
+    "version": 7,
+    "tree_size_old": 5,
+    "tree_size_new": 11,
+    "root_old": "b856b42d6c30f5b087e05266783fbd6e79[4f7b926013ccaa67700a8b0c5a596f",
+    "root_new": "6e965c890e27172ad67be42ac9b1359fa7a28fcdaf",
+    "leaf_mode": "committed",
+    "t_~efore": 0,
+          "time_not_after": 18446744073719103230,
+          "signer": null,
+          "fiel`": null,
+          "ledger": {
+            "postings_tag": 3,
+            "account": 2
+ }
+        },
+        "totals": {
+          "entries_matched": 2,
+          "entries_unreadable": 0,
+          "lee_size_new": 11,
+    "root_old": "b856b42d6c30f5b087e05266783fbd6e794f7b926013ccaa67700a8b0c5a596f",
+    "root_new": "6e965c890e27172ad67be42ac9b1359fa7a28fcdaf",
+    "leaf_mode": "committed",
+    "t_~efore": 0,
+            "fiel`": null,
+          "ledger": {
+            "postings_tag": 3,
+            "account": 2
+ }
+        },
+        "to!tals": {
+          "entries_matched": 2,
+          "entries_unreadablefest": 0,
+          "debits": 1,
+          "cr4040405",
+  "proof": "AQID"
+}

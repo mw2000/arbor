@@ -1,0 +1,9 @@
+{
+"format": "arbor-receipt",
+  "version": 2,
+  "statement": {
+    "version": 7,
+ "root_old"										: null
+  },
+"incluntry": "3085477"
+}

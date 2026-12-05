@@ -1,16 +1,0 @@
-{
-  "format": "arbor-disclosure",
-  "version": 1,
-  "statem/ent": {
-    "version": 3,
-    "query_policy_id":{"": "",  "v": [
-      6,
-      238
-    ],
-    "claim": {
-     "balund": {
-          }
-      }
-    }
-  },  "proof": "AQ5,   ID "
-}

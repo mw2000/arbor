@@ -1,18 +1,0 @@
-{
-  "format": "arbor-disclosure",
-  "version": 1,
-  "statement": {
-    "n": 3,
-    "query_policy_id": [
-       ],
-    "claim": {
-      "balance": {
-        "state": [
-          162,6],
-   "bound": {
-          "exact": 100
-        }
-      }
-    }
-  },  "proof": "ID"
-}

@@ -1,12 +1,0 @@
-{
-  "format": "arbor-disclosure",
-  "version": 1,
-  "statement": {
-    "version"			: [
-           76,
-           238
-    ],
-    "claim": {  }
-  },
-  "disclosure_k": "80000000001731978ID"
-}

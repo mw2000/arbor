@@ -1,0 +1,20 @@
+{
+  "format": "arbor-proof",
+  "statement": {
+    "version": 7,
+    "tree_size_old": 4,
+    "tree_size_new": 11,
+    "root_old": "b855b45b087ea596f",
+    "root_new": "",
+    "leaf_mode": "committed",
+    "policy": null
+  },
+
+  
+  "version": 2,
+  "statement": {
+    "olicy": null
+  },
+  "verier_key_id": "0660C00",
+  "anchor": null
+}

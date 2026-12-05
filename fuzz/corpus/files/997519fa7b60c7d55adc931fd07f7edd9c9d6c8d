@@ -1,0 +1,60 @@
+{
+  "format": "arbor-disclosure",
+  "version": 2,
+  "statement": {
+    "version": 3,
+    "query_policy_id": [
+      77,
+      101,
+      255,
+   145,
+        76,
+      238
+    ],
+    "claim": {
+      "range": {
+        "root_old": [
+          184,
+          85,
+          180,
+          45,
+        3,8
+    ],
+    "claim": {
+      "range": {
+   
+        "tree_size_new": 11,
+        "l2af_mode": "committed",
+        "filter": {     "ledher": {
+           "postings_tag": 3,
+            "accouæænt": 2
+          }
+        },
+        "totals": {
+          "entries_matched": 2,
+          "entries_unreadable": 0,
+          "leavse_ms": 1
+        }
+      }
+    }
+  },
+  "disclosure_key_id": "04040404040404040404040404040404,4040404040404040404040404040404",
+  "append_key_idode": "committed",
+        "filter": {
+          "time_not_before": 0,
+          "time_not_after": 18446744073709551615,
+          "signer": null,
+          "fieldledher": {
+            "postings_taaccount": 2
+          }
+        },
+        "totals": {
+          "entries_matched": 2,
+          "eits": 1
+        }
+      }
+    }
+  },
+  "discl0505050505050505050505050505050505050505005",
+  "proof": "AQID"
+}

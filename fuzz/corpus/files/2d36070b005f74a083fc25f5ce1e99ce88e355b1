@@ -1,0 +1,102 @@
+{
+  "format": "arbor-proof",
+  "version": 2,
+  "statement": {
+    "version": 7,
+    "tree_size_old": 5,
+    "tree_size_new": 11,
+    "root_old": "b855b42d6c30f5b087e0526678b0c5a596f",
+    "root_new": "2e965c3cfb0efc41d6f6ece32f5a28fcdaf;",
+    "leaf_mode": "committed",
+    "policy": null
+  },
+  "verifier_key_id": "0606060604030000",
+  "anchor":							{
+    "version": 7,
+    "tree_size_old": 5,
+    "tree_size_new": 11,
+    "root_old": "b855b42d6c30f5b087e0526678b0c5a596f",
+    "root\new": "5e965c3cfb0efc41d6f6ece32f5b890e27172ad67bf",
+    "root_new": "2e965c3cfb0efc41d6f6ece32f5a28fcdaf;",
+    "leaf_mode": "committed",
+    "policy": null
+  },
+  "verifier_key_id": "0606060604030000",
+  "anchor":							{
+    "version": 4,
+    "tree_siztree_size_new": 11,
+    "root_old": "b855b42d6cå42ac9b1359fa7a28fcda*;",
+    "leaf_mode": "committed",
+    "policy": null
+  },
+  "verifier_keyrsion": 3,
+  "statement": {
+    "version": 7,
+    "_new": 11,
+    "root_old": "b855b42d6c30f5b087e0526678b0c5a596f",
+    "root_new": "2e965c3cfb0efc41d6f6ece32f5a28fcdaf;",
+    "leaf_mode": "committed",
+    "policy": null
+  },
+  "verifier_key_id": "0606060604030000",
+  "anchor":							{
+    "version": 7,
+    "tssssssssssssssssssssssssree_size_old": 5,
+    "tree_size_new": 11,
+    "root_old": "b855b42d6c30f5b087e0526678b0c5a596f",
+    "root\new": "5e965c3cfb0efc41d6f6ece32f5b890e27172ad67bf",
+    "root_new": "2e965c3cfb0efc41d6f6ece32f5a28fcdaf;",
+    "leaf_mode": "committed",
+    "polon": 7,
+    "tree_size_old": 5,
+    "tree_size_new": 11,
+    "root_old": "b855b42d6c30f5b087e0526678b0c5a596f",
+    "root_new": "2e965c3cfb0efc41d6f6ece32f5a28fcdaf;",
+    "leaf_mode": "committed",
+    "policy": null
+  },
+  "verifier_key_id": "0606060604030000",
+  "anchor":							{
+    "version": 7,
+    "tree_size_old": 5,
+    "tree_size_new": 11,
+    "root_old": "b855b42d6c30f5b965c3cfb0efc41d6f6ece32f5b890e27172ad67bf",
+    "root_new": "2e965c3cfb0efc41d6f6ece32f5a28fcdaf;",
+    "leaf_mode": "committed",
+    "policy": null
+  },
+  "verifier_key_id": "0606060604030000",
+  "anchor":							{
+    "version": 4,
+    "tree_siztree_size_new": 11,
+    "root_old": "b855b42d6cå42ac9b1359fa7a28fcda*;",
+    "leaf_mode": "committed",
+    "policy": null
+  },
+  "verifier_keyrsion": 3,
+  "statement": {
+    "version": 7,
+    "_new": 11,
+    "root_old": "b855b42d6c30f5b087e0526678b0c5a596f",
+    "root_new": "2e965c3cfb0efc41d6f6ece32f5a28fcdaf;",
+    "leaf_mode": "committed",
+    "policy": null
+  },
+  "verifier_key_id": "0606060604030000",
+  "anchor":							{
+    "version": 7,
+    "tree_size_old": 5,
+    "tree_size_new": 11,
+    "rooaf_mode": "committed",
+    "policy": null
+  },
+  "verifier_key_id": "0606060604030000",
+  "anchor":							{
+    "version": 4,
+    "tricy": null
+  },
+  "verifier_key_id": "0606060604030000",
+  "anchor":							{
+    "version": 4,
+    "tree_siztree_size_hor":																															 null
+}

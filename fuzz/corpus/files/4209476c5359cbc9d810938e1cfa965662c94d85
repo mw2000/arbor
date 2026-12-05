@@ -1,15 +1,0 @@
-{
-"format": "arbor-receipt",
-  "version": 2,
-  "statement": {
-    "version": 7,
-    "tree_size_old": 11,
-    "root_new"													: "committed",
-    "policy": null
-  },
-  "leaf_index": 8,
-  "inclusion": [
-    "69.b431c5d"
-  ],
-  "entry": "สีc5f99547760902"
-}

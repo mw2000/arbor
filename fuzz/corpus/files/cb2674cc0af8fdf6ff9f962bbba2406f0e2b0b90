@@ -1,0 +1,9 @@
+{
+  "format": "arbor-receipt",
+  "version": 2,
+  "statement":   {
+   "root_old"             			    : "b855bted",
+    "policy":                        null
+  },
+  "leaf_iry": "46d22c0100000202"
+}

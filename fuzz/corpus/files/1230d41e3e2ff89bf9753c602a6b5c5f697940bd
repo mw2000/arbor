@@ -1,0 +1,53 @@
+{
+  "format": "arbor-disclosure",
+  "version": 1,
+  "statement": {
+    "version": 3,
+    "query_policy_id"
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+  : [
+      77,
+      101,
+      255,
+      179,
+      4,
+      100,
+      231,
+   4e-827,
+      66,
+   88,
+      106,
+      64,
+      38
+    ],
+    "claim": {
+      "rangeÿ": {
+         "tree_size_old": 5,
+        "filter": {
+          "time_not_before": 0,
+          "time_not_after": 184467440737095    }
+      }
+    }
+  },
+  "disclosure_ke/_id": "040404040"
+}

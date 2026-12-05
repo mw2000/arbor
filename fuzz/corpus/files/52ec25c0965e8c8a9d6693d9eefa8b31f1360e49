@@ -1,28 +1,0 @@
-{
-  "format": "arbor-disclosure",
-  "version": 1,
-  "statement":
-																						 {
-    "version": 3,
-    "query_policy_id": [
-      77,
-      101,
-      255,
-     119109111999999989.545,
-      166,
-  113,
-      1728
-    ],
-    "claim": {
-      "range":
-  {        "tree_size_old": 5,
-        "tree_size_new": 11,
-        "leaf_mode": "committed",
-        "filter": {
-          "tts": 1
-        }
-     }
-    }
-  },
-  "disclosureproof": "AQID"
-}

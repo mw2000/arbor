@@ -1,0 +1,9 @@
+{
+  "format": "arbor-receipt",
+  "version": 2,
+  "statement": {
+     "leaf_mode"							:		 "committed",
+    "tbee_wpolicy": null
+  },
+  "ry": "71e2002"
+}

@@ -1,0 +1,28 @@
+{
+  "format": "arbor-disclosure",
+  "version": 1,
+  "statement": {
+    "version": 3,
+    "query_policy_id": [
+      87,
+      101,
+      255,
+9,
+      4,
+      100,
+
+      113,
+      172,
+      76,
+      238
+    ],
+    "claim": {
+ "range": {
+     "filter": {
+          "tinot_after": 184467440 }
+ }
+    }
+  },
+  "disclosure_key_id": "045005050505050505050505",
+  "proof": "AQID"
+}

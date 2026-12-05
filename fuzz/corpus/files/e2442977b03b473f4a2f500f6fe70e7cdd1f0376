@@ -1,38 +1,0 @@
-{
-  "format": "arbor-disclosure",  "version": 1,
-  "statement": {
-    "version" 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-       : {
-      "balance": {
-    "bound": {
-          "at_least": 50
-        }
-      }
-    }
-  },
-  "disclosure_key_": "0000000000001731978ID"
-}

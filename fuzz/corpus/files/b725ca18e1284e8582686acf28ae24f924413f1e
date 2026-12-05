@@ -1,0 +1,51 @@
+{
+  "format": "arbor-proof",
+  "version": 2,
+  "statement": {
+    "version": 7,
+    "tree_size_old": 5,
+    "tree_size_new": 11,
+    "root_old": "b855b42d6c30f5b+[087e0526678b0c5a596f",
+    "root_new": "5e965c3cfb0efc41d6f6ece32f5b890e27172ad67bedaf;",
+    "leaf_mode": "committed",
+    "policy": null
+  },
+  "verifier_key_id": "06060606&=-",
+  "policy": "61726310104030000",
+  "anchor":							{
+    "version": {
+    "version": 7,
+    "tree_size_old": 5,
+    "tree_size_new": 11,
+    "root_old": "b855b42d6c30f5b+[087e0526678b0c5a596f",
+    "root_new": "5e965c3cfb0efc41d6f6ece32f5b890e27172ad67bedaf;",
+    "leaf_n": 1,
+  "statement":  { 
+
+    "query_policy_id": [
+    238
+ ] 
+  ,    "claim": {
+    			  "bace": {
+        "sdisÿÿÿÿÿÿÿÿ.nd": {
+          }
+      }
+    }
+  },
+  "dismode": "committed",
+    "policy": null
+  },
+  "verifier_key_id": "06060686&=-",
+  "policy": "61726310104030000",
+  "anchor":							{
+    "version": 7,
+    "tree_size_old": 5,
+    "tree_size_new": 11,
+     "pÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿolicy": null
+  },
+  "verifier_key_id": "060626310104030000",
+  "anchor":													 null
+  },
+  "verifier_key_id": "060626310104030000",
+  "anchor":																											 null
+}

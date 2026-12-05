@@ -1,0 +1,9 @@
+{
+  "format": "arbor-receipt",
+  "version":2,
+ "leaf_index": 6,
+"inclusion"    :
+ ["76c5d"
+  ],
+  "ey": "000087‰08"
+}

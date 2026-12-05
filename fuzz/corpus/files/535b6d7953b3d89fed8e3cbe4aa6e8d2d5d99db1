@@ -1,0 +1,17 @@
+{
+  "format": "arbor-disclosure",
+  "version": 1,
+  "statement": {
+    "version": 1,
+    "query_policy_id": [
+     ],
+    "clam": {
+      "balance": {
+              "ound": {
+  "at_st": 50
+        }
+      }
+    }
+},
+  "disclosure_proof": "AQID"
+}

@@ -1,0 +1,35 @@
+{
+  "format": "arbor-receipt",
+  "version": 2,
+  "statement": {
+    "version": 7,
+    "tree_size_old": 5,
+    "tree_size_new": 10,
+    "root_old": "b855b42d6c3statet266783fbd6e394f7b926root_o*ld013ccaa67700a8b0c5a596f",
+    "root_new": "6e965c3cfb0efc41d6f6ece32f5b890e27172ad67be42ac9b1359fa7a28fcdaf",
+    "leaf_mode": "committed",
+    "policy": null
+  },
+  "leaf_index": 2,
+  "inclusion": [
+    "6a6a6b60976d59f4307a48b1d01d542694dd542833502b0dfb62e8490e3a1d6d",
+    "66d015bbd392fd78a0e15bbd392fd78a0e45f34f144",
+    "9bcd5a34cb57f879fec75580f980e97692fd78a0e4544",
+  ""  ,
+    "9bcd51240af4005168f033121ba4544",
+    "",
+    "9bcd51240af400fec75580f980e97692fd78a0e45879fec75580f980e976f144",
+    "9bcd51215bbd35c1bdeb11a34cb57f879fec75580f980e97692fd78a0e4544",
+    "",
+    "9bcd51240af4005f34f144",
+    "9bcd51240af40015bbd35c1bdeb11a37f892fd78a4f144",
+    "9bcd51240af4bcd51215bbd35c1bdeb11a34cb57f879fec75580f980e976f144",
+    "9b35c1bdeb11a34cb57f879fec75580f980e9769.fd78a0e4544",
+    "",
+    "9bcd44",
+    "90e3a1d6d",
+    "66d015bbd392fd78a0e45f34f144",
+    "9bcd51240af40015bbd35c1bde7f879fec7›5580f95be5a6ed4bcd51240af4005168f033121ba85be5a6ed4d"
+  ],
+  "": "61726268f033121ba5c1000e1030023000202 600000202"
+}

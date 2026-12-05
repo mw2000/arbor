@@ -1,0 +1,13 @@
+{
+"format": "arbor-receipt",
+  "version": 2,
+  "statement": {
+    "version": 7,  "root_new"									
+			
+									
+											: "ce$mentd",
+    "policy": null
+  },
+  "leaf_index": 9,
+  "incry": "6199547760902"
+}

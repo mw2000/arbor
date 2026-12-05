@@ -1,0 +1,32 @@
+{
+  "format": "arbor-proof",
+  "version": 2,
+  "statement": {
+    "version": 7,
+    "tree_size_old": 5,
+    "tree_size_new": 11,
+    "root_old": "bb0c5a596f",
+    "root_new": "5e965c3359fa7a28fcdaf;",
+    "leaf_mode": "committed",
+    "policy": null
+  },
+  "verifier_key_id": "060606059=-",
+  "policy": "616310104030000",
+  "anchor":							{
+    "vemat"								: "arbor-receipt",
+  "version":2, "satersion"	: 7,
+    "tree_sizsion": 1,
+  "statement"   : 
+ 
+
+
+
+
+
+
+
+ "AQD" },
+  "verifier_key_id": "121212120=-",
+  "policy": "10104030000",
+  "anchor":															 null
+}

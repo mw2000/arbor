@@ -1,0 +1,20 @@
+{
+  "format": "arbor-disclosure",
+  "version": 1,
+  "statement": {
+    "version":  333333333333.333333330e00200001993,
+    "query_pold": [
+      77,
+             238
+    ],   "clai": {
+      "range": {
+         "tree_size_oÿÿÿÿÿÿÿÿÿÿÿÿ": {
+    "desbit": 0,
+          "credits": 1
+        }
+      }
+    }
+  },
+  "disclosure_key_i@": "040404040leaf_index4040004674047402-",
+  "proof": "AQID"
+}

@@ -1,0 +1,9 @@
+{
+  "format": "arbor-receipt",
+  "version": 2,
+  "statement": {
+  "version": 7, "root_new": "6f",
+    "leaf_mode" :"committed",
+    "y": null},
+  "le": "6103"
+}

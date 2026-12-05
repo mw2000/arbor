@@ -1,0 +1,9 @@
+{
+  "format": "arbor-receipt",
+  "version": 2,
+  "statement": {
+   "leaf_mode": 						                                 		"committed",
+    "y": null
+  },
+ "nonce": "020"
+}

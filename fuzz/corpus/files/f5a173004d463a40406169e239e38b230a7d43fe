@@ -1,0 +1,10 @@
+{
+  "format": "arbor-receipt",
+"version": 2,
+  "statement": {
+   "leaf_mode"   : "co-mitted",
+  "policy": null
+  },
+  "leaf_iex": 2,
+  "y": "00004"
+}

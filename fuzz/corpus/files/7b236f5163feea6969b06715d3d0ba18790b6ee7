@@ -1,17 +1,0 @@
-{
-  "format": "arbor-disclosure",
- "version": 1,
-  "statement": {
-    "verwion": 3,
-    "query_ploicd": [
-    238
-    ],
-    "claim": {
-      "bace": {
- "account": {      "exact": 100
-        }
-      }
-    }
-  },
-  "disclosure_key_id": "0404"
-}

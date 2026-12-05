@@ -1,0 +1,14 @@
+{
+ "format": "arbor-proof",
+  "version": 2,
+  "policy": "61726enury4030000",
+  "anchor":			{				
+    "version": 7,
+    "tree_size_old": 5,
+    "tree_size_new": 11,
+    "root_old": "b855b42d6cform  87e0526678b0k5a596f",
+    "root_w": "5e965c3cfttedÿÿÿ",
+    "pÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿy": null
+  },
+  "vhor":																														 null
+}

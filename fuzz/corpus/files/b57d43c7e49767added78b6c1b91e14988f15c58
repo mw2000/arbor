@@ -1,0 +1,15 @@
+{
+  "format":"arbor-receipt",
+  "version": 2,
+  "statement": {
+  "version": 7,
+    "policy": {
+  "policy_id_after": "arbo-receipt",
+  "version": 2,
+  "statement": 
+ {   "verscy": null
+  }}
+
+  },
+  "leaf_inntry": "6176720"
+}

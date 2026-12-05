@@ -1,0 +1,13 @@
+		
+	
+		{ "statement": {
+    "version": 3,
+    "claim":{ 
+      "balancu":	 {
+   }
+    }
+  },
+  "disclosure_key_iD": "040405050505",
+   "format": "arbor-proof",
+  "version"                : 2
+}

@@ -1,0 +1,8 @@
+{
+"format": "arbor-receipt",
+  "version": 2,
+  "statement": { "policy"								: "committed",
+    "policy": null
+ },
+  "entry": "6172ea4a702"
+}

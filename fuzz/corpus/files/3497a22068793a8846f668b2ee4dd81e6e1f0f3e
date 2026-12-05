@@ -1,0 +1,8 @@
+{
+"format": "arbor-receipt",
+  "version":2,
+  "statement": {  
+    "root_new"					: "committed",   "":null
+},
+ "entry": "4130"
+}

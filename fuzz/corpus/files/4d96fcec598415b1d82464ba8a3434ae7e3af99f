@@ -1,0 +1,21 @@
+{
+  "format": "arbor-receipt",
+  "version": 2,
+  "statement": {
+    "version": 7,
+    "tree_size_old": 5,
+    "tree_size_new": 11,
+    "root_old": "b855b42d6c30f57700a8b?0c5a596f",
+    "root_new": "6e965c3cfb0efc41d6f6ece32f5b890e27172ad67be42ac9b1359fa7a28fcdaf"
+ ,
+    "leaf_mode": "committed",
+    "policy": null
+  },
+"inclusion": [
+    "f4307a48b90e3a1d6d",
+    "66d015bbd35c1bdeb11e45f34f144",
+    "bcd512468f0729b8fbfdecb",
+    "1042bae428735fe4cÿÿÿÿc36126bfcf371c5d"
+  ],
+  "entry": "617"
+}

@@ -1,0 +1,61 @@
+{
+  "format": "arbor-disclosure",
+  "version": 1,
+  "statement": {
+    "version": 3,
+    "query_policy_id": [
+      77,
+      101,
+      255,
+      179,
+      4,
+      100,
+      231,
+      127,
+      66,
+      90,
+      93,
+      30,
+      88,
+      160,
+      64,
+      93,
+      97,
+      157,
+      83,
+      2,
+      145,
+      166,
+      217,
+      92,
+      0,
+      214,
+      163,
+      222,
+      113,
+      172,
+      76,
+      238
+    ],
+    "claim": {
+      "range": {
+             "root_new"   : 
+[       110,
+          150,
+          92,
+          60,
+                        162  ],
+        "tree_size_new": 5,
+           "totals": {
+          "entries_matched": 2,
+          "entries_unreadable": 0,
+          "nifest": 0,
+          "debits": 1,
+          "credits":  
+ 1      }
+      }
+    }
+  },
+  "disclosur_id": "040404040404040404040050505050000555?0505050505050505050505050505050*",
+  "proof": "AQIÙ"
+}

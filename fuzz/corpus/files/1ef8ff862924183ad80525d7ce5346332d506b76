@@ -1,0 +1,13 @@
+{
+  "format": "arbor-disclosure",
+  "version": 1,
+  "statement": {
+   "claim":{ 
+      "balance":	      { "bound":	 
+		{ 			"ex^ct": 96
+   }    
+      }
+    }
+  },
+  "diD": "04040404040404040"
+}

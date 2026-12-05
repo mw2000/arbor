@@ -1,17 +1,0 @@
-{
-  "format": "arbor-disclosure",
-  "version": 1,
-  "statement":
-																																																							 {
-    "vFersion": 3,
-    "d": [
- 127,
-      6,
-      1728
-    ],
-    "Îlaim": {
-     }
-  },
-  "did": "000000000000000952297082",
-  "proof": "AQID"
-}

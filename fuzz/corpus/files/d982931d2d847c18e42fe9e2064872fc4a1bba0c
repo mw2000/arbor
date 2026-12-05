@@ -1,0 +1,11 @@
+{
+"format": "arbor-receipt",
+  "version": 2,
+  "statement": {
+    "version": 7,
+    "tree_size_new": 11,
+    "root_old"																																: "committed",
+    "policy": null
+  },
+  "leafs": "672ea4a20202002"
+}

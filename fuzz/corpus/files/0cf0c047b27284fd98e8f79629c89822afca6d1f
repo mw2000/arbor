@@ -1,0 +1,22 @@
+{
+  "format": "arbor-proof",
+  "version": 2,
+  "policy": "61726enury4030000",
+  "anchor":			{				
+    "vfilter": 7,
+    "tree_size_old": 5,
+    "tree_size_new": 11,"root_old": "b855b42d61726enury4030000arbor-disclosure",
+  "version": 1,
+  "statement": {
+    "version":  0e200200001993,
+    "claim": {
+  }
+  },
+  "disclosure_key_id": "",
+  "anchor":			{				
+    "vÿÿÿÿÿÿÿÿÿÿÿÿÿÿy": null
+  },
+  "verÿÿÿÿÿy": null
+  },
+  "verifier_anchor":																														 null
+}

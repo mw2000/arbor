@@ -1,0 +1,9 @@
+{
+  "format": "arbor-receipt",
+  "version": 2,
+  "statement": {
+      "root_old"                                 : "a7a28fcdaf",   "leacy": null
+  },
+  "lea_index": 4,
+  "ry": "2002"
+}

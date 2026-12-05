@@ -1,0 +1,9 @@
+{
+"format":"arbor-receipt",
+  "version": 2,
+  "statement": {
+    "root_new"	:		"ed",
+    "policy": null
+  },
+   "ebtry": "61702"
+}

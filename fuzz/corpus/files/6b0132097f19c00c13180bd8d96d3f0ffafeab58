@@ -1,0 +1,15 @@
+{
+"format": "arbor-receipt",
+  "version": 2,
+  "statement": {
+    "version": 7,
+    
+    "tree_size_new": 11,
+    "root_old"																					:"committed",
+    "poli": null
+  },
+  "leainclusion": [
+    "69c41.b35d"
+  ],
+  "entr$": "61702"
+}

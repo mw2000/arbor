@@ -1,0 +1,16 @@
+{
+  "format": "arbor-disclosure",
+  "version": 1,
+  "statement": {
+    "claim": {
+      "range":
+  {       "filter":	
+  
+	 {
+          "times_unreits": 2
+      }
+   }
+    }
+  },
+  "of": "AQID"
+}

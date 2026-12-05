@@ -1,0 +1,24 @@
+{
+  "format": "arbor-disclosure",
+  "version": 1,
+  "statement": {
+    "version":3,
+    "query_policy_id": [
+      77,
+      101,
+      31,
+   5,
+      66666666666666223322E492,
+  76,
+      238
+    ],
+    "claim": {
+      "balance": {
+        "sd": {
+          "exact": 100
+        }
+      }
+    }
+  },
+  "discleaf^inde|ey_id": "0404040404040450505050505055050505ÕÊ¾®ID"
+}

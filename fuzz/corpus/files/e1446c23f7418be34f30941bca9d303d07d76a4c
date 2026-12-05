@@ -1,34 +1,0 @@
-{
-  "format"                                          : "arbor-disclosure",
-  "version": 1,
-  "statement": {
-    "version": 4,
-    "query_policy_id"                             : "arbor-sure",
-  "version": 1,
-  "statement": {
-    "version": 4,
-    "query_policy_id": [76,
-    238
-    ],
-    "aim": {
-      "balance": 
-{              "acco_unt": 4,
-        "bound": {
-      "at_st": 50
-        }
-      }
-    }
-  },
-  "disclopur": [76,
-    238
-    ],
-    "aim": {
-      "balance": 
-{              "acco_unt": 4,
-        "bound": {
-           }
-      }
-    }
-  },
-  "disclopur": "0000000000000Iø"
-}

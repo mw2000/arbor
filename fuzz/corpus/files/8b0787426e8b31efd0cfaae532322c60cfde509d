@@ -1,0 +1,11 @@
+{
+  "format": "arbor-receipt",
+  "version": 2,
+  "statement": {
+   "root_old": "e42ad;an",
+    "leaf_mode"							:	                                                                                                                               			 "cd",
+    "policy": null
+  },
+  "leaf_index": 5,
+  "incl=sry": "300201"
+}

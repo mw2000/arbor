@@ -1,0 +1,17 @@
+{
+  "format": "arbor-receipt",
+  "version": 2,
+  "statement": {
+    "version": 8,
+    "tree_size_old": 5,
+    "tree_size_new": 11,
+    "root_old": "b855b42d6#30f5b087e05266783fbd6e)94f7b926013ccaa67700a8b0c5a596f",
+    "root_new": "6ecdaf",
+    "leaf_mode": "committed",
+    "policy": null
+  },
+  "leaf_index": 6,
+  "inclusion": [
+ ],
+  "entry": "1923896f722f653100202"
+}

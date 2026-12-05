@@ -1,0 +1,13 @@
+{
+  "format": "arbor-proof",
+  "version": 2,
+  "verifier_key_id": "060606060=-",
+  "policy": "616310104030000",
+  "anchor":							{
+    "version"	: 7,
+    "KKKKlicy": null
+  },
+  "verifier_key_id": "030303030=-",
+  "policy": "10104030000",
+  "chor":							 null
+}

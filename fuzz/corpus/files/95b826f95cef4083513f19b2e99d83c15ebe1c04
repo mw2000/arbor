@@ -1,0 +1,10 @@
+{
+  "format": "arbor-proof",
+  "version": 2,
+  "statement": {
+    "version": 7,
+    "tree_size_old":                                                                                                                                4, "tr_mode": "committed",
+    "p2olicy": null
+  },
+  "verifier_keyor": null
+}

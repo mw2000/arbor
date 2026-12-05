@@ -1,0 +1,16 @@
+{
+  "format": "arbor-disclosure",
+  "version": 1,
+  "statement": { "claim":      
+{ "balance"
+   :																			   {   "": [
+          11        ],
+        "aÿû": 1,
+        "bound": {
+      "Þexact": 100
+        }
+      }
+    }
+  },
+  "discof": "AQID"
+}

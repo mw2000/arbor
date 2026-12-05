@@ -1,0 +1,17 @@
+{
+  "format": "arbor-disclosure",
+  "version": 1,
+  "statement": { "query_policy_id"                           	                                                                                                         : [
+                238
+    ],
+    "claim": {
+      "balance": {
+        "bound": {
+          "at_l!east":	0
+           }  
+ }
+    }
+  },
+  
+  "proof": "AQID"
+}

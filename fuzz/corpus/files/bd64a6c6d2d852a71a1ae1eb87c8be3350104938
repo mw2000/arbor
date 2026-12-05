@@ -1,0 +1,15 @@
+{
+  "format": "arbor-proof",
+  "version": 2,
+  "statement": {
+    "version": 7,
+    "tree_size_old": 5,
+    "tree_size_new": 11,"root_old": "b0adiy_iD596f",
+    "root_new": "6e967be42ac",
+    "leaf_mode": "committed",
+    "policy": null
+  },
+  "verifier_key_id": "060606060606060-606660606kJCQkJCQkJCQkJCQkJCQ==",
+  "policy": "617262",
+  "anchor": null
+}

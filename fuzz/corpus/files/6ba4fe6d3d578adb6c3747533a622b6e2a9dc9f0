@@ -1,0 +1,8 @@
+{
+"format": "arbor-receipt",
+  "version": 2,
+  "statement": {   "version": 7,
+ 
+"policy"					:  null
+  }
+}

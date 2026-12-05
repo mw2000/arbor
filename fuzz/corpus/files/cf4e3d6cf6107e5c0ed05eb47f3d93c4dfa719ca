@@ -1,23 +1,0 @@
-{
-  "format": "arbor-proof",
-  "version": 2,
-  "statement": {
-    "version": 7,
-    "tree_size_old": 5,
-    "tree_size_new": 11,
-    "root_old": "b855b42d50b6f3caa67700a8b0c5a596f",
-    "root_new": "6e96172ad67be59fa7a28fcdaf",
-    "leaf_mode": "committed",
-    "policy": null
-  },
-  "verifier_key_id": "060606060606060A6060606060 606060606606006606060606060605",  "proof": "CQ22+f7031000",
-  "anchor": null
-} 
-
-
-
-
-
-
-
-

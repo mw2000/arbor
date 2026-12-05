@@ -1,0 +1,15 @@
+{
+  "format": "arbor-disclosure",
+  "version": 1,
+  "statement": {
+    "version": 3,
+    "query_policy_id"		: {
+      "balnce": {
+           "bound": {
+          "at_least": 50
+        }
+      }
+    }
+  },
+  "disclroof": "AQ"
+}

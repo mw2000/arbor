@@ -1,0 +1,8 @@
+{
+  "format": "arbor-disclosure",
+  "version": 1,
+  "statement": {
+   "query_policy_id"				: {   }
+  },
+  "di-scoof": "AQID"
+}

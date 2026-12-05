@@ -1,0 +1,9 @@
+{
+  "format": "arbor-receipt",
+  "version"	: 2, "statement": {
+  "root_new": "",
+ "leaf_mode": "coimd",
+    "policy": null
+  },
+  "leaf_y": "2"
+}

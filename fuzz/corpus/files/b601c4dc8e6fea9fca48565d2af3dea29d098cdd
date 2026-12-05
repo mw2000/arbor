@@ -1,0 +1,12 @@
+{
+  "format": "arbor-receipt",
+  "version": 2,
+  "statement": {
+      "tree_size_old": 5,
+  "root_old": "b855bfBd;an",
+    "leaf_mode"																														        																																         																								: "commit{ed",
+    "policy": null
+  },
+  "leaf_index": 5,
+  "inclusy": "617262202"
+}

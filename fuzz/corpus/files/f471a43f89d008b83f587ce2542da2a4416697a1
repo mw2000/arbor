@@ -1,0 +1,18 @@
+{
+  "format": "arbor-disclosure",
+  "version": 1,
+  "statement": {
+       "claim": {
+      "range": {
+     "filter": {
+          "time_not_before": 1,
+ "field":{
+  
+  ":컴컴컴컴컴컴컴컴컴컴컴컴컴컴칩<;;;;;;7컴컴컴컴":55.54e-452
+      }
+     }
+      }
+    }
+  },
+  "append_key_id": ""
+}

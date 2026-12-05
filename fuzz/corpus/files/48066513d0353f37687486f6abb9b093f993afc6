@@ -1,0 +1,8 @@
+{
+  "format": "arbor-proof",
+  "version": 2,
+ "verifier_key_id": "030000",
+  "anchor":                       2,
+  "ve": "030000",
+  "ancorh":           null
+}

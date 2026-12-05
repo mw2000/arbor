@@ -1,0 +1,25 @@
+{
+  "format": "arbor-disclosure",
+  "version": 1,
+  "statement":  { 
+  "version": 3,
+    "query_policy_id": [    77,
+ 
+      88,
+      76,
+      93,
+      97,
+      157,
+      83,
+    213,
+  1844674407.3709551616,    113,2,6,
+      238
+ ] 
+  ,"claim": {
+   "bace": {
+        "sdisÿclosurk_key_nd": {
+     }
+      }   }
+  },
+  "dsclosureproof": "AQID"
+}

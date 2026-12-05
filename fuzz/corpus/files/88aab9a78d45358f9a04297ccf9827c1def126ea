@@ -1,0 +1,15 @@
+{
+  "format": "arbor-proof",
+  "version": 2,
+  "statement": {
+    "version": 7,
+    "tree_size_old": 5,
+    "tree_size_new": 12,
+    "root_old": "b855b42aa0a8b0c5a596f",
+    "root_new": "965c3cfb0e27172adv7be42ac9b1359fa7a28fcdaf",
+    "leaf_mode": "committed",
+    "policy": null
+  },
+  "proof": "CQkJKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKK££££1£¨\fstafstauemmntor£££¨\\\\-\\\\\for££¨\\\\jü£££££0£¨\fstauem\r-retruem\r-r: :-\\KKKC0}00",
+  "anchor": null
+}

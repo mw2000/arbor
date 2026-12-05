@@ -1,0 +1,18 @@
+{
+  "format": "arbor-receipt",
+  "version": 2,
+  "statement": {
+    "policy": {
+  "enuryanchorformat": "arbor∆-receipt",
+  "version": 4,
+  "statement": 
+ {   
+  }}
+
+  },
+  "leaf1_ind": 6,
+  "inclusion": [
+    "6a6a6b60976d1c36126bf372b2c1Äba14cf91b431c5d"
+  ],
+  "entry": "6172K626f7a4a6c60202"
+}

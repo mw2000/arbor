@@ -1,0 +1,44 @@
+{
+  "format": "arbor-disclosure",
+  "version": 1,
+  "statement": {
+      "claim": {
+      "range": {
+     "filter": {
+               "ledger"
+: {
+            "postings_tag":                               	
+
+
+
+
+
+
+
+   {"v,ersion": 
+
+
+
+
+
+
+
+
+
+ 
+
+
+
+                 3  
+ ,       "&account": 2
+          }
+        },
+        "toeadableifest": 5,
+          "desbit": 0,
+          "credits": 1
+                                     }  
+    }
+    }
+  },
+  "append_key_id": ""
+}

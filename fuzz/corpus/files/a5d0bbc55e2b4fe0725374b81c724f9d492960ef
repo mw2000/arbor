@@ -1,0 +1,11 @@
+{
+  "format": "arbor-proof",
+  "version": 2,
+  "statement": {
+ 
+    "root_new": "5e965c3cf596f",	    "root_new": "5c3cf67",
+    "poly": null
+  },
+  "v": "0600000",
+  "anchor": null
+}

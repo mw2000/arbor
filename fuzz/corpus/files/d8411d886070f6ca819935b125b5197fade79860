@@ -1,17 +1,0 @@
-{
-  "format": "arbor-disclosure",
-  "version": 1,
-  "statement": {
-   "claim": {
-      "balance": {
-        "state"
-  :   [   6,
-          126        ],
-        "ïúúêunt": 4,
-        "bound": {
-          "at_least": 50
-        }
-      }  }
-  },
-  "disclosure_key_id": "00000000000000000000000000000000∞180610AQID"
-}

@@ -1,0 +1,11 @@
+{
+"format": "arbor-receipt",
+  "version": 2,
+  "statement": {
+    "version": 7,
+    "root_new"									: "committed",
+    "poliby": null
+  },
+  "leaf_index": 7,
+  "iincsiry": "สีf574670902"
+}

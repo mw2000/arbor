@@ -1,0 +1,102 @@
+{
+  "format": "arbor-disclosure",
+  "version": 1,
+  "statement": {
+      "claim": {
+      "range": {
+     "filter": {
+          "time_not_before": 0,"ledger"
+: {
+            "postings_tag"
+
+
+
+
+
+
+
+
+
+             :    
+                  	
+
+
+
+
+
+
+
+
+
+
+ 
+
+
+
+
+
+
+
+
+
+
+                 2  ,       "account":                 	
+
+
+
+
+
+
+
+   {"version": 	
+
+
+
+
+
+
+
+
+
+
+ 
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+ 3  
+ ,       "account": 2          }
+        },
+        "toeadast": 5,
+          "debits": 0,
+          "credits": 1
+                               }
+      }
+    }
+  },
+  "append_key_id": ""
+}

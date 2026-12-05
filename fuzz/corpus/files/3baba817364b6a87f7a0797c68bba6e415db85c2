@@ -1,10 +1,0 @@
-{
-"format": "arbor-receipt",
-  "version": 2,"statement": {
-  "policy"					: "committed"  },
-  "lx": 8,
-  "iusion": [
-    "69.b435d"
-  ],
-  "entry": "6172ea4a7c132ec5f99547760902"
-}
