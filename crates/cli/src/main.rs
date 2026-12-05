@@ -69,6 +69,15 @@ enum Command {
     Audit(AuditArgs),
     /// Check an entry owner's receipt for their own entry.
     Receipt(ReceiptArgs),
+    /// Send signed entries to an Arbor service, which commits, appends, and proves them.
+    Submit {
+        /// The service's gRPC endpoint, such as http://localhost:50051.
+        #[arg(long)]
+        server: String,
+        /// Batch file from `arbor sign`.
+        #[arg(long)]
+        entries: PathBuf,
+    },
     /// Log helpers.
     Log {
         #[command(subcommand)]
@@ -96,6 +105,15 @@ enum LogCommand {
     CreateTrillianTree {
         #[arg(long, default_value = "localhost:8090")]
         endpoint: String,
+    },
+    /// Print a C2SP tlog-witness add-checkpoint request body: `old N`, the
+    /// consistency proof from size N to the log's latest checkpoint, and the
+    /// signed checkpoint. N is the size the witness last cosigned.
+    WitnessRequest {
+        #[command(flatten)]
+        log: LogArgs,
+        #[arg(long)]
+        old: u64,
     },
 }
 
@@ -268,7 +286,8 @@ struct ReceiptArgs {
     /// Your entry's position in that job's request, from 0.
     #[arg(long)]
     index: Option<u32>,
-    /// Your entry: hex, or a file holding its bytes. The service never sends entries.
+    /// Your entry: hex, or the batch file from `arbor sign` (its entry at --index).
+    /// The service never sends entries.
     #[arg(long)]
     entry: Option<String>,
     /// With --server, also save the fetched receipt here.
@@ -315,6 +334,14 @@ async fn run(args: Args) -> Result<bool, String> {
         Command::Verify(args) => verify(&args).await,
         Command::Audit(args) => audit_command(&args).await,
         Command::Receipt(args) => receipt(&args).await,
+        Command::Submit { server, entries } => {
+            let entries = prove::read_entries(&entries)?;
+            let job = server::submit(&server, entries)
+                .await
+                .map_err(|e| e.to_string())?;
+            println!("{job}");
+            Ok(true)
+        }
         Command::Log { command } => log_command(command).await.map(|()| true),
     }
 }
@@ -645,7 +672,14 @@ async fn load_receipt(
     };
     let entry = match unhex(entry) {
         Some(bytes) if !Path::new(entry).is_file() => bytes,
-        _ => audit::read_bounded(Path::new(entry))?,
+        _ => {
+            let batch = prove::read_entries(Path::new(entry)).map_err(CheckError::Read)?;
+            let position = usize::try_from(index).expect("u32 fits usize");
+            batch
+                .into_iter()
+                .nth(position)
+                .ok_or_else(|| CheckError::Read(format!("{entry} has no entry at index {index}")))?
+        }
     };
     let (receipt, proof) =
         server::fetch_receipt(server, job, index, entry, checker.key_id()).await?;
@@ -744,6 +778,28 @@ async fn log_command(command: LogCommand) -> Result<(), String> {
                 .await
                 .map_err(|e| e.to_string())?;
             println!("trillian://{host}/{}", backend.log_id());
+            Ok(())
+        }
+        LogCommand::WitnessRequest { log, old } => {
+            use base64::Engine as _;
+            let log = log::open(&log).await?;
+            let latest = log.latest().await?;
+            if old > latest.tree_size {
+                return Err(format!(
+                    "--old {old} is past the log's size {}",
+                    latest.tree_size
+                ));
+            }
+            let proof = log.consistency(old, latest.tree_size).await?;
+            let mut body = format!("old {old}\n");
+            for hash in &proof {
+                body.push_str(&base64::engine::general_purpose::STANDARD.encode(hash));
+                body.push('\n');
+            }
+            body.push('\n');
+            let note =
+                String::from_utf8(latest.signed_bytes).map_err(|_| "checkpoint is not UTF-8")?;
+            print!("{body}{note}");
             Ok(())
         }
     }

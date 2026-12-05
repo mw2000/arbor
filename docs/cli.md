@@ -83,6 +83,22 @@ If `prove` stops after submitting, rerun it with `--no-submit`. It reuses the
 same nonces, so the commitments already in the log still open. Use
 `--plain-leaves` only for a log whose entries are meant to be public.
 
+With an Arbor service (`bin/service`), the service draws the nonces, appends
+the commitments, and proves for you. `arbor submit` sends a batch file and
+prints the job ID that entry owners use with `arbor receipt --server`:
+
+```sh
+arbor submit --server http://localhost:50051 --entries day1.entries
+```
+
+To get a new checkpoint cosigned, `arbor log witness-request --log URL
+--log-key VKEY --old N` prints a C2SP tlog-witness `add-checkpoint` body: the
+consistency proof from size N (the size the witness last cosigned) to the
+log's latest checkpoint, then the signed checkpoint. POST it to
+`/add-checkpoint`, or wrap it with proof files for an attesting witness's
+`/arbor/attest-checkpoint` (see [witness.md](witness.md) and
+`scripts/demo.sh`).
+
 To create a Trillian tree, run
 `arbor log create-trillian-tree --endpoint localhost:8090`, which prints a
 `trillian://localhost:8090/<id>` locator to pass as `--log`.
@@ -98,6 +114,16 @@ arbor audit proofs --verifier-key arbor-verifier.key --genesis --policy-id "$POL
   --witness "$WITNESS_VKEY" --quorum 1 --report audit.json
 ```
 
+**Pin the verifier key.** Its key ID is SHA-256 of the key `arbor setup`
+writes, and it depends on three things: the guest program, Jolt's
+`max_trace_length`, and Jolt's Dory setup (`~/.cache/dory/dory_28.urs`), which
+Jolt generates at random on a machine's first use. Two machines with the same
+guest therefore get different keys unless they share the setup file. Take the
+key from the operator (or build it from the operator's setup file) and pin its
+ID for the deployment. A proof made under any other key fails with
+`verifier_key_mismatch`, or `zk_proof_invalid` for a service proof, whose file
+names the auditor's key.
+
 **A trusted start is required.** A valid proof only says that *some* log
 with root `root_old` grew. Pass exactly one of these:
 
@@ -107,6 +133,10 @@ with root `root_old` grew. Pass exactly one of these:
 | `--trusted-root SIZE:ROOT` | A tree head you already trust. Add `--trusted-state` to also pin the policy state. |
 | `--after PREV.arbor-proof.json` | Where a proof you already verified ended. |
 | `--checkpoint NOTE` | A signed checkpoint, verified with `--log-key` and your witness policy. |
+
+`verify` and `audit` check how batches link with `arbor_chain::check_links`
+(see [crates/chain](../crates/chain/README.md)), one batch at a time so the
+report names the failing file, and then each batch's proof.
 
 `audit` takes files and directories in any order. It orders them by
 `tree_size_old`, keeps only statements in memory, and verifies one proof at a
@@ -231,11 +261,12 @@ arbor receipt receipts/000000000001.arbor-receipt.json \
 
 With an Arbor service (`bin/service`), the owner fetches the receipt and the
 batch's proof instead of holding files. The service never returns the entry,
-so the owner supplies it:
+so the owner supplies it, as hex or as the batch file from `arbor sign` (its
+entry at `--index`):
 
 ```sh
 arbor receipt --server http://localhost:50051 --job "$JOB_ID" --index 0 \
-  --entry my-entry.hex --verifier-key arbor-verifier.key \
+  --entry day1.entries --verifier-key arbor-verifier.key \
   --log http://localhost:2025/ --log-key "$LOG_VKEY" --out my.arbor-receipt.json
 ```
 

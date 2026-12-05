@@ -1,0 +1,202 @@
+#!/usr/bin/env bash
+# Arbor bank demo, end to end, with real zero-knowledge proofs.
+#
+# A bank's payments HSM (P-256) and a branch teller (Ed25519) sign transfers.
+# Arbor proves each batch privately against a tile log, an attesting witness
+# checks the proofs and attests, a second witness cosigns, an auditor audits
+# with a 2-witness quorum, a customer checks their receipt, and an overdraft,
+# a forged transfer, and a tampered proof are all caught.
+#
+# Prerequisites (from the repository root):
+#   docker compose -f etc/docker/docker-compose.examples.yml build
+#   docker compose -f etc/docker/docker-compose.examples.yml up -d --wait mysql trillian-server trillian-signer arbor
+#   cargo build --release -p arbor-cli
+#   scripts/demo.sh
+#
+# The demo runs its own fresh Tessera log (port 2026) and two witnesses (7381,
+# 7382) as containers from the compose images, and removes them when done.
+# The customer scene uses the compose Arbor service (Trillian, port 50051);
+# it is skipped if the service is not running.
+set -euo pipefail
+
+repo="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+export PATH="$repo/target/release:$PATH"
+command -v arbor >/dev/null || cargo build --release -p arbor-cli --manifest-path "$repo/Cargo.toml"
+compose="docker compose -f $repo/etc/docker/docker-compose.examples.yml"
+arbor_image="${ARBOR_IMAGE:-arbor:local}"
+tessera_image="${TESSERA_IMAGE:-docker-tessera}"
+pace="${DEMO_PACE:-1}"   # seconds to pause after each scene title
+
+work="$(mktemp -d /tmp/arbor-demo.XXXX)"
+chmod 755 "$work"   # the witness container reads the verifier key from here
+cd "$work"
+containers=(arbor-demo-tessera arbor-demo-witness-a arbor-demo-witness-b)
+cleanup() { docker rm -f "${containers[@]}" >/dev/null 2>&1 || true; }
+trap cleanup EXIT
+cleanup
+
+bold=$'\e[1m'; dim=$'\e[2m'; green=$'\e[32m'; red=$'\e[31m'; cyan=$'\e[36m'; reset=$'\e[0m'
+scene() { echo; echo "${bold}${cyan}== $* ==${reset}"; sleep "$pace"; }
+say() { echo "${dim}# $*${reset}"; }
+run() { echo "${bold}\$ $*${reset}"; "$@"; }
+expect_fail() {
+  echo "${bold}\$ $*${reset}"
+  if "$@"; then echo "${red}expected a failure${reset}"; exit 1; fi
+  echo "${green}(rejected, as it should be)${reset}"
+}
+
+# Tessera's public demo key (etc/docker/docker-compose.examples.yml). Local testing only.
+log=http://localhost:2026/
+log_key=example.com/log/testdata+33d7b496+AeHTu4Q3hEIMHNqc6fASMsq3rKNx280NI+oO5xCFkkSx
+log_secret=PRIVATE+KEY+example.com/log/testdata+33d7b496+AeymY/SZAX0jZcJ8enZ5FY1Dz+wTML2yWSkK+9DSF3eg
+origin=example.com/log/testdata
+now=$(date +%s)
+t0=$((now - 600))
+window="$((now - 3600)):$((now + 600))"
+
+scene "Setup: a fresh tile log, and the guest program every party agrees on"
+docker run -d --name arbor-demo-tessera -p 2026:2025 -e LOG_PRIVATE_KEY="$log_secret" \
+  "$tessera_image" --storage_dir=/data/log --listen=:2025 >/dev/null
+# The image's pre-built guest: the same program the Arbor service proves with.
+id=$(docker create "$arbor_image"); docker cp -q "$id:/opt/arbor/guest-elf" guest-elf; docker rm "$id" >/dev/null
+# The verifier key depends on the guest and on Jolt's Dory setup, which each
+# machine generates at random on first use. Share the service's setup, so the
+# demo's local prover, the service, the witness, and the auditor all use one key.
+mkdir -p home/.cache/dory
+service=$($compose ps -q arbor 2>/dev/null || true)
+if [ -n "$service" ]; then
+  docker cp -q "$service:/home/arbor/.cache/dory/dory_28.urs" home/.cache/dory/ 2>/dev/null || true
+fi
+arbor() { HOME="$work/home" command arbor "$@"; }
+run arbor setup --guest-elf guest-elf --verifier-key-out arbor-verifier.key
+for _ in $(seq 1 30); do curl -fs "$log/checkpoint" >/dev/null && break; sleep 1; done
+
+scene "1. Two signers and the bank's policy"
+say "The payments HSM signs with P-256; the branch teller with Ed25519."
+run arbor keys generate --scheme p256 --out hsm.key
+run arbor keys generate --scheme ed25519 --out teller.key
+say "Every entry: signed by one of them, a memo and postings, timestamps in order,"
+say "debits equal credits, and only account 0 (external cash) may go negative."
+policy_id=$(arbor policy create --out bank.policy --signer hsm.key.pub --signer teller.key.pub \
+  --field 1:ascii:1:64 --field 3:bytes:1:273 --time strict --ledger-tag 3 --issuer 0)
+echo "${bold}\$ arbor policy create --out bank.policy --signer hsm.key.pub --signer teller.key.pub --field 1:ascii:1:64 --field 3:bytes:1:273 --time strict --ledger-tag 3 --issuer 0${reset}"
+echo "$policy_id"
+run arbor policy show bank.policy
+
+scene "2. Two independent witnesses, one of which checks proofs before it attests"
+witness() { # name port extra-args...
+  local name=$1 port=$2; shift 2
+  docker run -d --name "arbor-demo-$name" -p "$port:7380" -v "$work:/demo:ro" --entrypoint bash "$arbor_image" -c "
+    arbor-witness keygen /tmp/key --name example.com/$name && \
+    exec arbor-witness serve --name example.com/$name --key /tmp/key --store /tmp/state \
+      --listen '[::]:7380' --log-vkey $log_key $*" >/dev/null
+}
+witness witness-a 7381 --verifier-key /demo/arbor-verifier.key --policy "$policy_id" --require-proof "$origin"
+witness witness-b 7382
+for _ in $(seq 1 30); do
+  docker logs arbor-demo-witness-a 2>&1 | grep -q '/arbor-attestation+' && \
+    docker logs arbor-demo-witness-b 2>&1 | grep -q '^example.com/witness-b+' && break
+  sleep 1
+done
+witness_a=$(docker logs arbor-demo-witness-a 2>&1 | grep -m1 '^example.com/witness-a+')
+witness_b=$(docker logs arbor-demo-witness-b 2>&1 | grep -m1 '^example.com/witness-b+')
+attester=$(docker logs arbor-demo-witness-a 2>&1 | grep -m1 '^example.com/witness-a/arbor-attestation+')
+for port in 7381 7382; do
+  for _ in $(seq 1 30); do curl -s -o /dev/null "localhost:$port/" && break; sleep 1; done
+done
+echo "witness A (attesting): $witness_a"
+echo "witness B:             $witness_b"
+echo "attestation key:       $attester"
+
+# Send the log's latest checkpoint, with proofs, to both witnesses.
+witness_round() { # old-size proof-files...
+  local old=$1; shift
+  arbor log witness-request --log "$log" --log-key "$log_key" --old "$old" > request.txt
+  jq -n --rawfile body request.txt --slurpfile proofs <(cat "$@") \
+    '{add_checkpoint: $body, proofs: $proofs}' > attest.json
+  echo "${bold}\$ curl -X POST localhost:7381/arbor/attest-checkpoint -d @attest.json   # proofs: $*${reset}"
+  curl -fsS -X POST --data-binary @attest.json localhost:7381/arbor/attest-checkpoint |
+    jq -r '.attestation' | sed -n '1,12p'
+  echo "${bold}\$ curl -X POST localhost:7382/add-checkpoint --data-binary @request.txt${reset}"
+  curl -fsS -X POST --data-binary @request.txt localhost:7382/add-checkpoint | cut -c1-60
+}
+
+transfer() { # key time memo from to cents file
+  arbor sign --key "$1" --entries "$7" --timestamp "$2" --field "1=$3" \
+    --postings-tag 3 --posting "$4:debit:$6" --posting "$5:credit:$6" 2>/dev/null
+  echo "  signed with $1: $3, $4 -> $5, $(printf '%d.%02d' $(($6 / 100)) $(($6 % 100)))"
+}
+prove() { # entries
+  run arbor prove --log "$log" --log-key "$log_key" --policy bank.policy --entries "$1" \
+    --window "$window" --guest-elf guest-elf --out-dir proofs --receipts receipts
+}
+
+scene "3. Monday's batch: payroll deposits and an invoice, proven privately"
+transfer hsm.key $((t0 + 1)) "Payroll deposit" 0 1001 500000 monday.entries
+transfer hsm.key $((t0 + 2)) "Payroll deposit" 0 2044 320000 monday.entries
+transfer teller.key $((t0 + 3)) "Invoice 1028" 1001 2044 150000 monday.entries
+prove monday.entries
+witness_round 0 proofs/000000000000-000000000003.arbor-proof.json
+
+scene "4. Tuesday's batch spends Monday's (hidden) balances"
+transfer hsm.key $((t0 + 60)) "Vendor payment Q4" 2044 5500 400000 tuesday.entries
+prove tuesday.entries
+witness_round 3 proofs/000000000003-000000000004.arbor-proof.json
+
+scene "5. What the bank cannot prove"
+transfer teller.key $((t0 + 120)) "Overdraft" 1001 5500 9999999 overdraft.entries
+expect_fail arbor prove --log "$log" --log-key "$log_key" --policy bank.policy \
+  --entries overdraft.entries --window "$window" --guest-elf guest-elf
+transfer teller.key $((t0 + 121)) "Small refund" 0 1001 9900 forged.entries
+say "Someone raises the amount after the teller signed it:"
+python3 -c 'import sys; p=sys.argv[1]; h=open(p).read().strip(); i=len(h)-128-16; open(p,"w").write(h[:i]+("1" if h[i]!="1" else "2")+h[i+1:]+"\n")' forged.entries
+expect_fail arbor prove --log "$log" --log-key "$log_key" --policy bank.policy \
+  --entries forged.entries --window "$window" --guest-elf guest-elf
+say "Neither reached the log, so the chain stays clean. The log itself holds only commitments:"
+echo "${bold}\$ curl -s ${log}tile/entries/000.p/4 | wc -c   # 4 x (2-byte length + 32-byte commitment)${reset}"
+curl -s "${log}tile/entries/000.p/4" | wc -c
+
+scene "6. The auditor: proofs, policy, log, a 2-witness quorum, and the attestation"
+say "The auditor has the verifier key, the policy, the log key, and the witness keys. No entries."
+run arbor audit proofs --verifier-key arbor-verifier.key --genesis --policy-id "$policy_id" \
+  --log "$log" --log-key "$log_key" \
+  --witness "$witness_a" --witness "$witness_b" --quorum 2 \
+  --witness-url http://localhost:7381/ --witness-url http://localhost:7382/ \
+  --require-attestation "$attester" --report audit.json
+
+scene "7. A customer checks their own entry"
+say "Account 1001's owner got a receipt for Monday's payroll deposit: entry, nonce, path."
+run arbor receipt receipts/000000000000.arbor-receipt.json \
+  --proof proofs/000000000000-000000000003.arbor-proof.json \
+  --verifier-key arbor-verifier.key --log "$log" --log-key "$log_key"
+
+if trillian_log=$($compose logs --no-color arbor 2>/dev/null | sed 's/\x1b\[[0-9;]*m//g' |
+    grep -o 'Trillian log tree log_id=[0-9]*' | grep -o '[0-9]*$' | tail -n 1) &&
+  [ -n "$trillian_log" ] && arbor submit --help >/dev/null && (exec 3<>/dev/tcp/localhost/50051) 2>/dev/null; then
+  say "The bank's online service works the same way: it commits, appends, and proves for you."
+  transfer teller.key "$((t0 + 200))" "Card payment" 1001 5500 4200 service.entries
+  job=$(arbor submit --server http://localhost:50051 --entries service.entries)
+  echo "${bold}\$ arbor submit --server http://localhost:50051 --entries service.entries${reset}"
+  echo "$job"
+  say "Waiting for the service to prove the batch..."
+  for _ in $(seq 1 60); do
+    arbor receipt --server http://localhost:50051 --job "$job" --index 0 --entry service.entries \
+      --verifier-key arbor-verifier.key --log "trillian://localhost:8090/$trillian_log" \
+      --out service.arbor-receipt.json >/dev/null 2>&1 && break
+    sleep 5
+  done
+  run arbor receipt --server http://localhost:50051 --job "$job" --index 0 --entry service.entries \
+    --verifier-key arbor-verifier.key --log "trillian://localhost:8090/$trillian_log"
+else
+  say "(Arbor service not running on localhost:50051: skipping the service receipt.)"
+fi
+
+scene "8. Someone tampers with a proof file"
+mkdir tampered
+cp proofs/000000000000-000000000003.arbor-proof.json tampered/
+say "Tuesday's proof, with its public window narrowed by one second:"
+python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); d["statement"]["policy"]["window_not_after"]-=1; print(json.dumps(d,indent=2))' \
+  proofs/000000000003-000000000004.arbor-proof.json > tampered/000000000003-000000000004.arbor-proof.json
+expect_fail arbor audit tampered --verifier-key arbor-verifier.key --genesis --log "$log" --log-key "$log_key"
+
+echo; echo "${bold}${green}Demo complete.${reset} Files are in $work"

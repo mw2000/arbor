@@ -4,7 +4,7 @@
 use arbor_core::{AppendProof, EntryReceipt, Hash};
 use arbor_proof_file::{ProofFile, ReceiptFile, FILE_BYTES_MAX};
 use arbor_server::proto::arbor_client::ArborClient;
-use arbor_server::proto::{GetJobStatusRequest, GetReceiptRequest};
+use arbor_server::proto::{GetJobStatusRequest, GetReceiptRequest, SubmitAppendRequest};
 
 use crate::check::CheckError;
 
@@ -73,4 +73,22 @@ pub async fn fetch_receipt(
         anchor: None,
     };
     Ok((receipt_file, proof_file))
+}
+
+/// Submit entries to the service and return its job ID. The service draws
+/// the nonces and writes only commitments to the log.
+pub async fn submit(endpoint: &str, entries: Vec<Vec<u8>>) -> Result<String, CheckError> {
+    assert!(!entries.is_empty());
+    let span = tracing::info_span!("submit_append", entries = entries.len());
+    let _guard = span.enter();
+    let mut client = ArborClient::connect(endpoint.to_string())
+        .await
+        .map_err(unavailable)?;
+    let response = client
+        .submit_append(SubmitAppendRequest { leaves: entries })
+        .await
+        .map_err(|status| unavailable(status.message()))?
+        .into_inner();
+    assert!(!response.job_id.is_empty());
+    Ok(response.job_id)
 }
