@@ -1,11 +1,13 @@
 //! Bank ledger: prove that every transaction was signed and balanced, without
 //! revealing any transaction.
 //!
-//! The bank signs each transaction with its payments HSM (ECDSA P-256) or a
-//! teller's Ed25519 key, appends it to a private log, and proves each batch
-//! with the Jolt guest under a policy:
+//! The payments HSM (ECDSA P-256) signs one manifest per batch: a single
+//! signature over the commitments of every transaction it covers, with a
+//! sequence number so no batch can be replayed or dropped. A teller signs
+//! each transaction with an Ed25519 key. The bank appends both to a private
+//! log and proves each batch with the Jolt guest under a policy:
 //!
-//! - signed by an allowlisted key,
+//! - signed by an allowlisted key, directly or through a signed manifest,
 //! - well-formed (memo, reference, and postings within bounds),
 //! - timestamps strictly increasing inside the batch window,
 //! - debits equal credits, and no customer account goes negative.
@@ -13,7 +15,8 @@
 //! The auditor receives only the proofs. It checks each one against the root
 //! and policy-state commitment it already trusts, so the second batch must
 //! continue from the first batch's (hidden) balances. Then the bank tries to
-//! log an unbalanced transfer and a forged one; neither can be proven.
+//! log an overdraft, a forged deposit, a transfer slipped into a signed
+//! manifest, and a replayed manifest; none can be proven.
 //!
 //! # Run
 //!
@@ -24,11 +27,11 @@
 //! Needs the `jolt` CLI to compile the guest (see `etc/docker/Dockerfile`).
 //! No Trillian or Arbor server is needed: proving runs in process.
 
-use arbor_examples::policy::{print_statement, setup, Auditor, EntrySigner, Operator};
+use arbor_examples::policy::{open, print_statement, setup, Auditor, EntrySigner, Operator};
 use arbor_policy::rules::ledger::{encode_postings, Posting, Side};
 use arbor_policy::{
-    EntryBuilder, FieldKind, FieldRule, LedgerRule, Policy, SchemaRule, SignerRule, TimeRule,
-    Window,
+    EntryBuilder, FieldKind, FieldRule, LedgerRule, ManifestRule, Policy, SchemaRule, SignerRule,
+    TimeRule, Window,
 };
 
 const TAG_MEMO: u16 = 1;
@@ -77,7 +80,7 @@ fn policy(signers: &[&EntrySigner]) -> Policy {
             postings_tag: TAG_POSTINGS,
             issuers: vec![EXTERNAL],
         }),
-        manifest: None,
+        manifest: Some(ManifestRule { entries_max: 1000 }),
     }
 }
 
@@ -128,48 +131,60 @@ fn main() {
         arbor_examples::hex(&policy.id().0)
     );
 
-    println!("Batch 1: payroll deposits and a wire, signed by the payments HSM and a teller");
-    let batch_one = vec![
-        hsm.sign(&transfer(
-            32_400,
-            "TXN-00001",
-            "Payroll deposit",
-            EXTERNAL,
-            ALICE,
-            500_000,
-        )),
-        hsm.sign(&transfer(
-            32_700,
-            "TXN-00002",
-            "Payroll deposit",
-            EXTERNAL,
-            BOB,
-            320_000,
-        )),
-        teller.sign(&transfer(
-            33_000,
-            "TXN-00003",
-            "Invoice #1028 payment",
-            ALICE,
-            BOB,
-            150_000,
-        )),
-    ];
-    let proof_one = bank.prove_batch(&prove, batch_one, window);
+    println!(
+        "Batch 1: the HSM signs one manifest over two payroll deposits; a teller signs a wire"
+    );
+    let mut batch_one = hsm.sign_manifest(
+        &policy,
+        1,
+        DAY_START + 32_700,
+        &[
+            transfer(
+                32_400,
+                "TXN-00001",
+                "Payroll deposit",
+                EXTERNAL,
+                ALICE,
+                500_000,
+            ),
+            transfer(
+                32_700,
+                "TXN-00002",
+                "Payroll deposit",
+                EXTERNAL,
+                BOB,
+                320_000,
+            ),
+        ],
+    );
+    batch_one.extend(open(vec![teller.sign(&transfer(
+        33_000,
+        "TXN-00003",
+        "Invoice #1028 payment",
+        ALICE,
+        BOB,
+        150_000,
+    ))]));
+    let proof_one = bank.prove_leaves(&prove, batch_one.clone(), window);
     print_statement(&proof_one);
     auditor.accept(&proof_one).expect("auditor accepts batch 1");
     println!("  Auditor: accepted\n");
 
-    println!("Batch 2: Bob pays a vendor out of the balance batch 1 created");
-    let batch_two = vec![hsm.sign(&transfer(
-        37_800,
-        "TXN-00004",
-        "Vendor payment - Q4 supplies",
-        BOB,
-        VENDOR,
-        400_000,
-    ))];
-    let proof_two = bank.prove_batch(&prove, batch_two, window);
+    println!("Batch 2: Bob pays a vendor out of the balance batch 1 created (HSM manifest 2)");
+    let batch_two = hsm.sign_manifest(
+        &policy,
+        2,
+        DAY_START + 37_800,
+        &[transfer(
+            37_800,
+            "TXN-00004",
+            "Vendor payment - Q4 supplies",
+            BOB,
+            VENDOR,
+            400_000,
+        )],
+    );
+    let proof_two = bank.prove_leaves(&prove, batch_two, window);
     print_statement(&proof_two);
     auditor.accept(&proof_two).expect("auditor accepts batch 2");
     println!("  Auditor: accepted; its state_before is batch 1's state_after\n");
@@ -206,6 +221,38 @@ fn main() {
     println!(
         "  A deposit altered after signing:  {}",
         bank.check(&[forged], window).unwrap_err()
+    );
+    let mut slipped = hsm.sign_manifest(
+        &policy,
+        3,
+        DAY_START + 40_200,
+        &[transfer(
+            40_200,
+            "TXN-00007",
+            "Payroll deposit",
+            EXTERNAL,
+            ALICE,
+            1_000,
+        )],
+    );
+    // Swap the covered deposit for a larger one the HSM never saw.
+    slipped[1] = open(vec![transfer(
+        40_200,
+        "TXN-00007",
+        "Payroll deposit",
+        EXTERNAL,
+        ALICE,
+        1_000_000,
+    )
+    .build(&hsm.public_key().id(), |_| [0; 64])])
+    .remove(0);
+    println!(
+        "  A deposit swapped into a manifest: {}",
+        bank.check_leaves(&slipped, window).unwrap_err()
+    );
+    println!(
+        "  Re-appending HSM manifest 1:      {}",
+        bank.check_leaves(&batch_one[..3], window).unwrap_err()
     );
     println!(
         "  Replaying batch 1 to the auditor: {}",

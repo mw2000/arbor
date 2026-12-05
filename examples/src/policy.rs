@@ -76,6 +76,12 @@ impl Operator {
     /// Checks `entries` against the policy without proving. A batch that fails
     /// here has no proof: the guest runs the same check and would panic.
     pub fn check(&self, entries: &[Vec<u8>], window: Window) -> Result<(), String> {
+        self.check_leaves(&open(entries.to_vec()), window)
+    }
+
+    /// [`Operator::check`] for leaves already opened with their nonces, such
+    /// as a signed manifest and the entries it covers.
+    pub fn check_leaves(&self, entries: &[CommittedEntry], window: Window) -> Result<(), String> {
         check_batch(
             &self.policy_bytes,
             self.state.clone(),
@@ -88,27 +94,28 @@ impl Operator {
         .map_err(|rejection| format!("{rejection:?}"))
     }
 
-    /// Proves one batch and advances the tree, state, and salt.
+    /// Proves one batch of individually signed entries and advances the tree,
+    /// state, and salt.
     pub fn prove_batch(
         &mut self,
         prove: &ProveFn,
         entries: Vec<Vec<u8>>,
         window: Window,
     ) -> AppendProof {
-        self.check(&entries, window)
+        self.prove_leaves(prove, open(entries), window)
+    }
+
+    /// [`Operator::prove_batch`] for leaves already opened with their nonces.
+    pub fn prove_leaves(
+        &mut self,
+        prove: &ProveFn,
+        entries: Vec<CommittedEntry>,
+        window: Window,
+    ) -> AppendProof {
+        self.check_leaves(&entries, window)
             .expect("operator only proves batches that pass");
         let salt_after = fresh_salt();
-        // The log stores only commitments; each entry gets a fresh nonce,
-        // which the operator keeps to issue its owner a receipt.
-        let entries_new = EntriesNew::Committed(
-            entries
-                .iter()
-                .map(|entry| CommittedEntry {
-                    nonce: fresh_salt(),
-                    entry: entry.clone(),
-                })
-                .collect(),
-        );
+        let entries_new = EntriesNew::Committed(entries.clone());
         let log_leaves = entries_new.log_leaves();
         let witness = AppendWitness {
             frontier_old: self.tree.frontier().to_vec(),
@@ -203,6 +210,19 @@ fn explain(kind: ChainErrorKind) -> &'static str {
     }
 }
 
+/// Opens entries for a committed log: each gets a fresh nonce, which the
+/// operator keeps to issue its owner a receipt. The log stores only
+/// `commit_entry(nonce, entry)`.
+pub fn open(entries: Vec<Vec<u8>>) -> Vec<CommittedEntry> {
+    entries
+        .into_iter()
+        .map(|entry| CommittedEntry {
+            nonce: fresh_salt(),
+            entry,
+        })
+        .collect()
+}
+
 fn fresh_salt() -> Salt {
     let mut salt = [0u8; 32];
     getrandom::getrandom(&mut salt).expect("OS randomness");
@@ -228,8 +248,11 @@ pub fn print_statement(proof: &AppendProof) {
             crate::hex(&policy.state_after)
         );
         println!(
-            "    window       [{}, {}], {} entries checked",
-            policy.window_not_before, policy.window_not_after, policy.entry_count
+            "    window       [{}, {}], {} leaves checked, {} pending under an open manifest",
+            policy.window_not_before,
+            policy.window_not_after,
+            policy.entry_count,
+            policy.entries_pending
         );
     }
 }
@@ -266,20 +289,56 @@ impl EntrySigner {
         }
     }
 
-    /// Signs an entry envelope and returns the leaf bytes.
-    pub fn sign(&self, entry: &arbor_policy::EntryBuilder) -> Vec<u8> {
+    /// Signs one manifest over `entries` instead of each entry: the operator
+    /// opens the unsigned entries (fresh nonces), the signer chains their leaf
+    /// commitments and signs once. Returns the manifest leaf followed by the
+    /// covered entries, in log order. `seq` is this signer's previous
+    /// manifest number plus 1; `time` is when it signs, no earlier than any entry.
+    pub fn sign_manifest(
+        &self,
+        policy: &Policy,
+        seq: u64,
+        time: u64,
+        entries: &[arbor_policy::EntryBuilder],
+    ) -> Vec<CommittedEntry> {
         let signer_id = self.public_key().id();
+        let covered = open(
+            entries
+                .iter()
+                .map(|entry| entry.build(&signer_id, |_| [0; 64]))
+                .collect(),
+        );
+        let commitments: Vec<[u8; 32]> = covered.iter().map(CommittedEntry::leaf).collect();
+        let manifest = arbor_policy::build_manifest(
+            &policy.id(),
+            &signer_id,
+            seq,
+            time,
+            &commitments,
+            |message| self.sign_bytes(message),
+        );
+        let mut leaves = open(vec![manifest]);
+        leaves.extend(covered);
+        leaves
+    }
+
+    fn sign_bytes(&self, message: &[u8]) -> [u8; 64] {
         match self {
-            Self::P256(key) => entry.build(&signer_id, |message| {
+            Self::P256(key) => {
                 use p256::ecdsa::signature::Signer as _;
                 let signature: p256::ecdsa::Signature = key.sign(message);
-                // KMS signatures may have high s; the policy requires low s.
                 arbor_policy::rules::p256::normalize_s(&signature.to_bytes().into())
-            }),
-            Self::Ed25519(key) => entry.build(&signer_id, |message| {
+            }
+            Self::Ed25519(key) => {
                 use ed25519_dalek::Signer as _;
                 key.sign(message).to_bytes()
-            }),
+            }
         }
+    }
+
+    /// Signs an entry envelope and returns the leaf bytes.
+    pub fn sign(&self, entry: &arbor_policy::EntryBuilder) -> Vec<u8> {
+        // KMS signatures may have high s; `sign_bytes` normalizes, as the policy requires.
+        entry.build(&self.public_key().id(), |message| self.sign_bytes(message))
     }
 }

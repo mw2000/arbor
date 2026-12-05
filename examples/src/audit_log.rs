@@ -6,7 +6,9 @@
 //! themselves are personal data. The company proves each batch under a policy:
 //!
 //! - signed by the auth gateway's KMS key (ECDSA P-256) or the admin console's
-//!   Ed25519 key, and nothing else, so nobody can inject events;
+//!   Ed25519 key, and nothing else, so nobody can inject events. The gateway
+//!   signs one manifest per batch (one KMS call, sequence-numbered, so a
+//!   batch cannot be dropped or replayed); the console signs each event;
 //! - each event has an actor, action, resource, and result within bounds;
 //! - timestamps strictly increase, across batches too, so events cannot be
 //!   backdated or reordered.
@@ -22,9 +24,10 @@
 //!
 //! Needs the `jolt` CLI to compile the guest. No server is needed.
 
-use arbor_examples::policy::{print_statement, setup, Auditor, EntrySigner, Operator};
+use arbor_examples::policy::{open, print_statement, setup, Auditor, EntrySigner, Operator};
 use arbor_policy::{
-    EntryBuilder, FieldKind, FieldRule, Policy, SchemaRule, SignerRule, TimeRule, Window,
+    EntryBuilder, FieldKind, FieldRule, ManifestRule, Policy, SchemaRule, SignerRule, TimeRule,
+    Window,
 };
 
 const TAG_ACTOR: u16 = 1;
@@ -61,7 +64,7 @@ fn policy(signers: &[&EntrySigner]) -> Policy {
         }),
         time: Some(TimeRule { strict: true }),
         ledger: None,
-        manifest: None,
+        manifest: Some(ManifestRule { entries_max: 1000 }),
     }
 }
 
@@ -100,48 +103,58 @@ fn main() {
         arbor_examples::hex(&policy.id().0)
     );
 
-    println!("Batch 1: morning access events");
-    let batch_one = vec![
-        gateway.sign(&event(
-            33_332,
-            "user:jane.doe@acme.com",
-            "read",
-            "customers/CUST-4421/pii",
-            "allowed",
-            "PII",
-        )),
-        gateway.sign(&event(
-            33_361,
-            "user:bob@acme.com",
-            "export",
-            "reports/quarterly-revenue",
-            "allowed",
-            "confidential",
-        )),
-        console.sign(&event(
-            33_465,
-            "admin:ops@acme.com",
-            "delete",
-            "customers/CUST-1002",
-            "denied",
-            "PII",
-        )),
-    ];
-    let proof_one = company.prove_batch(&prove, batch_one, window);
+    println!("Batch 1: morning access events (one gateway manifest, one console event)");
+    let mut batch_one = gateway.sign_manifest(
+        &policy,
+        1,
+        DAY_START + 33_361,
+        &[
+            event(
+                33_332,
+                "user:jane.doe@acme.com",
+                "read",
+                "customers/CUST-4421/pii",
+                "allowed",
+                "PII",
+            ),
+            event(
+                33_361,
+                "user:bob@acme.com",
+                "export",
+                "reports/quarterly-revenue",
+                "allowed",
+                "confidential",
+            ),
+        ],
+    );
+    batch_one.extend(open(vec![console.sign(&event(
+        33_465,
+        "admin:ops@acme.com",
+        "delete",
+        "customers/CUST-1002",
+        "denied",
+        "PII",
+    ))]));
+    let proof_one = company.prove_leaves(&prove, batch_one, window);
     print_statement(&proof_one);
     auditor.accept(&proof_one).expect("auditor accepts batch 1");
     println!("  Auditor: accepted\n");
 
-    println!("Batch 2: a PII update later that morning");
-    let batch_two = vec![gateway.sign(&event(
-        36_000,
-        "user:jane.doe@acme.com",
-        "update",
-        "customers/CUST-4421/address",
-        "allowed",
-        "PII",
-    ))];
-    let proof_two = company.prove_batch(&prove, batch_two, window);
+    println!("Batch 2: a PII update later that morning (gateway manifest 2)");
+    let batch_two = gateway.sign_manifest(
+        &policy,
+        2,
+        DAY_START + 36_000,
+        &[event(
+            36_000,
+            "user:jane.doe@acme.com",
+            "update",
+            "customers/CUST-4421/address",
+            "allowed",
+            "PII",
+        )],
+    );
+    let proof_two = company.prove_leaves(&prove, batch_two, window);
     print_statement(&proof_two);
     auditor.accept(&proof_two).expect("auditor accepts batch 2");
     println!("  Auditor: accepted; its state_before is batch 1's state_after\n");
@@ -181,6 +194,51 @@ fn main() {
     println!(
         "  An event without a result:        {}",
         company.check(&[missing_result], window).unwrap_err()
+    );
+    // A manifest with its second event deleted: the next leaf fills the gap and is caught.
+    let mut truncated = gateway.sign_manifest(
+        &policy,
+        3,
+        DAY_START + 37_300,
+        &[
+            event(
+                37_200,
+                "user:bob@acme.com",
+                "read",
+                "customers/CUST-7001",
+                "allowed",
+                "PII",
+            ),
+            event(
+                37_250,
+                "user:bob@acme.com",
+                "export",
+                "customers/CUST-7001",
+                "allowed",
+                "PII",
+            ),
+            event(
+                37_300,
+                "user:bob@acme.com",
+                "delete",
+                "customers/CUST-7001",
+                "allowed",
+                "PII",
+            ),
+        ],
+    );
+    truncated.remove(2);
+    truncated.extend(open(vec![console.sign(&event(
+        37_400,
+        "admin:ops@acme.com",
+        "read",
+        "customers/CUST-7001",
+        "allowed",
+        "PII",
+    ))]));
+    println!(
+        "  A signed batch missing an event:   {}",
+        company.check_leaves(&truncated, window).unwrap_err()
     );
     println!();
     println!("The auditor now knows every event came from an approved service, was");
