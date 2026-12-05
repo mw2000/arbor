@@ -27,12 +27,13 @@ use common::{marker_totals, Captured};
 use arbor_core::{commit_entry, CommittedEntry, CompactRange};
 
 /// Every entry is committed with the same nonce; the cost does not depend on it.
+const ORIGIN: &str = "example.com/manifests";
 const NONCE: [u8; 32] = [3; 32];
 use arbor_policy::rules::ledger::{encode_postings, Posting, Side};
 use arbor_policy::rules::p256 as p256_rule;
 use arbor_policy::{
     build_manifest, check_batch, EntryBuilder, FieldKind, FieldRule, LedgerRule, ManifestRule,
-    Policy, SchemaRule, SignerKey, SignerRule, State, TimeRule, Window,
+    OriginId, Policy, SchemaRule, SignerKey, SignerRule, State, TimeRule, Window,
 };
 use arbor_policy_guest::{analyze_append_with_policy, PolicyAppendInput};
 use p256::ecdsa::signature::Signer as _;
@@ -46,9 +47,11 @@ const TAG_MEMO: u16 = 1;
 const TAG_REFERENCE: u16 = 2;
 const TAG_POSTINGS: u16 = 3;
 
+/// Transfer `index`, its signer's `index + 1`th signed message; covered
+/// entries reset the sequence number to 0.
 fn transfer(index: u64) -> EntryBuilder {
     let account = 1 + index % 8;
-    EntryBuilder::new(1_700_000_000 + index)
+    EntryBuilder::new(OriginId::of(ORIGIN), index + 1, 1_700_000_000 + index)
         .field(
             TAG_MEMO,
             format!("Invoice #{index:06} payment").into_bytes(),
@@ -102,7 +105,7 @@ fn policy(key: SignerKey) -> Policy {
             issuers: vec![ISSUER],
         }),
         manifest: Some(ManifestRule { entries_max: 1000 }),
-        ..Policy::default()
+        ..Policy::new(ORIGIN)
     }
 }
 
@@ -127,11 +130,12 @@ fn leaves(
     let mut leaves = Vec::new();
     for (seq, start) in (0..entries).step_by(group as usize).enumerate() {
         let body: Vec<Vec<u8>> = (start..start + group)
-            .map(|i| transfer(i).build(&key.id(), |_| [0; 64]))
+            .map(|i| transfer(i).with_seq(0).build(&key.id(), |_| [0; 64]))
             .collect();
         let time = 1_700_000_000 + start + group - 1;
         let commitments: Vec<[u8; 32]> = body.iter().map(|e| commit_entry(&NONCE, e)).collect();
         leaves.push(build_manifest(
+            &policy.origin_id(),
             &policy.id(),
             &key.id(),
             seq as u64 + 1,

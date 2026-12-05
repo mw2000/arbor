@@ -7,8 +7,8 @@ use arbor_policy::rules::controls::encode_onboarding;
 use arbor_policy::rules::ledger::{encode_postings, Posting, Side};
 use arbor_policy::{
     build_manifest, check_batch, ApprovalRule, Checker, CounterpartyRule, EntryBuilder, LedgerRule,
-    LimitRule, ManifestRule, Policy, Rejection, SignerKey, SignerRule, State, TimeRule, Violation,
-    Window, STATE_ACCOUNTS_MAX,
+    LimitRule, ManifestRule, OriginId, Policy, Rejection, SignerKey, SignerRule, State, TimeRule,
+    Violation, Window, STATE_ACCOUNTS_MAX,
 };
 use ed25519_dalek::{Signer, SigningKey};
 
@@ -17,6 +17,11 @@ const TAG_POSTINGS: u16 = 2;
 const TAG_ONBOARDING: u16 = 3;
 const TAG_APPROVAL: u16 = 9;
 const ISSUER: u64 = 0;
+const ORIGIN: &str = "example.com/controls";
+
+fn origin() -> OriginId {
+    OriginId::of(ORIGIN)
+}
 const THRESHOLD: u64 = 1_000;
 const WINDOW: Window = Window {
     not_before: 0,
@@ -51,7 +56,7 @@ fn base() -> Policy {
             postings_tag: TAG_POSTINGS,
             issuers: vec![ISSUER],
         }),
-        ..Policy::default()
+        ..Policy::new(ORIGIN)
     }
 }
 
@@ -107,7 +112,7 @@ fn tx(timestamp: u64, from: u64, to: u64, amount: u64) -> EntryBuilder {
 }
 
 fn postings(timestamp: u64, postings: &[Posting]) -> EntryBuilder {
-    EntryBuilder::new(timestamp)
+    EntryBuilder::new(origin(), 1, timestamp)
         .field(TAG_MEMO, b"tx".to_vec())
         .field(TAG_POSTINGS, encode_postings(postings))
 }
@@ -278,12 +283,15 @@ fn manifest_signer_is_the_initiator() {
     let manifest = |approver: u8| -> Vec<CommittedEntry> {
         let initiator = key(2);
         let approver_key = key(approver);
+        // Covered: no sequence number or signature of its own.
         let body = tx(1, ISSUER, 7, 5_000)
+            .with_seq(0)
             .approve(TAG_APPROVAL, &id(&initiator), &id(&approver_key), |m| {
                 approver_key.sign(m).to_bytes()
             })
             .build(&id(&initiator), |_| [0; 64]);
         let leaf = build_manifest(
+            &policy.origin_id(),
             &policy.id(),
             &id(&initiator),
             1,
@@ -333,46 +341,47 @@ fn per_entry_limit_is_inclusive() {
 fn period_limit_sums_per_signer_and_resets_at_the_boundary() {
     // Period 100: timestamps 100..=199 share a period, 200 starts the next.
     let policy = limit_policy(600, 100, 1_000);
-    let entry = |signer, t, amount| sign(signer, &tx(t, ISSUER, 7, amount));
+    let entry = |signer, seq, t, amount| sign(signer, &tx(t, ISSUER, 7, amount).with_seq(seq));
     // Exactly the period maximum.
-    assert!(first(&policy, &[entry(1, 100, 600), entry(1, 199, 400)]).is_ok());
+    assert!(first(&policy, &[entry(1, 1, 100, 600), entry(1, 2, 199, 400)]).is_ok());
     // One over, at the last timestamp of the period (catches `period + 1` math).
     assert_eq!(
         run(
             &policy,
             State::default(),
-            &[entry(1, 100, 600), entry(1, 199, 401)]
+            &[entry(1, 1, 100, 600), entry(1, 2, 199, 401)]
         ),
         Err((1, Violation::LimitPerPeriod))
     );
     // The next period starts fresh.
-    assert!(first(&policy, &[entry(1, 100, 600), entry(1, 200, 600)]).is_ok());
+    assert!(first(&policy, &[entry(1, 1, 100, 600), entry(1, 2, 200, 600)]).is_ok());
     // Another signer has its own allowance (catches one shared counter).
-    assert!(first(&policy, &[entry(1, 100, 600), entry(2, 150, 600)]).is_ok());
+    assert!(first(&policy, &[entry(1, 1, 100, 600), entry(2, 1, 150, 600)]).is_ok());
 }
 
 #[test]
 fn spend_carries_across_batches_and_rejections_spend_nothing() {
     let policy = limit_policy(600, 100, 1_000);
-    let entry = |t, amount| sign(1, &tx(t, ISSUER, 7, amount));
+    let entry = |seq, t, amount| sign(1, &tx(t, ISSUER, 7, amount).with_seq(seq));
     // Splitting a period across batches does not reset it.
-    let state = run(&policy, State::default(), &[entry(100, 600)]).unwrap();
+    let state = run(&policy, State::default(), &[entry(1, 100, 600)]).unwrap();
     assert_eq!(
-        run(&policy, state.clone(), &[entry(120, 401)]),
+        run(&policy, state.clone(), &[entry(2, 120, 401)]),
         Err((0, Violation::LimitPerPeriod))
     );
-    // A rejected transaction leaves the spend as it was, so a smaller one fits.
+    // A rejected transaction leaves the spend and the sequence number as they
+    // were, so a smaller one fits under the same number.
     let mut checker = Checker::new(&policy.encode(), WINDOW).unwrap();
     let mut state = state;
     assert_eq!(
-        checker.apply(&mut state, &entry(120, 401)),
+        checker.apply(&mut state, &entry(2, 120, 401)),
         Err(Violation::LimitPerPeriod)
     );
-    assert_eq!(checker.apply(&mut state, &entry(121, 400)), Ok(()));
+    assert_eq!(checker.apply(&mut state, &entry(2, 121, 400)), Ok(()));
     // apply_all undoes the spend of the leaves before the failing one.
     let mut fresh = State::default();
     assert_eq!(
-        checker.apply_all(&mut fresh, &[entry(100, 600), entry(101, 500)]),
+        checker.apply_all(&mut fresh, &[entry(1, 100, 600), entry(2, 101, 500)]),
         Err((1, Violation::LimitPerPeriod))
     );
     assert_eq!(fresh, State::default());
@@ -400,10 +409,10 @@ fn limits_count_the_transaction_total_without_wrapping() {
 
 // ---- Counterparty allowlist -----------------------------------------------
 
-fn onboard(signer: u8, t: u64, changes: &[(u64, bool)]) -> Vec<u8> {
+fn onboard(signer: u8, seq: u64, t: u64, changes: &[(u64, bool)]) -> Vec<u8> {
     sign(
         signer,
-        &EntryBuilder::new(t)
+        &EntryBuilder::new(origin(), seq, t)
             .field(TAG_MEMO, b"kyc".to_vec())
             .field(TAG_ONBOARDING, encode_onboarding(changes)),
     )
@@ -420,12 +429,19 @@ fn postings_need_onboarded_accounts_on_both_sides() {
     let state = run(
         &policy,
         State::default(),
-        &[onboard(4, 1, &[(7, true)]), sign(1, &tx(2, ISSUER, 7, 5))],
+        &[
+            onboard(4, 1, 1, &[(7, true)]),
+            sign(1, &tx(2, ISSUER, 7, 5)),
+        ],
     )
     .unwrap();
     // The debit side too: 7 pays 8, which is not onboarded.
     assert_eq!(
-        run(&policy, state.clone(), &[sign(1, &tx(3, 7, 8, 5))]),
+        run(
+            &policy,
+            state.clone(),
+            &[sign(1, &tx(3, 7, 8, 5).with_seq(2))]
+        ),
         Err((0, Violation::CounterpartyNotOnboarded { account: 8 }))
     );
     // Every posting is checked, whatever its position.
@@ -434,15 +450,19 @@ fn postings_need_onboarded_accounts_on_both_sides() {
         &[posting(9, Side::Credit, 5), posting(ISSUER, Side::Debit, 5)],
     );
     assert_eq!(
-        run(&policy, state.clone(), &[sign(1, &credit_first)]),
+        run(
+            &policy,
+            state.clone(),
+            &[sign(1, &credit_first.with_seq(2))]
+        ),
         Err((0, Violation::CounterpartyNotOnboarded { account: 9 }))
     );
     // Offboarding 7 keeps its balance but blocks further postings.
-    let state = run(&policy, state, &[onboard(4, 4, &[(7, false)])]).unwrap();
+    let state = run(&policy, state, &[onboard(4, 2, 4, &[(7, false)])]).unwrap();
     assert_eq!(state.balance(7), 5);
     assert!(!state.counterparty(7));
     assert_eq!(
-        run(&policy, state, &[sign(1, &tx(5, ISSUER, 7, 1))]),
+        run(&policy, state, &[sign(1, &tx(5, ISSUER, 7, 1).with_seq(2))]),
         Err((0, Violation::CounterpartyNotOnboarded { account: 7 }))
     );
 }
@@ -451,10 +471,10 @@ fn postings_need_onboarded_accounts_on_both_sides() {
 fn only_admins_onboard_and_onboarding_moves_no_money() {
     let policy = counterparty_policy();
     assert_eq!(
-        first(&policy, &[onboard(1, 1, &[(7, true)])]),
+        first(&policy, &[onboard(1, 1, 1, &[(7, true)])]),
         Err(Violation::OnboardingNotAdmin)
     );
-    let both = EntryBuilder::new(1)
+    let both = EntryBuilder::new(origin(), 1, 1)
         .field(TAG_MEMO, b"kyc".to_vec())
         .field(TAG_ONBOARDING, encode_onboarding(&[(7, true)]))
         .field(
@@ -473,7 +493,7 @@ fn onboarding_fields_have_one_encoding() {
     let raw = |value: Vec<u8>| {
         sign(
             4,
-            &EntryBuilder::new(1)
+            &EntryBuilder::new(origin(), 1, 1)
                 .field(TAG_MEMO, b"kyc".to_vec())
                 .field(TAG_ONBOARDING, value),
         )
@@ -521,7 +541,7 @@ fn onboarded_accounts_are_leaves_and_rollback_restores_flags() {
         checker.apply_all(
             &mut state,
             &[
-                onboard(4, 1, &[(7, true), (8, true)]),
+                onboard(4, 1, 1, &[(7, true), (8, true)]),
                 sign(1, &tx(2, ISSUER, 9, 1))
             ],
         ),
@@ -529,7 +549,7 @@ fn onboarded_accounts_are_leaves_and_rollback_restores_flags() {
     );
     assert_eq!(state, State::default());
     checker
-        .apply(&mut state, &onboard(4, 1, &[(7, true), (8, true)]))
+        .apply(&mut state, &onboard(4, 1, 1, &[(7, true), (8, true)]))
         .unwrap();
     // Two leaves with zero balances.
     assert_eq!(state.account_count(), 2);
@@ -539,7 +559,7 @@ fn onboarded_accounts_are_leaves_and_rollback_restores_flags() {
         .apply(&mut state, &sign(1, &tx(2, ISSUER, 7, 5)))
         .unwrap();
     checker
-        .apply(&mut state, &sign(1, &tx(3, 7, ISSUER, 5)))
+        .apply(&mut state, &sign(1, &tx(3, 7, ISSUER, 5).with_seq(2)))
         .unwrap();
     assert_eq!(state.balance(7), 0);
     assert_eq!(state.account_count(), 2);
@@ -563,7 +583,7 @@ fn funding_an_onboarded_account_adds_no_leaf_at_the_account_cap() {
     assert_eq!(state.account_count(), STATE_ACCOUNTS_MAX as usize);
     // A fresh account would be a new leaf; onboarding it is refused.
     assert_eq!(
-        run(&policy, state, &[onboard(4, 2, &[(9, true)])]),
+        run(&policy, state, &[onboard(4, 1, 2, &[(9, true)])]),
         Err((0, Violation::AccountsTooMany))
     );
 }

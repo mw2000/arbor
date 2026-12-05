@@ -302,45 +302,89 @@ pub fn print_statement(proof: &AppendProof) {
 
 /// A key that signs log entries: an HSM or cloud KMS (P-256) or a service's
 /// own Ed25519 key.
-pub enum EntrySigner {
+///
+/// Every signed message (an entry or a manifest) carries the key's next
+/// sequence number, exactly one more than its last one the log admitted, so
+/// the log accepts it once and in order. The signer counts its own messages;
+/// after a message the log rejects, it asks the log for its last admitted
+/// number with [`EntrySigner::sync`] and reuses the rejected one.
+pub struct EntrySigner {
+    key: Key,
+    last_seq: std::cell::Cell<u64>,
+}
+
+enum Key {
     P256(p256::ecdsa::SigningKey),
     Ed25519(ed25519_dalek::SigningKey),
 }
 
 impl EntrySigner {
+    fn new(key: Key) -> Self {
+        Self {
+            key,
+            last_seq: std::cell::Cell::new(0),
+        }
+    }
+
     /// A deterministic demo key; real deployments use keys in an HSM or KMS.
     pub fn p256_from_seed(seed: u8) -> Self {
         let mut secret = [seed; 32];
         secret[0] = 0x11;
-        Self::P256(p256::ecdsa::SigningKey::from_bytes(&secret.into()).expect("valid scalar"))
+        Self::new(Key::P256(
+            p256::ecdsa::SigningKey::from_bytes(&secret.into()).expect("valid scalar"),
+        ))
     }
 
     pub fn ed25519_from_seed(seed: u8) -> Self {
-        Self::Ed25519(ed25519_dalek::SigningKey::from_bytes(&[seed; 32]))
+        Self::new(Key::Ed25519(ed25519_dalek::SigningKey::from_bytes(
+            &[seed; 32],
+        )))
     }
 
     /// The key the policy allowlists.
     pub fn public_key(&self) -> arbor_policy::SignerKey {
-        match self {
-            Self::P256(key) => {
+        match &self.key {
+            Key::P256(key) => {
                 let point = key.verifying_key().to_encoded_point(false);
                 let mut xy = [0u8; 64];
                 xy.copy_from_slice(&point.as_bytes()[1..]);
                 arbor_policy::SignerKey::P256(xy)
             }
-            Self::Ed25519(key) => arbor_policy::SignerKey::Ed25519(key.verifying_key().to_bytes()),
+            Key::Ed25519(key) => arbor_policy::SignerKey::Ed25519(key.verifying_key().to_bytes()),
         }
+    }
+
+    /// Resets the count to the last sequence number `state` admitted for
+    /// this key, as a client does by asking the log after a rejection.
+    pub fn sync(&self, state: &State) -> &Self {
+        self.last_seq.set(state.seq(&self.public_key().id()));
+        self
+    }
+
+    /// The sequence number the next signed message carries.
+    fn next_seq(&self) -> u64 {
+        self.last_seq
+            .get()
+            .checked_add(1)
+            .expect("sequence fits u64")
+    }
+
+    /// Uses up the next sequence number and returns it.
+    fn take_seq(&self) -> u64 {
+        let seq = self.next_seq();
+        self.last_seq.set(seq);
+        seq
     }
 
     /// Signs one manifest over `entries` instead of each entry: the operator
     /// opens the unsigned entries (fresh nonces), the signer chains their leaf
     /// commitments and signs once. Returns the manifest leaf followed by the
-    /// covered entries, in log order. `seq` is this signer's previous
-    /// manifest number plus 1; `time` is when it signs, no earlier than any entry.
+    /// covered entries, in log order. The manifest takes this key's next
+    /// sequence number, and the covered entries carry 0; `time` is when it
+    /// signs, no earlier than any entry.
     pub fn sign_manifest(
         &self,
         policy: &Policy,
-        seq: u64,
         time: u64,
         entries: &[arbor_policy::EntryBuilder],
     ) -> Vec<CommittedEntry> {
@@ -348,14 +392,15 @@ impl EntrySigner {
         let covered = open(
             entries
                 .iter()
-                .map(|entry| entry.build(&signer_id, |_| [0; 64]))
+                .map(|entry| entry.clone().with_seq(0).build(&signer_id, |_| [0; 64]))
                 .collect(),
         );
         let commitments: Vec<[u8; 32]> = covered.iter().map(CommittedEntry::leaf).collect();
         let manifest = arbor_policy::build_manifest(
+            &policy.origin_id(),
             &policy.id(),
             &signer_id,
-            seq,
+            self.take_seq(),
             time,
             &commitments,
             |message| self.sign_bytes(message),
@@ -371,13 +416,13 @@ impl EntrySigner {
     }
 
     fn sign_bytes(&self, message: &[u8]) -> [u8; 64] {
-        match self {
-            Self::P256(key) => {
+        match &self.key {
+            Key::P256(key) => {
                 use p256::ecdsa::signature::Signer as _;
                 let signature: p256::ecdsa::Signature = key.sign(message);
                 arbor_policy::rules::p256::normalize_s(&signature.to_bytes().into())
             }
-            Self::Ed25519(key) => {
+            Key::Ed25519(key) => {
                 use ed25519_dalek::Signer as _;
                 key.sign(message).to_bytes()
             }
@@ -385,14 +430,16 @@ impl EntrySigner {
     }
 
     /// Approves `entry` for `initiator` under the two-person rule: adds the
-    /// approval field `tag`, which must be the entry's largest tag.
+    /// approval field `tag`, which must be the entry's largest tag. The
+    /// approval covers the initiator's next sequence number, so `initiator`
+    /// must sign the result next.
     pub fn approve(
         &self,
         entry: arbor_policy::EntryBuilder,
         tag: u16,
         initiator: &EntrySigner,
     ) -> arbor_policy::EntryBuilder {
-        entry.approve(
+        entry.with_seq(initiator.next_seq()).approve(
             tag,
             &initiator.public_key().id(),
             &self.public_key().id(),
@@ -400,8 +447,10 @@ impl EntrySigner {
         )
     }
 
-    /// Signs an entry envelope and returns the leaf bytes.
+    /// Signs an entry envelope with this key's next sequence number and
+    /// returns the leaf bytes.
     pub fn sign(&self, entry: &arbor_policy::EntryBuilder) -> Vec<u8> {
+        let entry = entry.clone().with_seq(self.take_seq());
         // KMS signatures may have high s; `sign_bytes` normalizes, as the policy requires.
         entry.build(&self.public_key().id(), |message| self.sign_bytes(message))
     }

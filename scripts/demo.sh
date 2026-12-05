@@ -73,9 +73,9 @@ run arbor keys generate --scheme p256 --out hsm.key
 run arbor keys generate --scheme ed25519 --out teller.key
 say "Every entry: signed by one of them, a memo and postings, timestamps in order,"
 say "debits equal credits, and only account 0 (external cash) may go negative."
-policy_id=$(arbor policy create --out bank.policy --signer hsm.key.pub --signer teller.key.pub \
+policy_id=$(arbor policy create --out bank.policy --origin "$origin" --signer hsm.key.pub --signer teller.key.pub \
   --field 1:ascii:1:64 --field 3:bytes:1:273 --time strict --ledger-tag 3 --issuer 0)
-echo "${bold}\$ arbor policy create --out bank.policy --signer hsm.key.pub --signer teller.key.pub --field 1:ascii:1:64 --field 3:bytes:1:273 --time strict --ledger-tag 3 --issuer 0${reset}"
+echo "${bold}\$ arbor policy create --out bank.policy --origin $origin --signer hsm.key.pub --signer teller.key.pub --field 1:ascii:1:64 --field 3:bytes:1:273 --time strict --ledger-tag 3 --issuer 0${reset}"
 echo "$policy_id"
 run arbor policy show bank.policy
 
@@ -121,7 +121,7 @@ witness_round() { # old-size proof-files...
 }
 
 transfer() { # key time memo from to cents file
-  arbor sign --key "$1" --entries "$7" --timestamp "$2" --field "1=$3" \
+  arbor sign --key "$1" --policy bank.policy --entries "$7" --timestamp "$2" --field "1=$3" \
     --postings-tag 3 --posting "$4:debit:$6" --posting "$5:credit:$6" 2>/dev/null
   echo "  signed with $1: $3, $4 -> $5, $(printf '%d.%02d' $(($6 / 100)) $(($6 % 100)))"
 }

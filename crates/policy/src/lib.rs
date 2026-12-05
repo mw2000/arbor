@@ -6,8 +6,8 @@
 //!
 //! The pieces:
 //!
-//! - [`Entry`]: the signed envelope every policed leaf uses (timestamp, signer,
-//!   tagged fields, signature). The leaf bytes appended to the log are exactly
+//! - [`Entry`]: the signed envelope every policed leaf uses (log origin,
+//!   signer sequence number, timestamp, signer, tagged fields, signature). The leaf bytes appended to the log are exactly
 //!   the envelope bytes, so the rules and the Merkle tree see the same data.
 //! - [`Policy`]: a small, fixed rule set (signer allowlist, schema, timestamps,
 //!   ledger balance) with one canonical byte encoding. Its [`PolicyId`] is a
@@ -43,19 +43,21 @@ pub mod rules;
 mod state;
 pub mod transition;
 
+pub use accounts_tree::{SignerLeaf, TreeLeaf};
 pub use balances::{Halt, PolicyState, StateError};
 pub use batch::{
     check_batch, check_batch_metered, Checker, CommittedLeaf, Leaf, Meter, NoMeter, Rejection,
     Statement, Window,
 };
 pub use codec::DecodeError;
-pub use entry::{Entry, EntryBuilder, Field};
+pub use entry::{Entry, EntryBuilder, Field, ENTRY_HEADER_BYTES};
 pub use hash::{sha256, Digest, Hash};
 pub use manifest::{build_manifest, Manifest, MANIFEST_MAGIC};
 pub use partial::{open_for_batch, PartialState, TreeItem, PARTIAL_MAGIC};
 pub use policy::{
-    ApprovalRule, CounterpartyRule, FieldKind, FieldRule, GovernanceRule, LedgerRule, LimitRule,
-    ManifestRule, Policy, PolicyId, SchemaRule, SignerKey, SignerRule, TimeRule,
+    origin_valid, trillian_origin, ApprovalRule, CounterpartyRule, FieldKind, FieldRule,
+    GovernanceRule, LedgerRule, LimitRule, ManifestRule, OriginId, Policy, PolicyId, SchemaRule,
+    SignerKey, SignerRule, TimeRule,
 };
 pub use rules::Violation;
 pub use state::{
@@ -63,6 +65,8 @@ pub use state::{
     OPEN_ROLE_APPROVER, OPEN_ROLE_SIGNER, STATE_MAGIC,
 };
 
+/// Longest log origin a policy may name, in bytes, as in tlog checkpoints.
+pub const ORIGIN_BYTES_MAX: u32 = 255;
 /// Largest entry envelope, in bytes. Bounds guest memory per entry.
 pub const ENTRY_BYTES_MAX: u32 = 16 * 1024;
 /// Most tagged fields in one entry.

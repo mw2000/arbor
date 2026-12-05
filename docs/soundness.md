@@ -60,8 +60,8 @@ the policy changes only at a transition.
 
 | Field | Bound by | A malicious prover cannot | It can |
 | --- | --- | --- | --- |
-| `policy_id` | `SHA-256("arbor/policy-id/v1" ‖ policy_bytes)` of the bytes the guest decoded and enforced; decoding accepts only the canonical encoding (fuzzed: `fuzz/policy`) | Enforce one policy and name another | Use any policy; the chain compares with the required one (`PolicyMismatch`) |
-| `state_before` | `commit(state, salt_before)`: SHA-256 over the state meta, the account-tree root recomputed from the opened accounts and their multiproof, and the salt | Start from a state other than the one committed (fuzzed: partial and full states commit equally; every opened value is bound to the root) | Start from any state; the chain requires the previous `state_after` (`StateNotLinked`) or the genesis commitment |
+| `policy_id` | `SHA-256("arbor/policy-id/v1" ‖ policy_bytes)` of the bytes the guest decoded and enforced; decoding accepts only the canonical encoding (fuzzed: `fuzz/policy`). Policy v2 (`arbor/p2`) names its log origin, so the ID is per log | Enforce one policy and name another | Use any policy; the chain compares with the required one (`PolicyMismatch`) |
+| `state_before` | `commit(state, salt_before)`: SHA-256 over the state meta, the state-tree root recomputed from the opened accounts and signer records and their multiproof, and the salt | Start from a state other than the one committed (fuzzed: partial and full states commit equally; every opened value is bound to the root) | Start from any state; the chain requires the previous `state_after` (`StateNotLinked`) or the genesis commitment |
 | `state_after` | `commit(state after the batch, salt_after)` | Leave a state the rules did not produce | Pick the salt; a fresh one per batch hides whether the state changed |
 | `window_not_before`, `window_not_after` | Witness values, checked `not_before <= not_after`. Manifest and transition times are always checked against it; **entry timestamps only under a time rule** (finding F2) | Put a manifest or transition outside the window; with a time rule, an entry | Choose any window; the auditor's `ChainRules::window` must contain it |
 | `entry_count` | Number of leaves checked; asserted equal to the leaves appended | Skip a leaf | Nothing |
@@ -96,15 +96,76 @@ Produced by `arbor_disclosure::disclose` (`crates/disclosure`).
 - **Another policy.** `policy_id` is the hash of the enforced bytes; a proof
   under policy A never satisfies a requirement for B. Manifests and
   transitions name their `policy_id` and are rejected under another policy.
-  Entry envelopes do not (finding F3).
+  Entry envelopes name the log origin instead, so an entry signed just
+  before a policy transition stays valid after it.
+- **Another log under the same keys** (finding F3, fixed). Every signed
+  envelope (entry `arbor/e2`, manifest `arbor/m3`, transition `arbor/t2`, and
+  the approval `arbor/a2` over the entry prefix) starts with its domain tag
+  and then `origin_id = SHA-256("arbor/origin/v1" ‖ origin)`. The guest
+  requires it to equal the policy's origin (`OriginMismatch`), and a
+  transition may not change the origin (`TransitionOriginChanged`).
+  Version 1 envelopes and `arbor/p1` policies are refused. The guest alone
+  cannot tie the policy's origin to the log whose roots it proves: an
+  operator of log B could run a policy declaring origin A and replay A's
+  entries. So every party that knows the log checks it. The policy bytes a
+  proof file carries must hash to its `policy_id` and name the origin of the
+  log the proof is anchored to (`ProofFile::check_origin`): `arbor audit`
+  checks every batch's anchor and then the live log (`--log`, `--log-key`),
+  witness checkpoints, and attestations against the chain's origin
+  (`origin_mismatch`); the attesting witness checks every proof against the
+  checkpoint it cosigns; the Explorer reports an `origin` check per link;
+  `arbor prove` and the service refuse a `--policy` for another log at
+  startup. A tile log's origin is its checkpoint's first line, which the
+  log signs. A Trillian log root names no log, so a Trillian tree's origin
+  is the convention `trillian/<tree id>` (as the service binds its store,
+  `trillian:<tree id>`); Trillian does not sign it, and the auditor's
+  trusted start for that tree carries the trust that the tree is the one
+  meant.
 - **Another chain position.** A statement links only where its `root_old`,
   `tree_size_old` and `state_before` equal the head; replaying an old proof
   fails `RootNotLinked` or `StateNotLinked`. Within the log, manifests carry
   a per-signer sequence number and transitions a time after the last leaf, so
-  neither is accepted twice. Entry envelopes carry neither (finding F1).
+  neither is accepted twice. Signed entries share the manifest counter
+  (finding F1, fixed; see "Sequence numbers").
 - **Another program or leaf format.** The verifier key pins the guest ELF;
   statement versions separate leaf v1 from leaf v2; `leaf_mode` separates
   plain from committed.
+
+## Sequence numbers
+
+Each signer has one counter in the committed state, shared by its
+manifests and its individually signed entries (`EntrySequence`,
+`ManifestSequence`). A message is checked only where its signature is:
+
+| Message | Rule | Why |
+| --- | --- | --- |
+| Signed entry | `seq > last` (gaps allowed) | Admission is exact: an entry the log rejects (an overdraft, say) never reaches it, and the signer's later entries, already signed with higher numbers, must still be accepted. With `== last + 1` one rejection would block every later entry until re-signed. Strictly increasing is all replay protection needs. The log proves what was appended, not what a signer meant to send, so gap detection is not a property it promises. |
+| Manifest | `seq > last` (gaps allowed) | The same rule, because the counter is shared. `== last + 1` would not detect a withheld manifest anyway: if a signer signs manifest 10 and then entry 11, an operator can withhold the manifest and append the entry, after which the manifest can never be appended. |
+| Entry covered by a manifest | `seq == 0` and a zero signature | The manifest's number and digest stand for it. |
+
+A rejected leaf changes neither the counter nor anything else in the
+state (tested: an overdraft with a valid signature and number leaves the
+number free for the next entry). Counter records are never evicted, since
+dropping one would let its signer's old messages replay; a new signer
+beyond `STATE_SIGNERS_MAX` (1,024, counting signers with tracked spending)
+is refused with `SignersTooMany`, not a panic. A message signed with
+`seq = u64::MAX` locks its own signer out of further signed messages; only
+the key holder can sign one, and `arbor sign` never does. A log that rotates keys
+often will eventually hit this limit and needs a state format with
+eviction by epoch.
+
+Counter records are leaves of the state tree (state v4), next to accounts,
+so a batch opens and hashes only the signers it touches. A partial state
+that leaves out a touched signer fails the batch (`SignerNotOpened`) and is
+never read as "no record": that would let a prover replay a transfer by
+hiding its signer's last number (tested in `tests/replay.rs`, with the
+mutation that reads it as absent caught). State v3 kept these records in
+the meta, hashed into both commitments on every batch: 10.6M cycles at
+1,024 signers, against 96k in state v4 (`crates/policy/README.md`).
+
+`arbor policy create` adds a strict time rule by default when the policy
+has a signer or ledger rule. It is defense in depth, not the fix: it would
+also reject an exact replay, but sequence numbers do so under any time rule.
 
 ## Decoders under fuzzing
 
@@ -114,7 +175,7 @@ exists:
 
 | Target | Decoders | Differential and property checks |
 | --- | --- | --- |
-| `append_witness` | postcard `AppendWitness` (packed `EntriesNew`), as the guest decodes it | Round trip; hashed-first and hash-inside appends agree; every receipt verifies and opens no other entry; admission (`Checker`) and proving (`check_batch`) agree; a partial state proves the full state's statement |
+| `append_witness` | postcard `AppendWitness` (packed `EntriesNew`), as the guest decodes it | Round trip; hashed-first and hash-inside appends agree; every receipt verifies and opens no other entry; admission (`Checker`) and proving (`check_batch`) agree; a partial state proves the full state's statement; under a signer rule no leaf of an accepted batch is accepted again (F1); an accepted batch fails under the same rules for another origin (F3) |
 | `policy_state` | `State::decode`, `PartialState::decode` | Accepted bytes are canonical; partial openings commit like the full tree; every opened balance and flag is bound to the commitment |
 | `policy` | `Policy::decode` | Canonical; the ID is the hash of the bytes |
 | `leaves` | `Entry::parse`, `Manifest::parse`, `Transition::parse` | Total; signed messages are prefixes; signature IDs strictly increasing |
@@ -132,9 +193,9 @@ equals the native one.
 
 | # | Finding | Status |
 | --- | --- | --- |
-| F1 | **A signed entry can be appended twice.** An entry envelope's signature covers its timestamp, signer, and fields, but no sequence number, log, or policy. Under a signer + ledger policy without a *strict* time rule, the same signed transfer appended twice passes the policy (checked: no time rule and `strict: false` accept it; `strict: true` rejects it as `TimestampNotMonotonic`). A malicious operator could debit an account twice with one signature. Manifest-covered entries are safe: manifests have per-signer sequence numbers. | Open, needs a policy decision: require a strict time rule with signer + ledger, or add a per-signer sequence to envelopes. Reported to comms. |
+| F1 | **A signed entry can be appended twice.** An entry envelope's signature covered its timestamp, signer, and fields, but no sequence number. Under a signer + ledger policy without a *strict* time rule, the same signed transfer appended twice passed the policy: a double payment from one signature. | Fixed by envelope v2: entries carry a per-signer sequence number that must exceed the last one in the committed state (see "Sequence numbers"); strict time is the CLI default as defense in depth. Regression tests: `crates/policy/tests/replay.rs` (including a partial state that hides the signer), the guest run in `crates/verify/tests/prove_verify.rs`, and the `append_witness` fuzz target. |
 | F2 | **The window binds entry timestamps only under a time rule.** `window_not_before/after` are in every policy statement, but without a `TimeRule` entry timestamps are not checked against it (manifest and transition times always are). A reader of the statement could assume all entries lie in the window. | Documented here; making the window always bind entries is a policy-semantics change, reported with F1. |
-| F3 | **Signed leaves replay across logs.** An entry envelope names no log or policy; a manifest or transition names its policy but no log, and manifest sequence numbers start at 0 in each log. Two logs under the same policy accept each other's signed leaves. Committed entries' nonces differ per log, but the signed bytes do not. | Open, same decision as F1: bind an origin (log ID or policy ID) into signed messages. Reported to comms. |
+| F3 | **Signed leaves replay across logs.** An entry envelope named no log or policy; a manifest or transition named its policy but no log. Two logs under the same policy accepted each other's signed leaves. | Fixed: every signed message carries the log's origin ID, which the policy (v2) names and the guest compares; every verifier checks that the policy's origin is the anchored log's, and the service and `arbor prove` refuse a policy for another log (see "Cross-context replay"). Regression tests: `replay.rs`, `ProofFile::check_origin`, `arbor audit` (`a_policy_for_another_log_fails_the_audit`), the attesting witness (`other log`), and the service (`a_policy_for_another_log_is_refused`). |
 | F4 | **`link_range` checks only the ends.** It compares the claim with the first and last statements; that the statements between them form one verified chain in one leaf mode is the caller's job (`arbor-chain::check_links`, as the CLI does). | Documented (API contract). |
 | F5 | **A balance claim is "as of" a batch.** It links to whichever audited batch left its state; a claim about an older state still links. The CLI reports the batches it linked to (`linked_batches`); a verifier wanting the current balance must require the head. | Documented. |
 | F6 | **A multiproof could carry impossible counts** (found by `fuzz/policy_state`). `PartialState::decode` accepted an account count and counterparty count that no state has: one account in the state, onboarded, while the opened account is present but not onboarded. Onboarding the opened account then broke `counterparty_count <= account_count`, an assertion, so the guest panicked. Not a soundness hole: the counts are in the committed meta and the opened values are bound to the root, so such a state never matches a real `state_before`. | Fixed: decode requires the unopened accounts to hold the unopened onboarded ones. Regression test in `partial.rs` and the crash input in `fuzz/corpus/policy_state`. |

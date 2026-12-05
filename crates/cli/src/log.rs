@@ -195,6 +195,17 @@ impl Log {
         }
     }
 
+    /// The origin a policy for this log names: the checkpoint origin, or
+    /// `trillian/<log id>`.
+    pub fn origin(&self) -> String {
+        match self {
+            Log::Tiles { log, .. } => log.verifier_origin().to_string(),
+            Log::Trillian { locator, .. } => {
+                arbor_proof_file::trillian_locator_origin(locator).expect("open parsed the locator")
+            }
+        }
+    }
+
     /// The latest tree head. For tile logs its signature and witness quorum verified.
     pub async fn latest(&self) -> Result<SignedRoot, String> {
         let root = match self {

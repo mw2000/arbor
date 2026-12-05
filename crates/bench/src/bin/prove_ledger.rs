@@ -27,12 +27,13 @@ use arbor_core::{
 };
 use arbor_policy::rules::ledger::{encode_postings, Posting, Side};
 use arbor_policy::{
-    build_manifest, open_for_batch, CommittedLeaf, EntryBuilder, LedgerRule, ManifestRule, Policy,
-    SignerKey, SignerRule, State, TimeRule, Window, STATE_ACCOUNTS_MAX,
+    build_manifest, open_for_batch, CommittedLeaf, EntryBuilder, LedgerRule, ManifestRule,
+    OriginId, Policy, SignerKey, SignerRule, State, TimeRule, Window, STATE_ACCOUNTS_MAX,
 };
 use arbor_verify::Verifier;
 use jolt_sdk::PrivateInput;
 
+const ORIGIN: &str = "bench.arbor/ledger";
 const TARGET_DIR: &str = "/tmp/arbor-guest-targets";
 const POSTINGS_TAG: u16 = 7;
 const TREE_SIZE_OLD: u64 = 1_000_003;
@@ -112,7 +113,7 @@ fn witness(entries_count: u64, accounts: u64, partial: bool, manifests: bool) ->
             postings_tag: POSTINGS_TAG,
             issuers: vec![],
         }),
-        ..Policy::default()
+        ..Policy::new(ORIGIN)
     };
     if manifests {
         policy.signer = Some(SignerRule::new(vec![SignerKey::Ed25519(signer)]));
@@ -144,9 +145,15 @@ fn witness(entries_count: u64, accounts: u64, partial: bool, manifests: bool) ->
             let seq = index as u64 + 1;
             // Signed once its entries exist: no covered entry is later.
             let time = (index as u64) * MANIFEST_ENTRIES + chunk.len() as u64;
-            let manifest = build_manifest(&policy.id(), &signer, seq, time, &commitments, |m| {
-                ed25519_dalek::Signer::sign(&key, m).to_bytes()
-            });
+            let manifest = build_manifest(
+                &policy.origin_id(),
+                &policy.id(),
+                &signer,
+                seq,
+                time,
+                &commitments,
+                |m| ed25519_dalek::Signer::sign(&key, m).to_bytes(),
+            );
             entries.push(CommittedEntry {
                 nonce: [0xA0 ^ index as u8; 32],
                 entry: manifest,
@@ -208,7 +215,9 @@ fn transfer(signer: &[u8; 32], covered: bool, timestamp: u64, from: u64, to: u64
             amount: 1,
         },
     ]);
-    EntryBuilder::new(timestamp)
+    // No signer rule checks the uncovered ones, so any sequence number does.
+    let seq = if covered { 0 } else { timestamp };
+    EntryBuilder::new(OriginId::of(ORIGIN), seq, timestamp)
         .field(POSTINGS_TAG, postings)
         .build(signer, |_| if covered { [0; 64] } else { [0x3C; 64] })
 }

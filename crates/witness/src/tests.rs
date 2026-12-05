@@ -290,7 +290,17 @@ mod attesting {
     use arbor_proof_file::ProofFile;
 
     const KEY_ID: [u8; 32] = [0xab; 32];
-    const POLICY: [u8; 32] = [0x50; 32];
+    /// The log `witness()` serves.
+    const LOG_ORIGIN: &str = "example.com/log";
+
+    /// The policy every proof here was checked against, for `origin`.
+    fn policy_bytes(origin: &str) -> Vec<u8> {
+        arbor_policy::Policy::new(origin).encode()
+    }
+
+    fn policy_id(origin: &str) -> [u8; 32] {
+        arbor_policy::PolicyId::of_bytes(&policy_bytes(origin)).0
+    }
 
     /// Accepts every proof except those whose bytes are `b"bad"`.
     struct FakeVerifier(String);
@@ -318,14 +328,14 @@ mod attesting {
                 tree_size_new: new,
                 leaf_mode: arbor_core::LeafMode::Committed,
                 policy: Some(PolicyStatement {
-                    policy_id: POLICY,
+                    policy_id: policy_id(LOG_ORIGIN),
                     state_before,
                     state_after,
                     window_not_before: NOW_S - 100,
                     window_not_after: NOW_S - 1,
                     entry_count: (new - old) as u32,
                     manifest_count: 0,
-                    policy_id_after: POLICY,
+                    policy_id_after: policy_id(LOG_ORIGIN),
                     transition_index: None,
                     pending_policy_id: None,
                     pending_effective_time: 0,
@@ -334,7 +344,7 @@ mod attesting {
             },
             verifier_key_id: KEY_ID,
             proof_bytes: b"proof".to_vec(),
-            policy_bytes: None,
+            policy_bytes: Some(policy_bytes(LOG_ORIGIN)),
             anchor: None,
         }
     }
@@ -343,7 +353,7 @@ mod attesting {
         let (log, witness) = witness(false);
         let config = AttestConfig {
             verifier: Box::new(FakeVerifier(attest::hex(&KEY_ID))),
-            policies: vec![POLICY],
+            policies: vec![policy_id(LOG_ORIGIN), policy_id("example.com/other-log")],
             require_proof: if require {
                 vec![log.origin.clone()]
             } else {
@@ -383,7 +393,10 @@ mod attesting {
         let text = attestation_text(&witness, &note);
         assert!(text.starts_with("arbor-attestation/v1\nwitness witness.example/w\n"));
         assert!(text.contains("\nattested-since 0\n"));
-        assert!(text.contains(&format!("\npolicy {}\n", attest::hex(&POLICY))));
+        assert!(text.contains(&format!(
+            "\npolicy {}\n",
+            attest::hex(&policy_id(LOG_ORIGIN))
+        )));
         assert!(text.contains("\nproofs 2\n"));
         // Served to monitors, and the next batch continues from s2.
         let served = witness
@@ -433,6 +446,24 @@ mod attesting {
                 let mut p = proof(5, 9, s1, s1);
                 p.statement.policy = None;
                 ok(p)
+            }),
+            ("no policy bytes", {
+                let mut p = proof(5, 9, s1, s1);
+                p.policy_bytes = None;
+                ok(p)
+            }),
+            // F3: an allowed policy, but for another log, whose signed
+            // entries could then be replayed into this one.
+            ("other log", {
+                let other = "example.com/other-log";
+                let mut chain = vec![proof(0, 5, genesis(), s1), proof(5, 9, s1, s1)];
+                for p in &mut chain {
+                    let statement = p.statement.policy.as_mut().unwrap();
+                    statement.policy_id = policy_id(other);
+                    statement.policy_id_after = policy_id(other);
+                    p.policy_bytes = Some(policy_bytes(other));
+                }
+                chain
             }),
             ("future window", {
                 let mut p = proof(5, 9, s1, s1);
@@ -545,7 +576,7 @@ mod attesting {
         let mut state = LogState::from_note(checkpoint(&log, 4)).unwrap();
         state.head = Some(AttestationHead {
             since_size: 0,
-            policy_id: POLICY,
+            policy_id: policy_id(LOG_ORIGIN),
             state_after: [1; 32],
         });
         state.attestation = Some(b"note\n".to_vec());

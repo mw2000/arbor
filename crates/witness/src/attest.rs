@@ -173,6 +173,20 @@ pub fn check_chain(
         if policy.policy_id != first.policy_id || policy.state_before != state {
             return Err(format!("proof {index} breaks the policy chain"));
         }
+        // The policy must govern this log: its signed entries name its
+        // origin, so a policy for another log would let that log's entries
+        // replay here.
+        let governed = file
+            .policy()
+            .map_err(|e| format!("proof {index}: {e}"))?
+            .expect("first_policy found one")
+            .origin;
+        if governed != checkpoint.origin {
+            return Err(format!(
+                "proof {index}'s policy governs log {governed:?}, not {:?}",
+                checkpoint.origin
+            ));
+        }
         if hex(&file.verifier_key_id) != config.verifier.key_id() {
             return Err(format!("proof {index} names another verifier key"));
         }

@@ -14,10 +14,14 @@ pub mod signatures;
 
 use alloc::vec::Vec;
 use arbor_core::{CompactRange, Hash};
-use arbor_policy::{check_batch_metered, CommittedLeaf, Meter, Salt, State, Statement, Window};
+use arbor_policy::{
+    check_batch_metered, CommittedLeaf, Meter, PartialState, PolicyState, Salt, State, Statement,
+    Window, PARTIAL_MAGIC,
+};
 use serde::{Deserialize, Serialize};
 
-/// Private input: the tree frontier, the entries, the policy, and the state.
+/// Private input: the tree frontier, the entries, the policy, and the state
+/// (a full `State` or, as the production guest takes it, a `PartialState`).
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct PolicyAppendInput {
     pub frontier: Vec<Hash>,
@@ -65,7 +69,7 @@ impl Meter for CycleMeter {
 )]
 fn append_with_policy(input: PolicyAppendInput) -> PolicyAppendOutput {
     jolt::start_cycle_tracking("append");
-    let mut compact = CompactRange::from_parts(input.frontier, input.tree_size);
+    let mut compact = CompactRange::from_parts(input.frontier.clone(), input.tree_size);
     let old_root = compact.root();
     let old_size = compact.size();
     let committed = !input.nonces.is_empty();
@@ -90,14 +94,35 @@ fn append_with_policy(input: PolicyAppendInput) -> PolicyAppendOutput {
     let new_root = compact.root();
     jolt::end_cycle_tracking("append");
 
-    jolt::start_cycle_tracking("state_decode");
-    let state = State::decode(&input.state).expect("state must be canonical");
-    jolt::end_cycle_tracking("state_decode");
+    // The same choice as the production guest: a partial state opens only
+    // what the batch touches.
+    let policy = if input.state.starts_with(&PARTIAL_MAGIC) {
+        jolt::start_cycle_tracking("state_decode");
+        let state = PartialState::decode(&input.state).expect("state must be canonical");
+        jolt::end_cycle_tracking("state_decode");
+        check(&input, &leaves, state)
+    } else {
+        jolt::start_cycle_tracking("state_decode");
+        let state = State::decode(&input.state).expect("state must be canonical");
+        jolt::end_cycle_tracking("state_decode");
+        check(&input, &leaves, state)
+    };
 
+    PolicyAppendOutput {
+        old_root,
+        new_root,
+        old_size,
+        new_size: compact.size(),
+        policy,
+    }
+}
+
+fn check<S: PolicyState>(input: &PolicyAppendInput, leaves: &[Hash], state: S) -> Statement {
+    let committed = !input.nonces.is_empty();
     let opened: Vec<CommittedLeaf<'_>> = input
         .entries
         .iter()
-        .zip(&leaves)
+        .zip(leaves)
         .map(|(entry, leaf)| CommittedLeaf {
             entry,
             commitment: *leaf,
@@ -126,14 +151,7 @@ fn append_with_policy(input: PolicyAppendInput) -> PolicyAppendOutput {
         )
     };
     let (policy, _) = checked.expect("every entry must satisfy the policy");
-
-    PolicyAppendOutput {
-        old_root,
-        new_root,
-        old_size,
-        new_size: compact.size(),
-        policy,
-    }
+    policy
 }
 
 /// Verifies each signature with a cycle marker around it, for comparing schemes.

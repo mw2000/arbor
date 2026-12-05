@@ -160,15 +160,17 @@ struct SignArgs {
     pending: bool,
     /// Sign one manifest over this key's pending entries at the end of the
     /// batch file, instead of adding an entry. --timestamp is the manifest's time.
-    #[arg(long, requires = "policy", conflicts_with_all = ["fields", "fields_hex", "postings"])]
+    #[arg(long, conflicts_with_all = ["fields", "fields_hex", "postings"])]
     manifest: bool,
-    /// The policy file (with --manifest): its ID and manifest rule.
+    /// The policy file: its log origin, which every signed message names,
+    /// and with --manifest its ID and manifest rule.
     #[arg(long)]
-    policy: Option<PathBuf>,
-    /// The operator state file (with --manifest): the signer's last sequence
-    /// number. Absent or missing: this signer has no proven manifests yet.
-    #[arg(long)]
-    state: Option<PathBuf>,
+    policy: PathBuf,
+    /// The operator state file (`arbor prove --state`): the signer's last
+    /// sequence number in the proven log. Missing: this signer has signed
+    /// nothing in a proven batch yet.
+    #[arg(long, default_value = "arbor-operator-state.json")]
+    state: PathBuf,
 }
 
 #[derive(Subcommand)]
@@ -559,12 +561,11 @@ fn sign(args: &SignArgs) -> Result<(), String> {
     let signer = EntrySigner::from_file_json(&key_text)?;
     let timestamp = args.timestamp.unwrap_or_else(log::now_s);
     if args.manifest {
-        let policy = args.policy.as_deref().expect("clap requires --policy");
         let signed = manifest::sign(
             &signer,
             &args.entries,
-            policy,
-            args.state.as_deref(),
+            &args.policy,
+            Some(&args.state),
             timestamp,
         )?;
         eprintln!(
@@ -578,7 +579,24 @@ fn sign(args: &SignArgs) -> Result<(), String> {
         );
         return Ok(());
     }
-    let mut entry = arbor_policy::EntryBuilder::new(timestamp);
+    let policy_bytes =
+        std::fs::read(&args.policy).map_err(|e| format!("{}: {e}", args.policy.display()))?;
+    let policy =
+        arbor_policy::Policy::decode(&policy_bytes).map_err(|e| format!("policy: {e:?}"))?;
+    // A pending entry's manifest carries the number; a signed one carries its own.
+    let seq = if args.pending {
+        0
+    } else {
+        let earlier = if args.entries.exists() {
+            prove::read_entries(&args.entries).unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+        manifest::last_seq(&earlier, &signer.public_key().id(), Some(&args.state))?
+            .checked_add(1)
+            .ok_or("the signer's sequence number is exhausted")?
+    };
+    let mut entry = arbor_policy::EntryBuilder::new(policy.origin_id(), seq, timestamp);
     for field in &args.fields {
         let (tag, value) = split_tag(field)?;
         entry = entry.field(tag, value.as_bytes().to_vec());

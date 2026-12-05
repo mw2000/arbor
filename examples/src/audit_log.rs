@@ -26,8 +26,8 @@
 
 use arbor_examples::policy::{open, print_statement, setup, Auditor, EntrySigner, Operator};
 use arbor_policy::{
-    EntryBuilder, FieldKind, FieldRule, ManifestRule, Policy, SchemaRule, SignerRule, TimeRule,
-    Window,
+    EntryBuilder, FieldKind, FieldRule, ManifestRule, OriginId, Policy, SchemaRule, SignerRule,
+    TimeRule, Window,
 };
 
 const TAG_ACTOR: u16 = 1;
@@ -38,6 +38,8 @@ const TAG_CLASSIFICATION: u16 = 5;
 
 /// 2026-12-01T00:00:00Z.
 const DAY_START: u64 = 1_796_083_200;
+/// The log the policy governs: every signed event and manifest names it.
+const ORIGIN: &str = "acme.example/audit-log";
 
 fn policy(signers: &[&EntrySigner]) -> Policy {
     let field = |tag, required, max_len| FieldRule {
@@ -65,7 +67,7 @@ fn policy(signers: &[&EntrySigner]) -> Policy {
         time: Some(TimeRule { strict: true }),
         ledger: None,
         manifest: Some(ManifestRule { entries_max: 1000 }),
-        ..Policy::default()
+        ..Policy::new(ORIGIN)
     }
 }
 
@@ -77,7 +79,8 @@ fn event(
     result: &str,
     class: &str,
 ) -> EntryBuilder {
-    EntryBuilder::new(DAY_START + seconds)
+    // The signer sets the sequence number when it signs.
+    EntryBuilder::new(OriginId::of(ORIGIN), 0, DAY_START + seconds)
         .field(TAG_ACTOR, actor.as_bytes().to_vec())
         .field(TAG_ACTION, action.as_bytes().to_vec())
         .field(TAG_RESOURCE, resource.as_bytes().to_vec())
@@ -107,7 +110,6 @@ fn main() {
     println!("Batch 1: morning access events (one gateway manifest, one console event)");
     let mut batch_one = gateway.sign_manifest(
         &policy,
-        1,
         DAY_START + 33_361,
         &[
             event(
@@ -136,7 +138,7 @@ fn main() {
         "denied",
         "PII",
     ))]));
-    let proof_one = company.prove_leaves(&prove, batch_one, window);
+    let proof_one = company.prove_leaves(&prove, batch_one.clone(), window);
     print_statement(&proof_one);
     auditor.accept(&proof_one).expect("auditor accepts batch 1");
     println!("  Auditor: accepted\n");
@@ -144,7 +146,6 @@ fn main() {
     println!("Batch 2: a PII update later that morning (gateway manifest 2)");
     let batch_two = gateway.sign_manifest(
         &policy,
-        2,
         DAY_START + 36_000,
         &[event(
             36_000,
@@ -186,8 +187,10 @@ fn main() {
         "  An event from an unapproved key:  {}",
         company.check(&[injected], window).unwrap_err()
     );
-    let missing_result = gateway.sign(
-        &EntryBuilder::new(DAY_START + 37_100)
+    // After each rejection the gateway asks the log for its last admitted
+    // sequence number, so the next message reuses the rejected one.
+    let missing_result = gateway.sync(company.state()).sign(
+        &EntryBuilder::new(OriginId::of(ORIGIN), 0, DAY_START + 37_100)
             .field(TAG_ACTOR, b"svc".to_vec())
             .field(TAG_ACTION, b"read".to_vec())
             .field(TAG_RESOURCE, b"x".to_vec()),
@@ -197,9 +200,8 @@ fn main() {
         company.check(&[missing_result], window).unwrap_err()
     );
     // A manifest with its second event deleted: the next leaf fills the gap and is caught.
-    let mut truncated = gateway.sign_manifest(
+    let mut truncated = gateway.sync(company.state()).sign_manifest(
         &policy,
-        3,
         DAY_START + 37_300,
         &[
             event(
@@ -240,6 +242,20 @@ fn main() {
     println!(
         "  A signed batch missing an event:   {}",
         company.check_leaves(&truncated, window).unwrap_err()
+    );
+    // F1 in docs/soundness.md: the console's signed event from batch 1 again.
+    println!(
+        "  Batch 1's console event, again:   {}",
+        company.check_leaves(&batch_one[3..], window).unwrap_err()
+    );
+    // F3: the same event copied into another company's log, same keys.
+    let elsewhere = Operator::new(&Policy {
+        origin: "other.example/audit-log".into(),
+        ..policy.clone()
+    });
+    println!(
+        "  That event in another log:         {}",
+        elsewhere.check_leaves(&batch_one[3..], window).unwrap_err()
     );
     println!();
     println!("The auditor now knows every event came from an approved service, was");

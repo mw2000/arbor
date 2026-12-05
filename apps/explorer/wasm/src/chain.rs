@@ -155,6 +155,7 @@ fn check_link(
         file.as_ref(),
         request.now_s,
     ));
+    checks.push(origin_check(verifier, file.as_ref()));
 
     cursor.size = statement.tree_size_new;
     cursor.root = Some(statement.root_new);
@@ -320,6 +321,39 @@ fn manifest_check(statement: &AppendStatement) -> Check {
             format!("{pending} entries under an open signed manifest; a later batch must close it"),
         ),
     }
+}
+
+/// Does the policy govern this log? Signed entries name their policy's log
+/// origin, so a policy for another log would let that log's entries replay
+/// here. Compared with the anchor's origin, else the trusted log's.
+fn origin_check(verifier: Option<&LogVerifier>, file: Option<&ProofFile>) -> Check {
+    let Some(file) = file else {
+        return Check::skip("origin", "no proof file");
+    };
+    let policy = match file.policy() {
+        Ok(Some(policy)) => policy,
+        Ok(None) => return Check::skip("origin", "no policy"),
+        Err(error) => return Check::new("origin", false, error),
+    };
+    if file.anchor.is_some() {
+        return match file.check_origin() {
+            Ok(()) => Check::new(
+                "origin",
+                true,
+                format!("the policy governs {}", policy.origin),
+            ),
+            Err(error) => Check::new("origin", false, error),
+        };
+    }
+    let Some(verifier) = verifier else {
+        return Check::skip("origin", "no anchor and no trusted log key given");
+    };
+    let log = verifier.verifier.origin();
+    let detail = format!(
+        "the policy governs {:?}; the trusted log is {log:?}",
+        policy.origin
+    );
+    Check::new("origin", policy.origin == log, detail)
 }
 
 /// Does the anchor tie `root_new` to a checkpoint the trusted log signed and

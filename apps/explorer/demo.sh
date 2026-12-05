@@ -36,12 +36,12 @@ window="$((now - 7200)):$((now + 300))"
 
 "$arbor" keys generate --scheme p256 --out hsm.key
 "$arbor" keys generate --scheme ed25519 --out teller.key
-"$arbor" policy create --out bank.policy \
+"$arbor" policy create --out bank.policy --origin "${LOG_VKEY%%+*}" \
   --signer hsm.key.pub --signer teller.key.pub \
   --field 1:ascii:1:64 --field 3:bytes:1:273 \
   --time strict --ledger-tag 3 --issuer 0
 
-sign() { "$arbor" sign --key "$1" --entries "$2" --timestamp "$3" --field "1=$4" --postings-tag 3 "${@:5}"; }
+sign() { "$arbor" sign --key "$1" --policy bank.policy --entries "$2" --timestamp "$3" --field "1=$4" --postings-tag 3 "${@:5}"; }
 sign hsm.key day1.entries $((now - 5400)) "Payroll deposit" --posting 0:debit:500000 --posting 1001:credit:500000
 sign hsm.key day1.entries $((now - 5100)) "Payroll deposit" --posting 0:debit:320000 --posting 2044:credit:320000
 sign teller.key day1.entries $((now - 4800)) "Invoice 1028" --posting 1001:debit:150000 --posting 2044:credit:150000

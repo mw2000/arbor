@@ -11,7 +11,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 
 use arbor_core::{AppendProof, AppendWitness, CommittedEntry, EntriesNew, PolicyWitness};
-use arbor_policy::{EntryBuilder, Policy, State, TimeRule};
+use arbor_policy::{EntryBuilder, OriginId, Policy, State, TimeRule};
 use arbor_prover::worker::{self, ProveFn, WorkerTls};
 use arbor_prover::{RemoteProver, RemoteProverConfig};
 use arbor_server::node::Prover;
@@ -20,14 +20,15 @@ use rcgen::{BasicConstraints, CertificateParams, IsCa, KeyPair};
 fn witness() -> AppendWitness {
     let policy = Policy {
         time: Some(TimeRule { strict: true }),
-        ..Policy::default()
+        ..Policy::new("example.com/mtls")
     };
     AppendWitness {
         frontier_old: vec![],
         tree_size_old: 0,
         entries_new: EntriesNew::Committed(vec![CommittedEntry {
             nonce: [7; 32],
-            entry: EntryBuilder::new(7).build(&[0; 32], |_| [0; 64]),
+            entry: EntryBuilder::new(OriginId::of("example.com/mtls"), 0, 7)
+                .build(&[0; 32], |_| [0; 64]),
         }]),
         policy: Some(PolicyWitness {
             policy_bytes: policy.encode(),

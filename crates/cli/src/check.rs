@@ -198,6 +198,10 @@ pub enum CheckError {
     AnchorTooSmall { anchor_size: u64, batch_size: u64 },
     #[error("the anchor's consistency proof does not link root_new to the log's tree head")]
     AnchorInconsistent,
+    /// The policy names another log than the one the head is checked
+    /// against: its signed entries could be another log's, replayed.
+    #[error("{0}")]
+    OriginMismatch(String),
     #[error("the head is not anchored to a tree head the log signed (pass --log, with --log-key for a tile log, or --allow-unanchored)")]
     HeadUnanchored,
     #[error(
@@ -266,6 +270,7 @@ impl CheckError {
             ServerUnavailable(_) => "server_unavailable",
             AnchorTooSmall { .. } => "anchor_too_small",
             AnchorInconsistent => "anchor_inconsistent",
+            OriginMismatch(_) => "origin_mismatch",
             HeadUnanchored => "head_unanchored",
             LogRolledBack { .. } => "log_rolled_back",
             LogForked { .. } => "log_forked",

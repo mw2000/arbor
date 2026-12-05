@@ -46,6 +46,8 @@ pub const LEAVES_PER_CALL_MAX: usize = arbor_store::engine::SUBMISSION_LEAVES_MA
 pub const STEPS_MIN: u64 = 200;
 pub const STEPS_MAX: u64 = 800;
 /// Most entries one simulated submission holds.
+/// The simulated policed log.
+const ORIGIN: &str = "sim.arbor/ledger";
 const SUBMISSION_ENTRIES_MAX: u64 = 4;
 /// Most open submissions the workload keeps; it stops submitting above this.
 const OPEN_SUBMISSIONS_MAX: usize = 64;
@@ -281,7 +283,10 @@ struct Ledger {
     policy: Policy,
     timestamp: u64,
     /// Sequence number of the last admitted manifest.
-    manifest_seq: u64,
+    /// The signer's last admitted sequence number, shared by its manifests
+    /// and its signed transfers. A rejected submission uses none, so the next
+    /// one reuses its numbers.
+    seq: u64,
     /// Covered entries of the admitted, open manifest not yet admitted, with their nonces.
     covered: Vec<(Vec<u8>, Nonce)>,
 }
@@ -295,6 +300,9 @@ struct Batch {
     /// Covered entries of the open manifest this batch admits.
     covered_taken: usize,
     opens_manifest: bool,
+    /// Signed messages (a manifest, or transfers) whose sequence numbers
+    /// admission uses up.
+    signed: u64,
 }
 
 impl Ledger {
@@ -313,13 +321,13 @@ impl Ledger {
             manifest: Some(ManifestRule {
                 entries_max: MANIFEST_ENTRIES_MAX as u16,
             }),
-            ..Policy::default()
+            ..Policy::new(ORIGIN)
         };
         Ledger {
             key,
             policy,
             timestamp: 1,
-            manifest_seq: 0,
+            seq: 0,
             covered: Vec::new(),
         }
     }
@@ -335,6 +343,7 @@ impl Ledger {
                 covered_rest: Vec::new(),
                 covered_taken: take,
                 opens_manifest: false,
+                signed: 0,
             };
         }
         if prng.chance(150) {
@@ -346,7 +355,7 @@ impl Ledger {
                 .map(|_| {
                     self.timestamp += 1;
                     let to = prng.range(1, ACCOUNTS - 1);
-                    let entry = EntryBuilder::new(self.timestamp)
+                    let entry = EntryBuilder::new(self.policy.origin_id(), 0, self.timestamp)
                         .field(TAG_POSTINGS, postings(ISSUER, to, prng.range(1, 30)))
                         .build(&signer, |_| [0; 64]);
                     (entry, prng.bytes32())
@@ -354,9 +363,10 @@ impl Ledger {
                 .collect();
             let commitments: Vec<_> = covered.iter().map(|(e, n)| commit_entry(n, e)).collect();
             let manifest = build_manifest(
+                &self.policy.origin_id(),
                 &self.policy.id(),
                 &signer,
-                self.manifest_seq + 1,
+                self.seq + 1,
                 self.timestamp,
                 &commitments,
                 |message| self.key.sign(message).to_bytes(),
@@ -372,10 +382,13 @@ impl Ledger {
                 covered_rest: covered[take..].to_vec(),
                 covered_taken: 0,
                 opens_manifest: true,
+                signed: 1,
             };
         }
         let count = prng.range(1, SUBMISSION_ENTRIES_MAX);
-        let entries: Vec<Vec<u8>> = (0..count).map(|_| self.transfer(prng)).collect();
+        let entries: Vec<Vec<u8>> = (0..count)
+            .map(|i| self.transfer(prng, self.seq + 1 + i))
+            .collect();
         let nonces = (0..count).map(|_| prng.bytes32()).collect();
         Batch {
             entries,
@@ -383,20 +396,22 @@ impl Ledger {
             covered_rest: Vec::new(),
             covered_taken: 0,
             opens_manifest: false,
+            signed: count,
         }
     }
 
     fn admitted(&mut self, batch: Batch) {
         self.covered.drain(..batch.covered_taken);
+        self.seq += batch.signed;
         if batch.opens_manifest {
             assert!(self.covered.is_empty());
-            self.manifest_seq += 1;
             self.covered = batch.covered_rest;
         }
     }
 
-    /// A transfer that may overdraw or reuse a timestamp, so admission rejects some.
-    fn transfer(&mut self, prng: &mut Prng) -> Vec<u8> {
+    /// A transfer, the signer's `seq`th signed message, that may overdraw or
+    /// reuse a timestamp, so admission rejects some.
+    fn transfer(&mut self, prng: &mut Prng, seq: u64) -> Vec<u8> {
         let from = prng.below(ACCOUNTS);
         let to = (from + prng.range(1, ACCOUNTS - 1)) % ACCOUNTS;
         let amount = prng.range(1, 30);
@@ -406,7 +421,7 @@ impl Ledger {
             self.timestamp += 1;
             self.timestamp
         };
-        EntryBuilder::new(timestamp)
+        EntryBuilder::new(self.policy.origin_id(), seq, timestamp)
             .field(TAG_POSTINGS, postings(from, to, amount))
             .build(&self.key.verifying_key().to_bytes(), |m| {
                 self.key.sign(m).to_bytes()
@@ -691,9 +706,13 @@ impl Sim {
                 let count = self.prng.range(1, SUBMISSION_ENTRIES_MAX);
                 let mut entries = Vec::with_capacity(count as usize);
                 let mut nonces = Vec::with_capacity(count as usize);
-                for _ in 0..count {
+                for i in 0..count {
                     let entry = match &mut self.ledger {
-                        Some(ledger) => ledger.transfer(&mut self.prng),
+                        // A duplicate ID is refused, so its numbers stay unused.
+                        Some(ledger) => {
+                            let seq = ledger.seq + 1 + i;
+                            ledger.transfer(&mut self.prng, seq)
+                        }
                         None => {
                             let len = self.prng.range(1, 48);
                             (0..len).map(|_| self.prng.below(256) as u8).collect()

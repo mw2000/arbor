@@ -14,13 +14,14 @@ use arbor_disclosure::{
     DisclosureWitness, Filter, LedgerMatch, QueryPolicy, RangeWitness,
 };
 use arbor_policy::rules::ledger::{encode_postings, Posting, Side};
-use arbor_policy::{EntryBuilder, LedgerRule, Policy, State, Window};
+use arbor_policy::{EntryBuilder, LedgerRule, OriginId, Policy, State, Window};
 use arbor_verify::{link_balance, link_range, DisclosureVerifier, LinkError, VerifyError};
 use jolt_sdk::PrivateInput;
 
 const TARGET_DIR: &str = "/tmp/arbor-guest-targets";
 const POSTINGS_TAG: u16 = 7;
 const ISSUER: u64 = 1;
+const ORIGIN: &str = "example.com/disclosure";
 
 struct Fixture {
     verifier: DisclosureVerifier,
@@ -44,7 +45,8 @@ fn transfer(timestamp: u64, from: u64, to: u64, amount: u64) -> Vec<u8> {
             amount,
         },
     ]);
-    EntryBuilder::new(timestamp)
+    // No signer rule: unsigned, so no sequence number.
+    EntryBuilder::new(OriginId::of(ORIGIN), 0, timestamp)
         .field(POSTINGS_TAG, postings)
         .build(&[0xC3; 32], |_| [0x3C; 64])
 }
@@ -56,7 +58,7 @@ fn batch_witness() -> AppendWitness {
             postings_tag: POSTINGS_TAG,
             issuers: vec![ISSUER],
         }),
-        ..Policy::default()
+        ..Policy::new(ORIGIN)
     };
     let entries = [
         transfer(1_000, ISSUER, 10, 500),
@@ -285,10 +287,18 @@ fn disclosure_proofs_carry_no_private_bytes() {
         assert!(parsed.claims.is_zk(), "prover must run with BlindFold");
         let wire = serde_json::to_vec(proof).unwrap();
         for secret in &secrets {
-            // Runs of zeros are layout, not secrets (an absent pending policy
-            // is 41 zero bytes of the state), and every proof contains them.
-            for window in secret.windows(16).filter(|w| w.iter().any(|&b| b != 0)) {
-                assert!(!contains(&proof.proof_bytes, window), "proof leaks witness");
+            // Mostly-zero windows are layout, not secrets (an absent pending
+            // policy is 41 zero bytes of the state; a sequence number 1 and a
+            // reserved zero are 01 and 15 zeros), and randomized proofs
+            // contain them by chance. Nonces, keys, and memos are dense.
+            let dense = |w: &&[u8]| w.iter().filter(|&&b| b != 0).count() >= 4;
+            for (at, window) in secret.windows(16).enumerate().filter(|(_, w)| dense(w)) {
+                assert!(
+                    !contains(&proof.proof_bytes, window),
+                    "proof leaks witness bytes {at}..{} of {}",
+                    at + 16,
+                    secret.len()
+                );
                 assert!(!contains(&wire, window), "bundle leaks witness");
             }
         }

@@ -6,8 +6,8 @@ use arbor_core::{commit_entry, CommittedEntry};
 use arbor_policy::rules::ledger::{encode_postings, Posting, Side};
 use arbor_policy::rules::p256 as p256_rule;
 use arbor_policy::{
-    build_manifest, check_batch, EntryBuilder, LedgerRule, ManifestRule, Policy, Rejection,
-    SignerKey, SignerRule, State, TimeRule, Violation, Window, MANIFEST_ENTRIES_MAX,
+    build_manifest, check_batch, EntryBuilder, LedgerRule, ManifestRule, OriginId, Policy,
+    Rejection, SignerKey, SignerRule, State, TimeRule, Violation, Window, MANIFEST_ENTRIES_MAX,
 };
 use ed25519_dalek::{Signer, SigningKey};
 
@@ -15,6 +15,11 @@ const TAG_MEMO: u16 = 1;
 const TAG_POSTINGS: u16 = 2;
 const ISSUER: u64 = 0;
 const ENTRIES_MAX: u16 = 8;
+const ORIGIN: &str = "example.com/manifests";
+
+fn origin() -> OriginId {
+    OriginId::of(ORIGIN)
+}
 
 fn key(seed: u8) -> SigningKey {
     SigningKey::from_bytes(&[seed; 32])
@@ -32,13 +37,13 @@ fn policy(keys: &[&SigningKey]) -> Policy {
         manifest: Some(ManifestRule {
             entries_max: ENTRIES_MAX,
         }),
-        ..Policy::default()
+        ..Policy::new(ORIGIN)
     }
 }
 
 /// A covered entry: names its signer, carries no signature of its own.
 fn covered(signer: &SigningKey, timestamp: u64, memo: &str) -> Vec<u8> {
-    EntryBuilder::new(timestamp)
+    EntryBuilder::new(origin(), 0, timestamp)
         .field(TAG_MEMO, memo.as_bytes().to_vec())
         .build(&id(signer), |_| [0; 64])
 }
@@ -51,6 +56,7 @@ fn manifest(
     entries: &[Vec<u8>],
 ) -> Vec<u8> {
     build_manifest(
+        &policy.origin_id(),
         &policy.id(),
         &id(signer),
         seq,
@@ -135,9 +141,9 @@ fn one_signature_covers_a_group_and_bumps_the_sequence() {
 }
 
 #[test]
-fn sequence_must_be_exactly_previous_plus_one() {
-    // Catches: no replay protection, accepting any larger sequence (a
-    // withheld manifest goes unnoticed), and a wrapping increment.
+fn sequence_must_increase() {
+    // Catches: no replay protection, refusing a gap (one rejected message
+    // would block the signer), and a wrapping increment.
     let alice = key(1);
     let policy = policy(&[&alice]);
     let first = group(&policy, &alice, 1, 100, &entries(&alice, 2));
@@ -147,15 +153,24 @@ fn sequence_must_be_exactly_previous_plus_one() {
     replay.extend(first.clone());
     assert_eq!(run(&policy, &replay), Err((3, Violation::ManifestSequence)));
 
-    // Start at 0 or 2.
-    for seq in [0, 2] {
-        let leaves = group(&policy, &alice, seq, 100, &entries(&alice, 2));
-        assert_eq!(run(&policy, &leaves), Err((0, Violation::ManifestSequence)));
-    }
-    // Skip from 1 to 3.
+    // 0 is never above the last; any larger number may start.
+    let leaves = group(&policy, &alice, 0, 100, &entries(&alice, 2));
+    assert_eq!(run(&policy, &leaves), Err((0, Violation::ManifestSequence)));
+    assert!(run(
+        &policy,
+        &group(&policy, &alice, 2, 100, &entries(&alice, 2))
+    )
+    .is_ok());
+    // Skip from 1 to 3, but not back from 3 to 2.
     let mut skip = first.clone();
     skip.extend(group(&policy, &alice, 3, 100, &entries(&alice, 1)));
-    assert_eq!(run(&policy, &skip), Err((3, Violation::ManifestSequence)));
+    let state = run(&policy, &skip).unwrap();
+    assert_eq!(state.seq(&id(&alice)), 3);
+    let back = group(&policy, &alice, 2, 100, &entries(&alice, 1));
+    assert_eq!(
+        run_from(&policy, state, Window::ANY, &back),
+        Err((0, Violation::ManifestSequence))
+    );
 
     // Replay across batches: the sequence lives in the committed state.
     let state = run(&policy, &first).unwrap();
@@ -164,7 +179,7 @@ fn sequence_must_be_exactly_previous_plus_one() {
         Err((0, Violation::ManifestSequence))
     );
 
-    // At u64::MAX the next sequence would wrap to 0.
+    // At u64::MAX nothing is above the last, and 0 must not wrap around.
     let mut state = State::default();
     state.set_seq(&id(&alice), u64::MAX).unwrap();
     let wrapped = group(&policy, &alice, 0, 100, &entries(&alice, 1));
@@ -221,7 +236,7 @@ fn a_manifest_cannot_be_reused_for_part_of_its_list() {
     let policy = policy(&[&alice]);
     let signed = entries(&alice, 3);
     let mut head = manifest(&policy, &alice, 1, 100, &signed);
-    let count_at = 8 + 32 + 32 + 8 + 8;
+    let count_at = 8 + 32 + 32 + 32 + 8 + 8;
     head[count_at..count_at + 2].copy_from_slice(&2u16.to_le_bytes());
     let mut leaves = vec![head];
     leaves.extend_from_slice(&signed[..2]);
@@ -285,7 +300,7 @@ fn covered_entries_name_the_manifest_signer_and_carry_no_signature() {
     );
 
     // Even a valid per-entry signature is not allowed inside a group.
-    let builder = EntryBuilder::new(11).field(TAG_MEMO, b"e1".to_vec());
+    let builder = EntryBuilder::new(origin(), 1, 11).field(TAG_MEMO, b"e1".to_vec());
     let mut body = entries(&alice, 2);
     body[1] = builder.build(&id(&alice), |message| alice.sign(message).to_bytes());
     let leaves = group(&policy, &alice, 1, 100, &body);
@@ -365,6 +380,7 @@ fn manifest_signature_is_verified_against_the_allowlist() {
     // Mallory signs but claims Alice's ID.
     let body = entries(&alice, 1);
     let mut forged = vec![build_manifest(
+        &policy.origin_id(),
         &policy.id(),
         &id(&alice),
         1,
@@ -403,14 +419,15 @@ fn manifests_need_the_manifest_rule() {
 fn per_entry_signatures_still_work_beside_manifests() {
     let alice = key(1);
     let policy = policy(&[&alice]);
-    let signed = |t: u64| {
-        EntryBuilder::new(t)
+    let signed = |seq: u64, t: u64| {
+        EntryBuilder::new(origin(), seq, t)
             .field(TAG_MEMO, b"own".to_vec())
             .build(&id(&alice), |m| alice.sign(m).to_bytes())
     };
-    let mut leaves = vec![signed(1)];
-    leaves.extend(group(&policy, &alice, 1, 100, &entries(&alice, 2)));
-    leaves.push(signed(20));
+    // One counter per signer, shared by its entries and its manifests.
+    let mut leaves = vec![signed(1, 1)];
+    leaves.extend(group(&policy, &alice, 2, 100, &entries(&alice, 2)));
+    leaves.push(signed(3, 20));
     assert!(run(&policy, &leaves).is_ok());
     // Outside a group, a zero signature is just an invalid signature.
     leaves.push(covered(&alice, 21, "unsigned"));
@@ -439,7 +456,7 @@ fn other_rules_still_apply_to_covered_entries() {
                 amount: amount_out,
             },
         ];
-        EntryBuilder::new(5)
+        EntryBuilder::new(origin(), 0, 5)
             .field(TAG_POSTINGS, encode_postings(&postings))
             .build(&id(&alice), |_| [0; 64])
     };
@@ -504,11 +521,11 @@ fn p256_signers_can_sign_manifests() {
     let policy = Policy {
         signer: Some(SignerRule::new(vec![public])),
         manifest: Some(ManifestRule { entries_max: 4 }),
-        ..Policy::default()
+        ..Policy::new(ORIGIN)
     };
     let body: Vec<Vec<u8>> = (0..3)
         .map(|i| {
-            EntryBuilder::new(i)
+            EntryBuilder::new(origin(), 0, i)
                 .field(TAG_MEMO, b"x".to_vec())
                 .build(&public.id(), |_| [0; 64])
         })
@@ -518,6 +535,7 @@ fn p256_signers_can_sign_manifests() {
         p256_rule::normalize_s(&signature.to_bytes().into())
     };
     let mut leaves = vec![build_manifest(
+        &policy.origin_id(),
         &policy.id(),
         &public.id(),
         1,

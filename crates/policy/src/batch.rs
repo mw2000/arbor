@@ -6,12 +6,13 @@ use alloc::boxed::Box;
 use alloc::vec::Vec;
 use arbor_core::CommittedEntry;
 
+use crate::accounts_tree::SignerLeaf;
 use crate::balances::{Halt, PolicyState, StateError};
 use crate::codec::DecodeError;
 use crate::entry::{Entry, SIGNATURE_BYTES};
 use crate::hash::Hash;
 use crate::manifest::{self, Manifest};
-use crate::policy::{Policy, PolicyId, SignerRule};
+use crate::policy::{OriginId, Policy, PolicyId, SignerRule};
 use crate::rules::controls::{self, Onboarding};
 use crate::rules::{self, ledger, signer::SignerKeys, Violation};
 use crate::state::{OpenManifest, PendingPolicy, Salt, Spend, State, StateCommitment};
@@ -297,6 +298,8 @@ pub struct Checker {
 struct Active {
     policy: Policy,
     policy_id: PolicyId,
+    /// Every signed envelope must carry it. Never changes: see `plan_transition`.
+    origin_id: OriginId,
     signer_keys: Option<SignerKeys>,
     /// The governance admins, who sign policy transitions.
     admin_keys: Option<SignerKeys>,
@@ -311,6 +314,7 @@ impl Active {
             })
         });
         Self {
+            origin_id: policy.origin_id(),
             policy,
             policy_id,
             signer_keys,
@@ -332,12 +336,11 @@ enum Applied {
 struct Undo {
     last_timestamp: Option<u64>,
     open: Option<OpenManifest>,
-    /// A signer and its sequence number before a manifest bumped it.
-    seq: Option<([u8; 32], u64)>,
+    /// The one signer record a step changes (its sequence number, its
+    /// spend, or both), as it was before.
+    signer: Option<SignerLeaf>,
     balances: [(u64, i64); LEDGER_POSTINGS_MAX as usize],
     balance_count: usize,
-    /// A signer and its spend before a limit rule changed it.
-    spend: Option<([u8; 32], Spend)>,
     /// Onboarding flags before an onboarding entry changed them.
     flags: [(u64, bool); ONBOARDING_ACCOUNTS_MAX as usize],
     flag_count: usize,
@@ -353,9 +356,11 @@ struct Undo {
 enum Step {
     /// A manifest opens: bump its signer's sequence number and record it.
     Open { seq: u64, open: OpenManifest },
-    /// An entry: its timestamp, the open manifest after it, and its ledger changes.
+    /// An entry: its timestamp, its signer's sequence number if it was signed
+    /// on its own, the open manifest after it, and its ledger changes.
     Entry {
         timestamp: u64,
+        seq: Option<([u8; 32], u64)>,
         open: Option<OpenManifest>,
         ledger: Option<ledger::Changes>,
         /// The initiator's spend after this transaction, under a limit rule.
@@ -528,14 +533,18 @@ impl Checker {
             && self.active.policy.manifest.is_some()
             && Manifest::is_manifest(leaf)
         {
-            return Ok(self.plan_manifest(meta, leaf, meter)?);
+            return self.plan_manifest(state, leaf, meter);
         }
 
         meter.start("entry_parse");
         let entry = Entry::parse(leaf).map_err(Violation::EntryMalformed);
         meter.end("entry_parse");
         let entry = entry?;
+        if entry.origin_id != self.active.origin_id {
+            return Err(Violation::OriginMismatch.into());
+        }
 
+        let mut seq = None;
         let open = match meta.open {
             Some(open) => self.plan_covered(open, &entry, commitment.as_ref(), meter)?,
             None => {
@@ -544,6 +553,9 @@ impl Checker {
                     let result = rules::signer::check(keys, &entry);
                     meter.end("rule_signer");
                     result?;
+                    let next = plan_seq(state, &entry.signer, entry.seq)?;
+                    seq = Some((entry.signer, next));
+                    assert_eq!(seq.map(|(_, next)| next), Some(entry.seq));
                 }
                 None
             }
@@ -612,7 +624,7 @@ impl Checker {
                 meter.start("rule_limit");
                 let result = controls::plan_limit(
                     rule,
-                    meta,
+                    state,
                     &entry.signer,
                     entry.timestamp,
                     changes.amount(),
@@ -624,6 +636,7 @@ impl Checker {
         };
         Ok(Step::Entry {
             timestamp: entry.timestamp,
+            seq,
             // `None` both outside a manifest and when this entry closes one.
             open,
             ledger,
@@ -632,33 +645,31 @@ impl Checker {
         })
     }
 
-    fn plan_manifest(
+    fn plan_manifest<S: PolicyState>(
         &mut self,
-        state: &State,
+        state: &S,
         leaf: &[u8],
         meter: &mut impl Meter,
-    ) -> Result<Step, Violation> {
+    ) -> Result<Step, Halt> {
         let rule = self.active.policy.manifest.expect("checked by caller");
-        assert!(state.open.is_none());
+        assert!(state.meta().open.is_none());
         let manifest = Manifest::parse(leaf).map_err(Violation::ManifestMalformed)?;
+        if manifest.origin_id != self.active.origin_id {
+            return Err(Violation::OriginMismatch.into());
+        }
         if manifest.policy_id != self.active.policy_id {
-            return Err(Violation::ManifestPolicyMismatch);
+            return Err(Violation::ManifestPolicyMismatch.into());
         }
         if manifest.count == 0 || manifest.count > rule.entries_max {
-            return Err(Violation::ManifestCount);
+            return Err(Violation::ManifestCount.into());
         }
-        let seq_previous = state.seq(&manifest.signer);
-        if seq_previous.checked_add(1) != Some(manifest.seq) {
-            return Err(Violation::ManifestSequence);
-        }
+        let seq = plan_seq(state, &manifest.signer, manifest.seq).map_err(|halt| match halt {
+            Halt::Violation(Violation::EntrySequence) => Violation::ManifestSequence.into(),
+            other => other,
+        })?;
+        assert_eq!(seq, manifest.seq);
         if manifest.time < self.window.not_before || manifest.time > self.window.not_after {
-            return Err(Violation::ManifestTimeOutsideWindow);
-        }
-        // A signer with spending but no manifest yet already has a record.
-        let signer_new =
-            seq_previous == 0 && state.spend(&manifest.signer) == crate::Spend::default();
-        if signer_new && state.signers_count() >= STATE_SIGNERS_MAX as usize {
-            return Err(Violation::SignersTooMany);
+            return Err(Violation::ManifestTimeOutsideWindow.into());
         }
         let keys = self
             .active
@@ -697,6 +708,9 @@ impl Checker {
             .clone()
             .expect("checked by caller");
         let transition = Transition::parse(leaf).map_err(Violation::TransitionMalformed)?;
+        if transition.origin_id != self.active.origin_id {
+            return Err(Violation::OriginMismatch);
+        }
         if transition.policy_id_old != self.active.policy_id {
             return Err(Violation::TransitionPolicyMismatch);
         }
@@ -717,6 +731,11 @@ impl Checker {
         }
         let policy_new =
             Policy::decode(transition.policy).map_err(|_| Violation::TransitionPolicyInvalid)?;
+        // Envelopes name the origin, not the policy, so entries signed just
+        // before a switch stay valid after it; the origin must never change.
+        if policy_new.origin != self.active.policy.origin {
+            return Err(Violation::TransitionOriginChanged);
+        }
         let switch = |policy: Policy| Step::Transition {
             timestamp: time,
             pending: None,
@@ -793,7 +812,8 @@ impl Checker {
         if entry.signer != open.signer {
             return Err(Violation::ManifestSignerMismatch);
         }
-        if entry.signature != [0; SIGNATURE_BYTES] {
+        // The manifest's signature and sequence number stand for the entry's.
+        if entry.signature != [0; SIGNATURE_BYTES] || entry.seq != 0 {
             return Err(Violation::ManifestEntrySigned);
         }
         if entry.timestamp > open.time {
@@ -815,16 +835,38 @@ impl Checker {
     }
 }
 
+/// Checks that a signed message (entry or manifest) from `signer` may carry
+/// `seq`, which then becomes the signer's last: any number above the last.
+/// Gaps are allowed because admission is exact: a message the log rejects
+/// never reaches it, and the signer's later messages, already signed with
+/// higher numbers, must still be accepted. Strictly increasing is enough to
+/// stop replays; the log proves what was appended, not what a signer meant
+/// to send, so it does not detect withheld messages. A first message needs
+/// room for a new signer record, which is never evicted. A message with
+/// `seq == u64::MAX` locks its own signer out of further signed messages;
+/// only the key holder can sign one.
+fn plan_seq<S: PolicyState>(state: &S, signer: &[u8; 32], seq: u64) -> Result<u64, Halt> {
+    let record = state.signer(signer)?;
+    if seq <= record.seq {
+        return Err(Violation::EntrySequence.into());
+    }
+    // A signer with spending but no sequence number yet already has a record.
+    if !record.present() && state.signer_count() >= STATE_SIGNERS_MAX as usize {
+        return Err(Violation::SignersTooMany.into());
+    }
+    assert!(seq > record.seq);
+    Ok(seq)
+}
+
 /// Applies a planned step and returns how to undo it.
 fn commit<S: PolicyState>(state: &mut S, step: Step) -> Undo {
     let meta = state.meta();
     let mut undo = Undo {
         last_timestamp: meta.last_timestamp,
         open: meta.open,
-        seq: None,
+        signer: None,
         balances: [(0, 0); LEDGER_POSTINGS_MAX as usize],
         balance_count: 0,
-        spend: None,
         flags: [(0, false); ONBOARDING_ACCOUNTS_MAX as usize],
         flag_count: 0,
         pending: meta.pending,
@@ -832,11 +874,12 @@ fn commit<S: PolicyState>(state: &mut S, step: Step) -> Undo {
     };
     match step {
         Step::Open { seq, open } => {
-            let meta = state.meta_mut();
-            undo.seq = Some((open.signer, meta.seq(&open.signer)));
-            meta.set_seq(&open.signer, seq)
-                .expect("plan checked STATE_SIGNERS_MAX");
-            meta.open = Some(open);
+            let before = state.signer(&open.signer).expect("plan read it");
+            undo.signer = Some(before);
+            state
+                .set_signer(SignerLeaf { seq, ..before })
+                .expect("plan read it");
+            state.meta_mut().open = Some(open);
         }
         Step::Transition {
             timestamp,
@@ -851,11 +894,19 @@ fn commit<S: PolicyState>(state: &mut S, step: Step) -> Undo {
         }
         Step::Entry {
             timestamp,
+            seq,
             open,
             ledger,
             spend,
             onboarding,
         } => {
+            if let Some((signer, seq)) = seq {
+                let before = state.signer(&signer).expect("plan read it");
+                undo.signer = Some(before);
+                state
+                    .set_signer(SignerLeaf { seq, ..before })
+                    .expect("plan read it");
+            }
             if let Some(onboarding) = onboarding {
                 for (slot, &(account, _)) in undo.flags.iter_mut().zip(onboarding.changes()) {
                     let flag = state
@@ -867,10 +918,14 @@ fn commit<S: PolicyState>(state: &mut S, step: Step) -> Undo {
                 onboarding.apply(state);
             }
             if let Some((signer, spend)) = spend {
-                let meta = state.meta_mut();
-                undo.spend = Some((signer, meta.spend(&signer)));
-                meta.set_spend(&signer, spend)
-                    .expect("plan checked STATE_SIGNERS_MAX");
+                let before = state.signer(&signer).expect("plan read it");
+                // One signer per step: an entry's sequence number and spend
+                // are both its signer's.
+                assert!(undo.signer.is_none_or(|first| first.signer == signer));
+                undo.signer.get_or_insert(before);
+                state
+                    .set_signer(SignerLeaf { spend, ..before })
+                    .expect("plan read it");
             }
             if let Some(changes) = ledger {
                 for (slot, account) in undo.balances.iter_mut().zip(changes.accounts()) {
@@ -901,12 +956,8 @@ fn rollback<S: PolicyState>(state: &mut S, undo: Undo) {
         undo.active.is_none(),
         "the Checker restores the policy first"
     );
-    if let Some((signer, seq)) = undo.seq {
-        meta.remove_or_set_seq(&signer, seq);
-    }
-    if let Some((signer, spend)) = undo.spend {
-        meta.set_spend(&signer, spend)
-            .expect("restores a state that fit");
+    if let Some(before) = undo.signer {
+        state.set_signer(before).expect("restores a state that fit");
     }
     // Offboarding first, so a removed leaf frees room before an added one needs it.
     for onboarded in [false, true] {

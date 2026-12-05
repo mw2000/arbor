@@ -10,7 +10,7 @@ use arbor_core::{
     PolicyWitness,
 };
 use arbor_log::LogBackend as _;
-use arbor_policy::{EntryBuilder, Policy, SignerRule, State, TimeRule, Window};
+use arbor_policy::{EntryBuilder, OriginId, Policy, SignerRule, State, TimeRule, Window};
 use arbor_proof_file::{Anchor, ProofFile, ReceiptFile};
 use arbor_tiles::testing::{cosign, sign_checkpoint, signing_key, MemoryLog};
 use arbor_tiles::{CheckpointVerifier, EntryFormat, TileLog, VerifierKey, WitnessPolicy};
@@ -51,7 +51,7 @@ fn policy() -> Policy {
     Policy {
         signer: Some(SignerRule::new(vec![signer().public_key()])),
         time: Some(TimeRule { strict: true }),
-        ..Policy::default()
+        ..Policy::new(ORIGIN)
     }
 }
 
@@ -75,7 +75,10 @@ fn chain(batch_sizes: &[u64]) -> Chain {
         let entries: Vec<Vec<u8>> = (0..*size)
             .map(|i| {
                 timestamp += 1;
-                signer().sign(&EntryBuilder::new(timestamp).field(1, vec![batch as u8, i as u8]))
+                // One signer, one signed message per tick: its sequence number.
+                let seq = timestamp - WINDOW.not_before;
+                let builder = EntryBuilder::new(OriginId::of(ORIGIN), seq, timestamp);
+                signer().sign(&builder.field(1, vec![batch as u8, i as u8]))
             })
             .collect();
         let salt_after = [batch as u8 + 1; 32];
@@ -268,11 +271,11 @@ fn every_tampered_field_is_caught_by_its_check() {
             f[1].policy_bytes = Some(b"junk".to_vec())
         }),
         ("policy_bytes_mismatch", |f, _| {
-            f[1].policy_bytes = Some(Policy::default().encode())
+            f[1].policy_bytes = Some(Policy::new(ORIGIN).encode())
         }),
         ("policy_unexpected", |f, _| {
             // Self-consistent, but not the policy the chain started under.
-            let other = Policy::default();
+            let other = Policy::new(ORIGIN);
             f[1].policy_bytes = Some(other.encode());
             f[1].statement.policy.as_mut().unwrap().policy_id = other.id().0;
         }),
@@ -333,6 +336,30 @@ fn every_tampered_field_is_caught_by_its_check() {
         let report = run_audit(&files, &config(&chain.log, 0));
         assert_eq!(failure(&report), expected, "{:?}", report.failure);
     }
+}
+
+#[test]
+fn a_policy_for_another_log_fails_the_audit() {
+    // F3. Catches an auditor that accepts a chain whose policy names another
+    // log than the one its checkpoints sign: the operator could then replay
+    // that other log's signed entries here. Statements, policy bytes, and
+    // anchors are all otherwise valid.
+    let chain = chain(&[2, 2]);
+    let report = run_audit(&chain.files, &config(&chain.log, 0));
+    assert_eq!(report.origin.as_deref(), Some(ORIGIN));
+    let foreign = Policy {
+        origin: "example.com/other-log".into(),
+        ..policy()
+    };
+    let mut files = chain.files.clone();
+    for file in &mut files {
+        let statement = file.statement.policy.as_mut().unwrap();
+        statement.policy_id = foreign.id().0;
+        statement.policy_id_after = foreign.id().0;
+        file.policy_bytes = Some(foreign.encode());
+    }
+    let report = run_audit(&files, &config(&chain.log, 0));
+    assert_eq!(failure(&report), "origin_mismatch", "{:?}", report.failure);
 }
 
 #[test]

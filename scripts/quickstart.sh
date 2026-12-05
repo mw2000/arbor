@@ -24,30 +24,30 @@ run "$arbor" keys generate --scheme p256 --out hsm.key
 run "$arbor" keys generate --scheme ed25519 --out teller.key
 
 # 2. Policy: signed by one of them, well-formed, in order, balanced.
-run "$arbor" policy create --out bank.policy \
+run "$arbor" policy create --out bank.policy --origin "${log_key%%+*}" \
   --signer hsm.key.pub --signer teller.key.pub \
   --field 1:ascii:1:64 --field 3:bytes:1:273 \
   --time strict --ledger-tag 3 --issuer 0
 run "$arbor" policy show bank.policy
 
 # 3. Sign a batch: two deposits and a payment. Account 0 is external cash.
-run "$arbor" sign --key hsm.key --entries day1.entries --timestamp $((day + 32400)) \
+run "$arbor" sign --key hsm.key --policy bank.policy --entries day1.entries --timestamp $((day + 32400)) \
   --field "1=Payroll deposit" --postings-tag 3 --posting 0:debit:500000 --posting 1001:credit:500000
-run "$arbor" sign --key hsm.key --entries day1.entries --timestamp $((day + 32700)) \
+run "$arbor" sign --key hsm.key --policy bank.policy --entries day1.entries --timestamp $((day + 32700)) \
   --field "1=Payroll deposit" --postings-tag 3 --posting 0:debit:320000 --posting 2044:credit:320000
-run "$arbor" sign --key teller.key --entries day1.entries --timestamp $((day + 33000)) \
+run "$arbor" sign --key teller.key --policy bank.policy --entries day1.entries --timestamp $((day + 33000)) \
   --field "1=Invoice 1028" --postings-tag 3 --posting 1001:debit:150000 --posting 2044:credit:150000
 
 # 4. Prove it against the log, and a second batch that spends batch 1's balance.
 run "$arbor" prove --log "$log" --log-key "$log_key" --policy bank.policy \
   --entries day1.entries --out-dir proofs --receipts receipts
-run "$arbor" sign --key hsm.key --entries day2.entries --timestamp $((day + 37800)) \
+run "$arbor" sign --key hsm.key --policy bank.policy --entries day2.entries --timestamp $((day + 37800)) \
   --field "1=Vendor payment" --postings-tag 3 --posting 2044:debit:400000 --posting 5500:credit:400000
 run "$arbor" prove --log "$log" --log-key "$log_key" --policy bank.policy \
   --entries day2.entries --out-dir proofs --receipts receipts
 
 # 5. An overdraft cannot be proven.
-run "$arbor" sign --key teller.key --entries bad.entries --timestamp $((day + 40000)) \
+run "$arbor" sign --key teller.key --policy bank.policy --entries bad.entries --timestamp $((day + 40000)) \
   --field "1=Overdraft" --postings-tag 3 --posting 1001:debit:9999999 --posting 5500:credit:9999999
 echo; echo "\$ $arbor prove ... --entries bad.entries   (expected to fail)"
 "$arbor" prove --log "$log" --log-key "$log_key" --policy bank.policy \

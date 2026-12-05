@@ -21,7 +21,7 @@ failed, and 2 for a usage or I/O error.
 | --- | --- | --- |
 | `signer.key` | operator, secret (0600) | `arbor-signing-key` JSON: a P-256 or Ed25519 secret |
 | `signer.key.pub` | public | `p256:<x‖y hex>` or `ed25519:<hex>` |
-| `*.policy` | public | Canonical policy bytes (`arbor/p1`); their hash is the policy_id |
+| `*.policy` | public | Canonical policy bytes (`arbor/p2`, naming the log origin); their hash is the policy_id |
 | `*.entries` | operator, private | One signed entry envelope per line, hex |
 | `*.entries.nonces` | operator, private | One nonce per entry, which hides it in the log |
 | `arbor-operator-state.json` | operator, private | Frontier, policy state (balances, last timestamp), salt |
@@ -36,13 +36,13 @@ arbor keys generate --scheme p256 --out hsm.key        # prints the public key
 arbor keys generate --scheme ed25519 --out teller.key
 arbor keys public hsm.key
 
-arbor policy create --out bank.policy \
+arbor policy create --out bank.policy --origin example.com/log/testdata \
   --signer hsm.key.pub --signer teller.key.pub \
   --field 1:ascii:1:64 --field 3:bytes:1:273 \
   --time strict --ledger-tag 3 --issuer 0               # prints the policy_id
 arbor policy show bank.policy [--json]
 
-arbor sign --key hsm.key --entries day1.entries --timestamp 1796461200 \
+arbor sign --key hsm.key --policy bank.policy --entries day1.entries --timestamp 1796461200 \
   --field "1=Payroll deposit" --postings-tag 3 --posting 0:debit:500000 --posting 1001:credit:500000
 
 arbor prove --log http://localhost:2025/ --log-key "$LOG_VKEY" \
@@ -56,23 +56,34 @@ Options for each command:
   KMS exports it), or a file holding any of these.
 - `--field TAG:ascii|bytes:MIN:MAX[:optional]` declares a schema field.
   Fields not listed are rejected unless you pass `--allow-unknown-fields`.
-- `--time strict|non-decreasing` requires timestamps inside the batch window
-  and in order.
+- `--origin` names the log the policy governs: a tile log's checkpoint
+  origin (the name in its `--log-key`), or `trillian/<log id>` for a Trillian
+  tree. Every signed entry and manifest carries it, so nothing signed for one
+  log is accepted by another. `arbor prove` and the service refuse a policy
+  for another log, and `arbor audit` fails with `origin_mismatch`.
+- `--time strict|non-decreasing|none` requires timestamps inside the batch
+  window and in order. The default is `strict` when the policy has a signer
+  or ledger rule.
 - `--ledger-tag TAG --issuer ACCOUNT...` requires every entry's postings to
   balance. No account other than the issuers may go negative.
-- `sign` signs the canonical `arbor/e1` envelope. P-256 signatures are
+- `sign --policy bank.policy` signs the canonical `arbor/e2` envelope for the
+  policy's log, with the key's next sequence number: one more than the
+  largest it finds in the operator state (`--state`, default
+  `arbor-operator-state.json`) and in the batch file, so it never reuses a
+  number. The log accepts a signed entry only with a number above the
+  signer's last (manifests too), so a replayed entry is refused. P-256 signatures are
   normalized to low s.
 - `--manifest-entries-max N` lets an allowed signer vouch for up to N
-  entries with one signed `arbor/m2` manifest instead of one signature each
+  entries with one signed `arbor/m3` manifest instead of one signature each
   (an HSM signing a whole run of payments). Entries outside a manifest still
   need their own signature.
 
 Signing a batch with one manifest:
 
 ```sh
-arbor sign --key hsm.key --entries day1.entries --pending --field "1=Payroll deposit" ...
-arbor sign --key hsm.key --entries day1.entries --pending --field "1=Payroll deposit" ...
-arbor sign --key hsm.key --entries day1.entries --manifest --policy bank.policy \
+arbor sign --key hsm.key --policy bank.policy --entries day1.entries --pending --field "1=Payroll deposit" ...
+arbor sign --key hsm.key --policy bank.policy --entries day1.entries --pending --field "1=Payroll deposit" ...
+arbor sign --key hsm.key --policy bank.policy --entries day1.entries --manifest \
   --state arbor-operator-state.json        # reports the manifest's sequence number
 ```
 

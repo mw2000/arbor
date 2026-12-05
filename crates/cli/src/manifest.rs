@@ -1,7 +1,7 @@
 //! `arbor sign --manifest`: one signature that vouches for a run of entries.
 //!
 //! A signer that writes many entries (an HSM behind a payments system, an
-//! audit gateway) signs one `arbor/m2` manifest per run instead of one
+//! audit gateway) signs one `arbor/m3` manifest per run instead of one
 //! signature per entry. Entries are first added with `arbor sign --pending`:
 //! the signer's ID and an all-zero signature. `--manifest` then covers every
 //! pending entry of that key at the end of the batch file. It draws the
@@ -9,11 +9,11 @@
 //! prove` reuses), chains the covered leaf commitments, signs, and inserts
 //! the manifest leaf before them.
 //!
-//! The sequence number is the signer's last one plus 1. The last one is the
-//! larger of the operator state's (which `arbor prove` saves after every
-//! batch) and any earlier manifest by this key in the same batch file, so a
-//! batch may hold several manifests and a manifest may follow any number of
-//! proven batches.
+//! The sequence number is the signer's last one plus 1, shared with its
+//! signed entries. The last one is the larger of the operator state's (which
+//! `arbor prove` saves after every batch) and any earlier manifest or signed
+//! entry by this key in the same batch file, so a batch may hold several and
+//! a manifest may follow any number of proven batches. See [`last_seq`].
 
 use std::path::Path;
 
@@ -92,9 +92,15 @@ pub fn sign(
             .leaf()
         })
         .collect();
-    let manifest = build_manifest(&policy_id, &signer_id, seq, time, &commitments, |message| {
-        signer.sign_bytes(message)
-    });
+    let manifest = build_manifest(
+        &policy.origin_id(),
+        &policy_id,
+        &signer_id,
+        seq,
+        time,
+        &commitments,
+        |message| signer.sign_bytes(message),
+    );
     leaves.insert(start, manifest);
     nonces.insert(start, prove::fresh_salt()?);
     assert_eq!(leaves.len(), nonces.len());
@@ -141,9 +147,11 @@ pub fn pending_start(leaves: &[Vec<u8>], signer_id: &[u8; 32]) -> usize {
     start
 }
 
-/// The signer's last manifest sequence number: in the operator state, or in
-/// an earlier manifest of this batch file, whichever is later. 0 if none.
-fn last_seq(
+/// The signer's last sequence number: in the operator state, or on an
+/// earlier manifest or signed entry of this batch file, whichever is later.
+/// 0 if none. The next signed message must carry exactly this plus 1, and
+/// deriving it here is what keeps `arbor sign` from reusing a number.
+pub fn last_seq(
     earlier: &[Vec<u8>],
     signer_id: &[u8; 32],
     state_path: Option<&Path>,
@@ -159,9 +167,14 @@ fn last_seq(
     };
     let from_batch = earlier
         .iter()
-        .filter_map(|leaf| Manifest::parse(leaf).ok())
-        .filter(|manifest| manifest.signer == *signer_id)
-        .map(|manifest| manifest.seq)
+        .filter_map(|leaf| match Manifest::parse(leaf) {
+            Ok(manifest) => (manifest.signer == *signer_id).then_some(manifest.seq),
+            // Covered entries carry 0, so pending ones never count.
+            Err(_) => Entry::parse(leaf)
+                .ok()
+                .filter(|entry| entry.signer == *signer_id)
+                .map(|entry| entry.seq),
+        })
         .max()
         .unwrap_or(0);
     Ok(from_state.max(from_batch))
@@ -169,7 +182,7 @@ fn last_seq(
 
 #[cfg(test)]
 mod tests {
-    use arbor_policy::{check_batch, EntryBuilder, ManifestRule, SignerRule, Window};
+    use arbor_policy::{check_batch, EntryBuilder, ManifestRule, OriginId, SignerRule, Window};
 
     use super::*;
     use crate::keys::Scheme;
@@ -183,7 +196,7 @@ mod tests {
         let policy = Policy {
             signer: Some(SignerRule::new(vec![signer.public_key()])),
             manifest: manifest.then_some(ManifestRule { entries_max: 2 }),
-            ..Policy::default()
+            ..Policy::new("example.com/cli")
         };
         let path = dir.join(if manifest { "m.policy" } else { "plain.policy" });
         std::fs::write(&path, policy.encode()).unwrap();
@@ -219,9 +232,10 @@ mod tests {
         let batch = dir.path().join("b.entries");
 
         // A signed entry, then two pending ones: only the trailing run is covered.
-        add(&batch, &signer.sign(&EntryBuilder::new(10)));
-        add(&batch, &signer.pending(&EntryBuilder::new(11)));
-        add(&batch, &signer.pending(&EntryBuilder::new(12)));
+        let origin = OriginId::of("example.com/cli");
+        add(&batch, &signer.sign(&EntryBuilder::new(origin, 1, 10)));
+        add(&batch, &signer.pending(&EntryBuilder::new(origin, 0, 11)));
+        add(&batch, &signer.pending(&EntryBuilder::new(origin, 0, 12)));
         let error = sign(&other, &batch, &policy, None, 20).err().unwrap();
         assert!(error.contains("no pending entries"), "{error}");
         let error = sign(&signer, &batch, &policy, None, 11).err().unwrap();
@@ -230,20 +244,21 @@ mod tests {
         let error = sign(&signer, &batch, &plain, None, 20).err().unwrap();
         assert!(error.contains("no manifest rule"), "{error}");
 
+        // The signed entry used number 1, so the manifest takes 2.
         let first = sign(&signer, &batch, &policy, None, 20).unwrap();
-        assert_eq!((first.seq, first.count, first.index), (1, 2, 1));
+        assert_eq!((first.seq, first.count, first.index), (2, 2, 1));
         let leaves = committed(&batch);
         assert_eq!(leaves.len(), 4);
         assert!(Manifest::is_manifest(&leaves[1].entry));
 
         // A second run in the same batch continues the sequence.
-        add(&batch, &signer.pending(&EntryBuilder::new(21)));
+        add(&batch, &signer.pending(&EntryBuilder::new(origin, 0, 21)));
         let error = sign(&signer, &batch, &policy, None, 21).err();
         assert!(error.is_none(), "{error:?}");
         let leaves = committed(&batch);
         assert_eq!(leaves.len(), 6);
         let second = Manifest::parse(&leaves[4].entry).unwrap();
-        assert_eq!((second.seq, second.count), (2, 1));
+        assert_eq!((second.seq, second.count), (3, 1));
 
         // The policy engine (what the guest runs) accepts the batch, and the
         // state records the signer's last sequence number.
@@ -257,7 +272,7 @@ mod tests {
             &leaves,
         )
         .unwrap();
-        assert_eq!(state.seq(&signer.public_key().id()), 2);
+        assert_eq!(state.seq(&signer.public_key().id()), 3);
 
         // A covered entry changed after signing breaks the manifest.
         let mut forged = leaves.clone();

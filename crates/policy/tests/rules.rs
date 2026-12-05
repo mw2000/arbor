@@ -4,8 +4,8 @@
 
 use arbor_policy::rules::ledger::{encode_postings, Posting, Side};
 use arbor_policy::{
-    check_batch, EntryBuilder, FieldKind, FieldRule, LedgerRule, Policy, Rejection, SchemaRule,
-    SignerKey, SignerRule, State, TimeRule, Violation, Window,
+    check_batch, EntryBuilder, FieldKind, FieldRule, LedgerRule, OriginId, Policy, Rejection,
+    SchemaRule, SignerKey, SignerRule, State, TimeRule, Violation, Window,
 };
 use ed25519_dalek::{Signer, SigningKey};
 
@@ -13,6 +13,11 @@ const TAG_MEMO: u16 = 1;
 const TAG_POSTINGS: u16 = 2;
 const TAG_REF: u16 = 5;
 const ISSUER: u64 = 0;
+const ORIGIN: &str = "example.com/rules";
+
+fn origin() -> OriginId {
+    OriginId::of(ORIGIN)
+}
 
 fn key(seed: u8) -> SigningKey {
     SigningKey::from_bytes(&[seed; 32])
@@ -77,7 +82,7 @@ fn credit(account: u64, amount: u64) -> Posting {
 }
 
 fn tx(timestamp: u64, postings: &[Posting]) -> EntryBuilder {
-    EntryBuilder::new(timestamp)
+    EntryBuilder::new(origin(), 1, timestamp)
         .field(TAG_MEMO, b"tx".to_vec())
         .field(TAG_POSTINGS, encode_postings(postings))
 }
@@ -97,7 +102,7 @@ fn run(
 }
 
 fn only(rule: impl FnOnce(&mut Policy)) -> Policy {
-    let mut policy = Policy::default();
+    let mut policy = Policy::new(ORIGIN);
     rule(&mut policy);
     policy
 }
@@ -109,8 +114,14 @@ fn signer_accepts_allowlisted_signatures() {
     let (alice, bob) = (key(1), key(2));
     let policy = only(|p| p.signer = Some(allowlist(&[&alice, &bob])));
     let entries = vec![
-        sign(&alice, &EntryBuilder::new(1).field(TAG_MEMO, b"a".to_vec())),
-        sign(&bob, &EntryBuilder::new(2).field(TAG_MEMO, b"b".to_vec())),
+        sign(
+            &alice,
+            &EntryBuilder::new(origin(), 1, 1).field(TAG_MEMO, b"a".to_vec()),
+        ),
+        sign(
+            &bob,
+            &EntryBuilder::new(origin(), 1, 2).field(TAG_MEMO, b"b".to_vec()),
+        ),
     ];
     assert!(run(&policy, State::default(), Window::ANY, &entries).is_ok());
 }
@@ -121,7 +132,7 @@ fn signer_rejects_forgeries() {
     // or trusting the signer field without checking it signed.
     let (alice, bob, mallory) = (key(1), key(2), key(3));
     let policy = only(|p| p.signer = Some(allowlist(&[&alice, &bob])));
-    let builder = EntryBuilder::new(5).field(TAG_MEMO, b"pay mallory".to_vec());
+    let builder = EntryBuilder::new(origin(), 1, 5).field(TAG_MEMO, b"pay mallory".to_vec());
     let good = sign(&alice, &builder);
     let signature_start = good.len() - 64;
 
@@ -130,7 +141,9 @@ fn signer_rejects_forgeries() {
     let mut flipped_body = good.clone();
     flipped_body[signature_start - 1] ^= 1;
     let mut flipped_timestamp = good.clone();
-    flipped_timestamp[8] ^= 1;
+    flipped_timestamp[8 + 32 + 8] ^= 1;
+    let mut flipped_seq = good.clone();
+    flipped_seq[8 + 32] ^= 3;
     // Alice's signature presented as Bob's: the signer field is signed too.
     let mut swapped_signer = builder.message(&public(&bob));
     swapped_signer.extend_from_slice(&good[signature_start..]);
@@ -139,6 +152,7 @@ fn signer_rejects_forgeries() {
         flipped_signature,
         flipped_body,
         flipped_timestamp,
+        flipped_seq,
         swapped_signer,
     ] {
         assert_eq!(
@@ -161,7 +175,10 @@ fn signer_rejects_malleated_signature() {
     // encoding of the same signature.
     let alice = key(1);
     let policy = only(|p| p.signer = Some(allowlist(&[&alice])));
-    let mut entry = sign(&alice, &EntryBuilder::new(1).field(TAG_MEMO, b"m".to_vec()));
+    let mut entry = sign(
+        &alice,
+        &EntryBuilder::new(origin(), 1, 1).field(TAG_MEMO, b"m".to_vec()),
+    );
     let s_start = entry.len() - 32;
     // L = 2^252 + 27742317777372353535851937790883648493, little-endian.
     const L: [u8; 32] = [
@@ -189,7 +206,7 @@ fn signer_rejects_weak_key_universal_forgery() {
     let mut identity = [0u8; 32];
     identity[0] = 1;
     let policy = only(|p| p.signer = Some(SignerRule::new(vec![SignerKey::Ed25519(identity)])));
-    let builder = EntryBuilder::new(1).field(TAG_MEMO, b"anything".to_vec());
+    let builder = EntryBuilder::new(origin(), 1, 1).field(TAG_MEMO, b"anything".to_vec());
     let forged = builder.build(&identity, |_| {
         let mut signature = [0u8; 64];
         signature[0] = 1; // R = identity, s = 0
@@ -250,7 +267,9 @@ fn p256_signer_accepts_kms_style_signatures_in_mixed_allowlist() {
     });
     let entries: Vec<Vec<u8>> = (0..8u64)
         .map(|t| {
-            let builder = EntryBuilder::new(t).field(TAG_MEMO, format!("e{t}").into_bytes());
+            // Each key counts its own messages: 1, 2, 3, 4.
+            let builder = EntryBuilder::new(origin(), t / 2 + 1, t)
+                .field(TAG_MEMO, format!("e{t}").into_bytes());
             if t % 2 == 0 {
                 p256_sign(&hsm, &builder)
             } else {
@@ -272,7 +291,7 @@ fn p256_signer_rejects_forgeries_and_high_s() {
             p256_public(&other),
         ]))
     });
-    let builder = EntryBuilder::new(3).field(TAG_MEMO, b"wire $1M".to_vec());
+    let builder = EntryBuilder::new(origin(), 1, 3).field(TAG_MEMO, b"wire $1M".to_vec());
     let good = p256_sign(&hsm, &builder);
     let signature_start = good.len() - 64;
     assert!(run(
@@ -320,7 +339,7 @@ fn p256_key_id_is_not_a_key() {
     let hsm = p256_key(1);
     let policy = only(|p| p.signer = Some(SignerRule::new(vec![p256_public(&hsm)])));
     let attacker = key(4);
-    let builder = EntryBuilder::new(1).field(TAG_MEMO, b"x".to_vec());
+    let builder = EntryBuilder::new(origin(), 1, 1).field(TAG_MEMO, b"x".to_vec());
     let forged = builder.build(&p256_public(&hsm).id(), |message| {
         attacker.sign(message).to_bytes()
     });
@@ -338,7 +357,7 @@ fn p256_off_curve_key_is_reported() {
     bad[63] = 1;
     let bad = SignerKey::P256(bad);
     let policy = only(|p| p.signer = Some(SignerRule::new(vec![bad])));
-    let entry = EntryBuilder::new(1).build(&bad.id(), |_| [1; 64]);
+    let entry = EntryBuilder::new(origin(), 1, 1).build(&bad.id(), |_| [1; 64]);
     assert_eq!(
         run(&policy, State::default(), Window::ANY, &[entry]).unwrap_err(),
         Violation::SignerKeyInvalid
@@ -348,7 +367,7 @@ fn p256_off_curve_key_is_reported() {
 // ---------------------------------------------------------------- schema
 
 fn memo(value: &[u8]) -> Vec<u8> {
-    EntryBuilder::new(0)
+    EntryBuilder::new(origin(), 1, 0)
         .field(TAG_MEMO, value.to_vec())
         .build(&[0; 32], |_| [0; 64])
 }
@@ -382,7 +401,7 @@ fn schema_entry_size_bound_is_inclusive() {
     let mut rule = schema();
     rule.allow_unknown = true;
     let at_limit = |extra: usize| {
-        EntryBuilder::new(0)
+        EntryBuilder::new(origin(), 1, 0)
             .field(TAG_MEMO, b"ok".to_vec())
             .field(99, vec![0u8; extra])
             .build(&[0; 32], |_| [0; 64])
@@ -423,7 +442,7 @@ fn schema_required_and_unknown_fields() {
     // and an optional field treated as required.
     let policy = only(|p| p.schema = Some(schema()));
     let entry = |fields: &[(u16, &[u8])]| {
-        let mut builder = EntryBuilder::new(0);
+        let mut builder = EntryBuilder::new(origin(), 1, 0);
         for (tag, value) in fields {
             builder = builder.field(*tag, value.to_vec());
         }
@@ -458,7 +477,7 @@ fn schema_required_and_unknown_fields() {
 // ---------------------------------------------------------------- time
 
 fn at(timestamp: u64) -> Vec<u8> {
-    EntryBuilder::new(timestamp).build(&[0; 32], |_| [0; 64])
+    EntryBuilder::new(origin(), 1, timestamp).build(&[0; 32], |_| [0; 64])
 }
 
 #[test]
@@ -666,7 +685,7 @@ fn ledger_applies_transactions_atomically_and_batches_in_order() {
 #[test]
 fn ledger_rejects_malformed_postings() {
     let raw = |value: Vec<u8>| {
-        EntryBuilder::new(0)
+        EntryBuilder::new(origin(), 1, 0)
             .field(TAG_POSTINGS, value)
             .build(&[0; 32], |_| [0; 64])
     };
@@ -704,7 +723,7 @@ fn ledger_rejects_malformed_postings() {
         );
     }
     // A missing postings field.
-    let missing = EntryBuilder::new(0).build(&[0; 32], |_| [0; 64]);
+    let missing = EntryBuilder::new(origin(), 1, 0).build(&[0; 32], |_| [0; 64]);
     assert_eq!(
         run(&ledger_policy(), State::default(), Window::ANY, &[missing]).unwrap_err(),
         Violation::PostingsMalformed
@@ -721,7 +740,7 @@ fn full_policy_batch_and_statement_chain() {
         schema: Some(schema()),
         time: Some(TimeRule { strict: true }),
         ledger: Some(ledger()),
-        ..Policy::default()
+        ..Policy::new(ORIGIN)
     };
     let policy_bytes = policy.encode();
     let window = Window {
@@ -747,7 +766,14 @@ fn full_policy_batch_and_statement_chain() {
     assert_eq!(one.entry_count, 2);
     assert_eq!(one.window, window);
 
-    let batch_two = vec![sign(&teller, &tx(1_500, &[debit(2, 200), credit(3, 200)]))];
+    // The teller's second signed message: sequence number 2, carried in the state.
+    let second = EntryBuilder::new(origin(), 2, 1_500)
+        .field(TAG_MEMO, b"tx".to_vec())
+        .field(
+            TAG_POSTINGS,
+            encode_postings(&[debit(2, 200), credit(3, 200)]),
+        );
+    let batch_two = vec![sign(&teller, &second)];
     let (two, state) =
         check_batch(&policy_bytes, state, &[7; 32], &[8; 32], window, &batch_two).unwrap();
     // The verifier's chain check: each batch starts where the last one ended.
@@ -997,7 +1023,7 @@ fn secp256k1_signer_rejects_forgeries_and_high_s() {
     let (wallet, other) = (k1_key(1), k1_key(2));
     let policy =
         only(|p| p.signer = Some(SignerRule::new(vec![k1_public(&wallet), k1_public(&other)])));
-    let builder = EntryBuilder::new(3).field(TAG_MEMO, b"pay 5 BTC".to_vec());
+    let builder = EntryBuilder::new(origin(), 1, 3).field(TAG_MEMO, b"pay 5 BTC".to_vec());
     let good = k1_sign(&wallet, &builder);
     let at = good.len() - 64;
     assert!(run(
@@ -1048,7 +1074,7 @@ fn secp256k1_rejects_off_curve_keys() {
     xy[63] ^= 1;
     let bad = SignerKey::Secp256k1(xy);
     let policy = only(|p| p.signer = Some(SignerRule::new(vec![bad])));
-    let entry = EntryBuilder::new(1)
+    let entry = EntryBuilder::new(origin(), 1, 1)
         .field(TAG_MEMO, b"x".to_vec())
         .build(&bad.id(), |_| [1; 64]);
     assert_eq!(

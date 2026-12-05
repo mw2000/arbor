@@ -1,21 +1,29 @@
-//! The sparse Merkle tree that commits to every account in a policy state
-//! (state v3).
+//! The sparse Merkle tree that commits to every account and every signer
+//! record in a policy state (state v4).
 //!
 //! ```text
-//! key   = keyed64(KEY_KEY,  account LE || 0^56)              256-bit path, MSB first
-//! leaf  = keyed64(LEAF_KEY, account LE || balance LE || flags || 0^47)
+//! account key  = keyed64(KEY_KEY,         account LE || 0^56)      256-bit path, MSB first
+//! account leaf = keyed64(LEAF_KEY,        account LE || balance LE || flags || 0^47)
+//! signer key   = keyed64(SIGNER_KEY_KEY,  signer || 0^32)
+//! signer leaf  = keyed64(SIGNER_LEAF_KEY, signer || seq LE || approval_seq LE
+//!                                         || period LE || spent LE)
 //! node  = keyed64(NODE_KEY, left || right)
 //! empty = 0^32
 //! keyed64(k, m) = BLAKE3 keyed_hash(k, m) for a 64-byte m: one compression
 //! KEY_KEY, LEAF_KEY, NODE_KEY = BLAKE3("arbor/state-key/v3"), BLAKE3("arbor/state-leaf/v3"),
 //!                               BLAKE3("arbor/state-node/v3")
+//! SIGNER_KEY_KEY, SIGNER_LEAF_KEY = BLAKE3("arbor/state-signer-key/v4"),
+//!                                   BLAKE3("arbor/state-signer-leaf/v4")
 //! ```
 //!
-//! A subtree that holds one account is that account's leaf hash, wherever it
-//! sits; a subtree with none is `empty`; any other subtree is a node. The
-//! shape depends only on the set of keys, so each state has one root. Hashed
-//! keys put each account about log2(n) + 1 levels deep whatever account IDs
-//! the operator picks, so an opening costs about that many hashes.
+//! A subtree that holds one leaf is that leaf's hash, wherever it sits; a
+//! subtree with none is `empty`; any other subtree is a node. The shape
+//! depends only on the set of keys, so each state has one root. Hashed keys
+//! put each leaf about log2(n) + 1 levels deep whatever account IDs or
+//! signer keys the operator picks, so an opening costs about that many
+//! hashes. Signer records live in the tree, not in the meta, so a batch
+//! hashes only the signers it touches (state v3 hashed every signer's record
+//! into both commitments on every batch: 10.6M cycles at 1,024 signers).
 //!
 //! Why BLAKE3: inside the Jolt guest one BLAKE3 keyed64 call is 675 cycles,
 //! against 2,105 for one SHA-256 compression and 3,058 for Keccak-f
@@ -27,7 +35,9 @@
 //! different keys make the three domains independent functions, so a leaf
 //! cannot collide with a node or a key without a BLAKE3 collision across
 //! keys, which is as hard as one under a single key (the key is the
-//! compression's chaining value, like an IV). Every input has a fixed
+//! compression's chaining value, like an IV). Accounts and signers use
+//! separate key and leaf domains, so neither kind can stand for the other.
+//! Every input has a fixed
 //! length and an injective layout, so equal hashes of different trees imply
 //! a collision in one call. `empty` = 0^32 would need a BLAKE3 preimage of
 //! zero. 128-bit collision security, the same as SHA-256's.
@@ -35,6 +45,7 @@
 use alloc::vec::Vec;
 
 use crate::hash::{keyed64, keyed64_digests, keyed64_pair, Digest, Hash};
+use crate::state::{Spend, ACCOUNT_FLAGS_ALL};
 
 /// BLAKE3("arbor/state-key/v3"): the key that derives account keys.
 pub const KEY_KEY: Hash = [
@@ -50,6 +61,16 @@ pub const LEAF_KEY: Hash = [
 pub const NODE_KEY: Hash = [
     0xd1, 0xad, 0xfb, 0x66, 0xfa, 0xfd, 0x4c, 0x40, 0x87, 0x05, 0x67, 0x82, 0xef, 0xc1, 0xf6, 0xd5,
     0x0a, 0xfb, 0xa4, 0x23, 0x8f, 0x78, 0x55, 0x8e, 0x42, 0x50, 0x65, 0x3e, 0x5a, 0xcc, 0xc8, 0x18,
+];
+/// BLAKE3("arbor/state-signer-key/v4"): the key that derives signer keys.
+pub const SIGNER_KEY_KEY: Hash = [
+    0x6a, 0x03, 0xf3, 0x12, 0xed, 0x09, 0xe2, 0xc7, 0x94, 0x68, 0x1a, 0x59, 0x15, 0xfc, 0xb8, 0x67,
+    0xeb, 0x6a, 0x24, 0xd2, 0x02, 0x41, 0xb1, 0xfe, 0xc3, 0x4a, 0x08, 0x4c, 0xb5, 0xd1, 0x83, 0x7d,
+];
+/// BLAKE3("arbor/state-signer-leaf/v4"): the key for signer leaf hashes.
+pub const SIGNER_LEAF_KEY: Hash = [
+    0x89, 0x4d, 0x4b, 0x90, 0x07, 0xb6, 0x18, 0x95, 0x23, 0xa6, 0x4f, 0x86, 0x12, 0x7f, 0x82, 0x6a,
+    0xa4, 0xc4, 0x4f, 0xfa, 0xce, 0x5b, 0x38, 0xf0, 0x7d, 0xfa, 0xd3, 0xdf, 0x7c, 0x95, 0x22, 0x94,
 ];
 /// The root of a tree with no accounts.
 pub const ACCOUNTS_ROOT_EMPTY: Hash = [0; 32];
@@ -69,12 +90,107 @@ impl AccountLeaf {
     }
 
     pub fn hash(&self) -> Hash {
-        assert!(self.balance != 0 || self.flags != 0);
+        assert!(self.present());
         let mut block = [0u8; 64];
         block[..8].copy_from_slice(&self.account.to_le_bytes());
         block[8..16].copy_from_slice(&self.balance.to_le_bytes());
         block[16] = self.flags;
         keyed64(&LEAF_KEY, &block)
+    }
+
+    /// Whether the account is in the tree: it has a balance or a flag.
+    pub fn present(&self) -> bool {
+        self.balance != 0 || self.flags != 0
+    }
+}
+
+/// One signer's record: its last sequence number and its spending. A signer
+/// with neither is absent.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SignerLeaf {
+    pub signer: [u8; 32],
+    /// The last sequence number it used, on a manifest or a signed entry.
+    pub seq: u64,
+    pub spend: Spend,
+}
+
+impl SignerLeaf {
+    /// The absent record of `signer`.
+    pub fn absent(signer: [u8; 32]) -> SignerLeaf {
+        SignerLeaf {
+            signer,
+            seq: 0,
+            spend: Spend::default(),
+        }
+    }
+
+    pub fn key(&self) -> Hash {
+        signer_key_of(&self.signer)
+    }
+
+    pub fn hash(&self) -> Hash {
+        assert!(self.present() && self.canonical());
+        let mut block = [0u8; 64];
+        block[..32].copy_from_slice(&self.signer);
+        block[32..40].copy_from_slice(&self.seq.to_le_bytes());
+        // Bytes 40..48: approval_seq, reserved as 0 until approval manifests ship.
+        block[48..56].copy_from_slice(&self.spend.period.to_le_bytes());
+        block[56..64].copy_from_slice(&self.spend.spent.to_le_bytes());
+        keyed64(&SIGNER_LEAF_KEY, &block)
+    }
+
+    pub fn present(&self) -> bool {
+        self.seq != 0 || self.spend.spent != 0
+    }
+
+    /// No spending means no period, so each record has one encoding.
+    pub fn canonical(&self) -> bool {
+        self.spend.spent != 0 || self.spend.period == 0
+    }
+}
+
+pub fn signer_key_of(signer: &[u8; 32]) -> Hash {
+    let mut block = [0u8; 64];
+    block[..32].copy_from_slice(signer);
+    keyed64(&SIGNER_KEY_KEY, &block)
+}
+
+/// A leaf of the state tree.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TreeLeaf {
+    Account(AccountLeaf),
+    Signer(SignerLeaf),
+}
+
+impl TreeLeaf {
+    pub fn key(&self) -> Hash {
+        match self {
+            TreeLeaf::Account(leaf) => leaf.key(),
+            TreeLeaf::Signer(leaf) => leaf.key(),
+        }
+    }
+
+    pub fn hash(&self) -> Hash {
+        match self {
+            TreeLeaf::Account(leaf) => leaf.hash(),
+            TreeLeaf::Signer(leaf) => leaf.hash(),
+        }
+    }
+
+    pub fn present(&self) -> bool {
+        match self {
+            TreeLeaf::Account(leaf) => leaf.present(),
+            TreeLeaf::Signer(leaf) => leaf.present(),
+        }
+    }
+
+    /// Whether the record has its one encoding: known flags only, and no
+    /// period without spending.
+    pub fn canonical(&self) -> bool {
+        match self {
+            TreeLeaf::Account(leaf) => leaf.flags & !ACCOUNT_FLAGS_ALL == 0,
+            TreeLeaf::Signer(leaf) => leaf.canonical(),
+        }
     }
 }
 
@@ -208,7 +324,7 @@ pub fn subtree(keyed: &[(Hash, Hash)], depth: u32) -> Subtree {
 }
 
 /// The root over `leaves`, in any order.
-pub fn root(leaves: &[AccountLeaf]) -> Hash {
+pub fn root(leaves: &[TreeLeaf]) -> Hash {
     let mut keyed: Vec<(Hash, Hash)> = leaves.iter().map(|l| (l.key(), l.hash())).collect();
     keyed.sort_unstable_by_key(|k| k.0);
     subtree(&keyed, 0).hash()
@@ -224,6 +340,11 @@ mod tests {
             balance,
             flags: 0,
         }
+    }
+
+    fn root(leaves: &[AccountLeaf]) -> Hash {
+        let leaves: Vec<TreeLeaf> = leaves.iter().copied().map(TreeLeaf::Account).collect();
+        super::root(&leaves)
     }
 
     /// The definition by brute force, independent of the task stack: hash
@@ -310,6 +431,8 @@ mod tests {
             (KEY_KEY, "arbor/state-key/v3"),
             (LEAF_KEY, "arbor/state-leaf/v3"),
             (NODE_KEY, "arbor/state-node/v3"),
+            (SIGNER_KEY_KEY, "arbor/state-signer-key/v4"),
+            (SIGNER_LEAF_KEY, "arbor/state-signer-leaf/v4"),
         ] {
             assert_eq!(
                 &key,

@@ -11,6 +11,8 @@ disclosure = ["dep:arbor-disclosure", "dep:jolt"]
 
 [dependencies]
 arbor-core = { path = "../core" }
+# Decodes the policy bytes a proof carries, for the log origin it names.
+arbor-policy = { path = "../policy" }
 arbor-disclosure = { path = "../disclosure", optional = true }
 # The disclosure guest builds on a host only with these Jolt features.
 jolt = { workspace = true, features = ["host", "zk"], optional = true }

@@ -6,6 +6,7 @@
 //! Merkle multiproof in the guest). Both must reach the same verdicts and the
 //! same commitment.
 
+use crate::accounts_tree::SignerLeaf;
 use crate::state::{Salt, State, StateCommitment};
 
 /// The state does not hold what a rule needs. Not a policy violation: it
@@ -15,12 +16,14 @@ use crate::state::{Salt, State, StateCommitment};
 pub enum StateError {
     /// The account is not opened in a partial state. Never read as zero.
     NotOpened { account: u64 },
+    /// The signer's record is not opened in a partial state. Never read as absent.
+    SignerNotOpened { signer: [u8; 32] },
 }
 
 /// The policy state as the rules see it.
 pub trait PolicyState {
-    /// Everything but accounts: last timestamp, signer records, and the open
-    /// manifest. The accounts of the returned `State` are unused.
+    /// Everything but the tree: last timestamp, the open manifest, and the
+    /// pending policy. Its accounts and signer records are unused.
     fn meta(&self) -> &State;
     fn meta_mut(&mut self) -> &mut State;
 
@@ -46,6 +49,17 @@ pub trait PolicyState {
 
     /// Onboarded accounts in the whole state, opened or not.
     fn counterparty_count(&self) -> usize;
+
+    /// The signer's record, absent when it has none. A partial state fails
+    /// for a signer it does not open.
+    fn signer(&self, signer: &[u8; 32]) -> Result<SignerLeaf, StateError>;
+
+    /// Replaces a signer's record; an absent one removes it. Callers check
+    /// `STATE_SIGNERS_MAX` against [`PolicyState::signer_count`] first.
+    fn set_signer(&mut self, leaf: SignerLeaf) -> Result<(), StateError>;
+
+    /// Signers with a record in the whole state, opened or not.
+    fn signer_count(&self) -> usize;
 
     /// The salted commitment the public statement carries.
     fn commit(&self, salt: &Salt) -> StateCommitment;
@@ -86,6 +100,19 @@ impl PolicyState for State {
 
     fn counterparty_count(&self) -> usize {
         State::counterparty_count(self)
+    }
+
+    fn signer(&self, signer: &[u8; 32]) -> Result<SignerLeaf, StateError> {
+        Ok(State::signer(self, signer))
+    }
+
+    fn set_signer(&mut self, leaf: SignerLeaf) -> Result<(), StateError> {
+        State::set_signer(self, leaf).expect("caller checked STATE_SIGNERS_MAX");
+        Ok(())
+    }
+
+    fn signer_count(&self) -> usize {
+        State::signer_count(self)
     }
 
     fn commit(&self, salt: &Salt) -> StateCommitment {

@@ -39,6 +39,9 @@ pub struct AuditReport {
     pub verdict: &'static str,
     pub verifier_key_id: String,
     pub policy_id: Option<String>,
+    /// The log origin the policy governs; every anchor, the live log, and
+    /// the witnesses' checkpoints must be that log.
+    pub origin: Option<String>,
     pub trusted_start: StartReport,
     pub batches: Vec<BatchReport>,
     /// Leaves appended across the chain: entries plus manifest leaves.
@@ -195,6 +198,7 @@ pub fn audit_chain(
         verdict: "fail",
         verifier_key_id: hex(&checker.key_id()),
         policy_id: config.expect.policy_id.map(|id| hex(&id)),
+        origin: None,
         trusted_start: StartReport {
             size: config.start.head.size,
             root: hex(&config.start.head.root),
@@ -246,6 +250,19 @@ pub fn audit_chain(
         if let Some(policy) = file.statement.policy {
             expect.policy_id.get_or_insert(policy.policy_id);
             report.policy_id = Some(hex(&policy.policy_id));
+            // The guest refuses a transition to another origin, so every
+            // batch of the chain names the same one.
+            let origin = file.policy().ok().flatten().map(|p| p.origin);
+            assert!(origin.is_some(), "check_statement checked the bytes");
+            if report.origin.is_some() && report.origin != origin {
+                let error = CheckError::OriginMismatch(format!(
+                    "the chain's policy governs {:?}, this batch's {origin:?}",
+                    report.origin
+                ));
+                fail(&mut report, Some(path), error);
+                return report;
+            }
+            report.origin = origin;
         }
         assert_eq!(head_new.root, file.statement.root_new);
         head = head_new;
@@ -315,6 +332,9 @@ fn check_batch(
         )?),
         None => None,
     };
+    // The policy governs the anchored log, so its signed entries are that
+    // log's; the head's other evidence is checked against the same origin.
+    file.check_origin().map_err(CheckError::OriginMismatch)?;
     check_zk(&file, checker)?;
     let statement = &file.statement;
     tracing::info!(

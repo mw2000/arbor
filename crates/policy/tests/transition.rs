@@ -6,8 +6,8 @@ use arbor_policy::rules::ledger::{encode_postings, Posting, Side};
 use arbor_policy::transition::{build_transition, AdminSignature};
 use arbor_policy::{
     build_manifest, check_batch, Checker, EntryBuilder, GovernanceRule, LedgerRule, LimitRule,
-    ManifestRule, PendingPolicy, Policy, Rejection, SignerKey, SignerRule, State, Statement,
-    TimeRule, Violation, Window,
+    ManifestRule, OriginId, PendingPolicy, Policy, Rejection, SignerKey, SignerRule, State,
+    Statement, TimeRule, Violation, Window,
 };
 use ed25519_dalek::{Signer, SigningKey};
 
@@ -19,6 +19,7 @@ const WINDOW: Window = Window {
     not_after: 1_000_000,
 };
 const NONCE: [u8; 32] = [6; 32];
+const ORIGIN: &str = "example.com/transitions";
 
 /// Entry signers 1 and 2; governance admins 10, 11, 12.
 fn key(seed: u8) -> SigningKey {
@@ -57,7 +58,7 @@ fn policy(signers: &[u8], period_max: u64, delay: u64) -> Policy {
             quorum: 2,
             delay,
         }),
-        ..Policy::default()
+        ..Policy::new(ORIGIN)
     }
 }
 
@@ -66,7 +67,12 @@ fn base() -> Policy {
     policy(&[1, 2], 1_000, DELAY)
 }
 
+/// `signer`'s first signed message.
 fn tx(signer: u8, t: u64, amount: u64) -> Vec<u8> {
+    tx_seq(signer, 1, t, amount)
+}
+
+fn tx_seq(signer: u8, seq: u64, t: u64, amount: u64) -> Vec<u8> {
     let postings = encode_postings(&[
         Posting {
             account: ISSUER,
@@ -80,7 +86,7 @@ fn tx(signer: u8, t: u64, amount: u64) -> Vec<u8> {
         },
     ]);
     let key = key(signer);
-    EntryBuilder::new(t)
+    EntryBuilder::new(OriginId::of(ORIGIN), seq, t)
         .field(TAG_POSTINGS, postings)
         .build(&id(signer), |m| key.sign(m).to_bytes())
 }
@@ -96,7 +102,14 @@ fn signatures(admins: &[u8]) -> impl FnOnce(&[u8]) -> Vec<AdminSignature> + '_ {
 
 /// A transition from `old` to `new` at `t`, effective at `effective`, signed by `admins`.
 fn transition(t: u64, old: &Policy, new: &Policy, effective: u64, admins: &[u8]) -> Vec<u8> {
-    build_transition(t, &old.id(), &new.encode(), effective, signatures(admins))
+    build_transition(
+        &old.origin_id(),
+        t,
+        &old.id(),
+        &new.encode(),
+        effective,
+        signatures(admins),
+    )
 }
 
 fn run(policy: &Policy, state: State, leaves: &[Vec<u8>]) -> Result<(Statement, State), Rejection> {
@@ -158,7 +171,7 @@ fn quorum_counts_distinct_admins_with_valid_signatures() {
         (0, Violation::TransitionSignerNotAdmin)
     );
     // The same admin twice does not make two (and is not canonical).
-    let twice = build_transition(3, &old.id(), &new.encode(), 3, |m| {
+    let twice = build_transition(&old.origin_id(), 3, &old.id(), &new.encode(), 3, |m| {
         let s = (id(10), key(10).sign(m).to_bytes());
         vec![s, s]
     });
@@ -330,9 +343,10 @@ fn transitions_bind_their_old_policy_bytes_and_time() {
         (0, Violation::TransitionPolicyMismatch)
     );
     // policy_id_new that is not the hash of the carried bytes, signed anyway.
-    let mut forged = build_transition(3, &old.id(), &new.encode(), 3, |_| vec![]);
+    let mut forged = build_transition(&old.origin_id(), 3, &old.id(), &new.encode(), 3, |_| vec![]);
     forged.pop();
-    forged[48..80].copy_from_slice(&other.id().0);
+    // policy_id_new sits after magic, origin, time, and policy_id_old.
+    forged[80..112].copy_from_slice(&other.id().0);
     let mut signed = forged.clone();
     let sigs = signatures(&[10, 11])(&forged);
     signed.push(2);
@@ -404,15 +418,21 @@ fn no_transition_inside_an_open_manifest() {
                     amount: 1,
                 },
             ]);
-            EntryBuilder::new(1 + i)
+            EntryBuilder::new(OriginId::of(ORIGIN), 0, 1 + i)
                 .field(TAG_POSTINGS, postings)
                 .build(&id(2), |_| [0; 64])
         })
         .collect();
     let commitments: Vec<_> = body.iter().map(|e| commit_entry(&NONCE, e)).collect();
-    let manifest = build_manifest(&old.id(), &id(2), 1, 2, &commitments, |m| {
-        key(2).sign(m).to_bytes()
-    });
+    let manifest = build_manifest(
+        &old.origin_id(),
+        &old.id(),
+        &id(2),
+        1,
+        2,
+        &commitments,
+        |m| key(2).sign(m).to_bytes(),
+    );
     let leaves = vec![
         manifest,
         body[0].clone(),
@@ -426,11 +446,44 @@ fn no_transition_inside_an_open_manifest() {
 }
 
 #[test]
+fn transitions_stay_in_their_log_and_keep_its_origin() {
+    // Catches: accepting a transition the same admins signed for another
+    // log, and a transition that moves the log to another origin, which
+    // would let entries signed for that origin in.
+    let old = base();
+    let new = policy(&[1], 1_000, DELAY);
+    let foreign = build_transition(
+        &OriginId::of("example.com/other"),
+        3,
+        &old.id(),
+        &new.encode(),
+        3,
+        signatures(&[10, 11]),
+    );
+    assert_eq!(violation(&old, &[foreign]), (0, Violation::OriginMismatch));
+    let moved = Policy {
+        origin: "example.com/other".into(),
+        ..new
+    };
+    assert_eq!(
+        violation(&old, &[transition(3, &old, &moved, 3, &[10, 11])]),
+        (0, Violation::TransitionOriginChanged)
+    );
+}
+
+#[test]
 fn policies_without_governance_never_change() {
     let mut old = base();
     old.governance = None;
     let new = policy(&[1], 1_000, DELAY);
-    let leaf = build_transition(3, &old.id(), &new.encode(), 3, signatures(&[10, 11]));
+    let leaf = build_transition(
+        &old.origin_id(),
+        3,
+        &old.id(),
+        &new.encode(),
+        3,
+        signatures(&[10, 11]),
+    );
     assert!(matches!(
         violation(&old, &[leaf]).1,
         Violation::EntryMalformed(_)
@@ -448,7 +501,9 @@ fn one_switch_per_batch_and_batches_compose_across_it() {
         transition(2, &old, &mid, 2, &[10, 11]),
         tx(1, 3, 5),
         transition(4, &mid, &last, 4, &[11, 12]),
-        tx(1, 5, 5),
+        // Signer 1's second message, signed under one policy and appended
+        // under the next: envelopes name the log, not the policy.
+        tx_seq(1, 2, 5, 5),
     ];
     assert_eq!(
         run(&old, State::default(), &leaves).unwrap_err(),

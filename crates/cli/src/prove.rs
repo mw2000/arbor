@@ -391,7 +391,7 @@ pub fn read_nonces(entries_path: &Path, count: usize) -> Result<Option<Vec<Nonce
 pub async fn prove(options: &ProveOptions) -> Result<PathBuf, String> {
     let policy_bytes =
         std::fs::read(&options.policy).map_err(|e| format!("{}: {e}", options.policy.display()))?;
-    Policy::decode(&policy_bytes).map_err(|e| format!("policy: {e:?}"))?;
+    let policy = Policy::decode(&policy_bytes).map_err(|e| format!("policy: {e:?}"))?;
     let policy_id = PolicyId::of_bytes(&policy_bytes).0;
     let entries = read_entries(&options.entries)?;
     let window = match options.window {
@@ -400,6 +400,16 @@ pub async fn prove(options: &ProveOptions) -> Result<PathBuf, String> {
     };
     let log = log::open(&options.log).await?;
     let locator = log.locator().to_string();
+    // Auditors refuse proofs whose policy governs another log.
+    if policy.origin != log.origin() {
+        return Err(format!(
+            "{} governs log {:?}, not {:?}; create a policy with --origin {}",
+            options.policy.display(),
+            policy.origin,
+            log.origin(),
+            log.origin()
+        ));
+    }
 
     let mut operator = match load_state(&options.state, &locator, &policy_id)? {
         Some(state) => state,

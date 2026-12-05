@@ -27,13 +27,14 @@ use arbor_policy::rules::ledger::{encode_postings, Posting, Side};
 use arbor_policy::rules::p256 as p256_rule;
 use arbor_policy::rules::secp256k1 as k1_rule;
 use arbor_policy::{
-    check_batch, EntryBuilder, FieldKind, FieldRule, LedgerRule, Policy, SchemaRule, SignerKey,
-    SignerRule, State, TimeRule, Window,
+    check_batch, open_for_batch, EntryBuilder, FieldKind, FieldRule, LedgerRule, OriginId, Policy,
+    SchemaRule, SignerKey, SignerRule, State, TimeRule, Window,
 };
 use arbor_policy_guest::{analyze_append_with_policy, PolicyAppendInput, PolicyAppendOutput};
 use ed25519_dalek::Signer as _;
 
 /// The production guest's trace limit (`crates/guest`, `max_trace_length`).
+const ORIGIN: &str = "example.com/cycles";
 const TRACE_LENGTH_MAX: u64 = 1 << 24;
 const ISSUER: u64 = 0;
 const TAG_MEMO: u16 = 1;
@@ -102,9 +103,10 @@ impl Keys {
 }
 
 /// A bank transfer like the bank-ledger example: memo, reference, two postings.
+/// Transfer `index`, its signer's `index + 1`th signed message.
 fn transfer(index: u64) -> EntryBuilder {
     let account = 1 + index % 8;
-    EntryBuilder::new(1_700_000_000 + index)
+    EntryBuilder::new(OriginId::of(ORIGIN), index + 1, 1_700_000_000 + index)
         .field(
             TAG_MEMO,
             format!("Invoice #{index:06} payment").into_bytes(),
@@ -172,17 +174,17 @@ fn scenarios(keys: &Keys) -> Vec<Scenario> {
         schema: Some(schema()),
         time: Some(time),
         ledger: Some(ledger.clone()),
-        ..Policy::default()
+        ..Policy::new(ORIGIN)
     };
     let only = |f: &dyn Fn(&mut Policy)| {
-        let mut policy = Policy::default();
+        let mut policy = Policy::new(ORIGIN);
         f(&mut policy);
         policy
     };
     vec![
         Scenario {
             name: "envelope only",
-            policy: Policy::default(),
+            policy: Policy::new(ORIGIN),
             alg: Alg::Ed25519,
         },
         Scenario {
@@ -334,6 +336,71 @@ fn cycles_per_rule() {
     println!("| --- | ---: | ---: | ---: |");
     for (name, marginal, fixed, entries) in capacity {
         println!("| {name} | {marginal} | {fixed} | {entries} |");
+    }
+}
+
+/// Every key that ever signs keeps a sequence record in the state tree.
+/// Traces one full ed25519 transfer with other signers' records already in
+/// the state, up to `STATE_SIGNERS_MAX` including the transfer's signer, from
+/// the partial state the production guest takes (`open_for_batch`). State v3
+/// kept these records in the meta and hashed all of them into both
+/// commitments: 10.56M cycles above one signer at 1,024.
+#[test]
+#[ignore = "needs the jolt CLI; run with --release --ignored --nocapture"]
+fn cycles_per_signer_record() {
+    let log = Captured::default();
+    let writer = log.clone();
+    tracing_subscriber::fmt()
+        .with_ansi(false)
+        .with_writer(move || writer.clone())
+        .init();
+    let keys = Keys::new();
+    let policy = Policy {
+        signer: Some(SignerRule::new(vec![keys.ed25519_key()])),
+        schema: Some(schema()),
+        time: Some(TimeRule { strict: true }),
+        ledger: Some(LedgerRule {
+            postings_tag: TAG_POSTINGS,
+            issuers: vec![ISSUER],
+        }),
+        ..Policy::new(ORIGIN)
+    };
+    let others_max = arbor_policy::STATE_SIGNERS_MAX as u64 - 1;
+    println!(
+        "| signers in state | trace length | above one signer | state_commit | state_decode |"
+    );
+    println!("| ---: | ---: | ---: | ---: | ---: |");
+    let mut base = None;
+    for others in [0, 255, others_max] {
+        let mut state = State::default();
+        for other in 0..others {
+            let mut signer = [0xEE; 32];
+            signer[..8].copy_from_slice(&other.to_le_bytes());
+            state.set_seq(&signer, 1).expect("below STATE_SIGNERS_MAX");
+        }
+        let mut input = input(&policy, vec![keys.sign(Alg::Ed25519, &transfer(0))]);
+        input.state = open_for_batch(&input.policy, &state, input.window, &input.entries)
+            .expect("native check accepts the batch")
+            .encode();
+        let (expected, _) = check_batch(
+            &input.policy,
+            state,
+            &input.salt_before,
+            &input.salt_after,
+            input.window,
+            &input.entries,
+        )
+        .expect("native check accepts the batch");
+        let (length, totals, output) = trace(&log, input);
+        assert_eq!(output.expect("guest accepts").policy, expected);
+        let base = *base.get_or_insert(length);
+        println!(
+            "| {} | {length} | {} | {} | {} |",
+            others + 1,
+            length - base,
+            totals["state_commit"],
+            totals["state_decode"]
+        );
     }
 }
 

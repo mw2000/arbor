@@ -1,24 +1,21 @@
-//! Private state that rules carry from one batch to the next (state v3).
+//! Private state that rules carry from one batch to the next (state v4).
 //!
-//! The state has two parts. The **meta** holds everything but per-account
-//! data; the **accounts** are committed in a sparse Merkle tree
-//! ([`crate::accounts_tree`]), so a guest can open a few accounts with a
-//! logarithmic proof instead of hashing the whole state.
+//! The state has two parts. The **meta** holds a fixed-size summary; the
+//! **accounts** and **signer records** are committed in one sparse Merkle
+//! tree ([`crate::accounts_tree`]), so a guest opens the few accounts and
+//! signers a batch touches with a logarithmic proof instead of hashing the
+//! whole state.
 //!
 //! Layout, all integers little-endian:
 //!
 //! ```text
 //! meta:
-//!   magic               8 bytes  "arbor/v3"
+//!   magic               8 bytes  "arbor/v4"
 //!   has_timestamp       bool
 //!   last_timestamp      u64      0 when has_timestamp is false
 //!   account_count       u32      at most STATE_ACCOUNTS_MAX
 //!   counterparty_count  u32      accounts with the onboarded flag
 //!   signer_count        u16      at most STATE_SIGNERS_MAX
-//!   signers             signer_count x { signer 32, seq u64, approval_seq u64,
-//!                       period u64, spent u64 }, signers strictly increasing,
-//!                       seq != 0 || approval_seq != 0 || spent != 0,
-//!                       period == 0 when spent == 0
 //!   open_count          u8       at most OPEN_MANIFESTS_MAX
 //!   opens               open_count x { role u8, policy_id 32, signer 32, time u64,
 //!                       count u16, covered u16, digest 32, link 32 }, roles strictly
@@ -30,6 +27,10 @@
 //! accounts (full encoding only, after the meta):
 //!   account_count x { account u64, balance i64, flags u8 }, accounts strictly
 //!   increasing, balance != 0 || flags != 0, flags only bit 0 (onboarded)
+//! signers (full encoding only, after the accounts):
+//!   signer_count x { signer 32, seq u64, approval_seq u64, period u64,
+//!   spent u64 }, signers strictly increasing, seq != 0 || spent != 0,
+//!   approval_seq == 0, period == 0 when spent == 0
 //! ```
 //!
 //! Two fields are reserved for approval manifests, so adding them later needs
@@ -41,7 +42,7 @@
 //! encoding. Proofs never reveal the state. They expose
 //!
 //! ```text
-//! SHA-256("arbor/state/v3" || salt || SHA-256(meta) || accounts_root)
+//! SHA-256("arbor/state/v4" || salt || SHA-256(meta) || tree_root)
 //! ```
 //!
 //! with a fresh random salt per batch, so equal states do not produce equal
@@ -52,13 +53,13 @@
 //!
 //! Earlier states no longer decode, and chains started under them restart
 //! from genesis: state v1 (magics "arbor/s1" and "arbor/s2", a hash over the
-//! whole encoding) and state v2 ("arbor/v2", a SHA-256 account tree and no
-//! pending policy).
+//! whole encoding), state v2 ("arbor/v2", a SHA-256 account tree and no
+//! pending policy), and state v3 ("arbor/v3", signer records in the meta).
 
 use alloc::vec::Vec;
 use serde::{Deserialize, Serialize};
 
-use crate::accounts_tree::{self, AccountLeaf};
+use crate::accounts_tree::{self, AccountLeaf, SignerLeaf, TreeLeaf};
 use crate::codec::{
     put_i64, put_u16, put_u32, put_u64, put_u8, strictly_increasing, DecodeError, Reader,
 };
@@ -66,15 +67,16 @@ use crate::hash::{sha256, Hash};
 use crate::{MANIFEST_ENTRIES_MAX, OPEN_MANIFESTS_MAX, STATE_ACCOUNTS_MAX, STATE_SIGNERS_MAX};
 
 /// First bytes of every state encoding.
-pub const STATE_MAGIC: [u8; 8] = *b"arbor/v3";
-const STATE_COMMITMENT_DOMAIN: &[u8] = b"arbor/state/v3";
+pub const STATE_MAGIC: [u8; 8] = *b"arbor/v4";
+const STATE_COMMITMENT_DOMAIN: &[u8] = b"arbor/state/v4";
 /// The account flag an onboarding entry sets: the account may be a
 /// counterparty to ledger postings.
 pub const ACCOUNT_FLAG_ONBOARDED: u8 = 1;
 pub(crate) const ACCOUNT_FLAGS_ALL: u8 = ACCOUNT_FLAG_ONBOARDED;
 /// Bytes of one account record in the full encoding.
 pub const ACCOUNT_RECORD_BYTES: usize = 8 + 8 + 1;
-const SIGNER_RECORD_BYTES: usize = 32 + 8 + 8 + 8 + 8;
+/// Bytes of one signer record in the full encoding.
+pub const SIGNER_RECORD_BYTES: usize = 32 + 8 + 8 + 8 + 8;
 /// Bytes of one open-manifest record, including its role.
 const OPEN_RECORD_BYTES: usize = 1 + 32 + 32 + 8 + 2 + 2 + 32 + 32;
 /// Role of the open manifest a signer signed (manifest entries, kind 5):
@@ -93,14 +95,14 @@ pub struct StateCommitment(pub Hash);
 
 impl StateCommitment {
     /// The commitment to a state whose meta encoding hashes to `meta_hash`
-    /// and whose account tree has root `accounts_root`. A partial state that
-    /// opened some accounts against `accounts_root` commits the same way.
-    pub fn of_parts(meta_hash: &Hash, accounts_root: &Hash, salt: &Salt) -> StateCommitment {
+    /// and whose tree has root `tree_root`. A partial state that opened some
+    /// leaves against `tree_root` commits the same way.
+    pub fn of_parts(meta_hash: &Hash, tree_root: &Hash, salt: &Salt) -> StateCommitment {
         StateCommitment(sha256(&[
             STATE_COMMITMENT_DOMAIN,
             salt,
             meta_hash,
-            accounts_root,
+            tree_root,
         ]))
     }
 }
@@ -138,8 +140,7 @@ pub struct Spend {
 }
 
 /// The last accepted timestamp, every account's balance and onboarded flag,
-/// each signer's manifest sequence number and spending, and the open
-/// manifest, if any.
+/// each signer's sequence number and spending, and the open manifest, if any.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct State {
     pub last_timestamp: Option<u64>,
@@ -147,10 +148,8 @@ pub struct State {
     balances: Vec<(u64, i64)>,
     /// Onboarded accounts, sorted.
     counterparties: Vec<u64>,
-    /// Sorted by signer, no zero sequence numbers.
-    seqs: Vec<([u8; 32], u64)>,
-    /// Sorted by signer, no zero `spent`.
-    spends: Vec<([u8; 32], Spend)>,
+    /// Sorted by signer, all present.
+    signers: Vec<SignerLeaf>,
     /// The signer manifest whose entries are still arriving: the
     /// [`OPEN_ROLE_SIGNER`] slot.
     pub open: Option<OpenManifest>,
@@ -242,84 +241,79 @@ impl State {
         self.balances.len() + self.counterparties.len() - both
     }
 
-    /// The last manifest sequence number `signer` used, 0 if none.
-    pub fn seq(&self, signer: &[u8; 32]) -> u64 {
-        match self.seqs.binary_search_by_key(signer, |(s, _)| *s) {
-            Ok(index) => self.seqs[index].1,
-            Err(_) => 0,
+    /// `signer`'s record; absent if it has none.
+    pub fn signer(&self, signer: &[u8; 32]) -> SignerLeaf {
+        match self
+            .signers
+            .binary_search_by_key(signer, |leaf| leaf.signer)
+        {
+            Ok(index) => self.signers[index],
+            Err(_) => SignerLeaf::absent(*signer),
         }
     }
 
-    /// Records `signer`'s latest manifest sequence number, which must be non-zero.
+    /// Replaces a signer's record; an absent one removes it. Fails when a new
+    /// signer would exceed `STATE_SIGNERS_MAX`.
+    pub fn set_signer(&mut self, leaf: SignerLeaf) -> Result<(), DecodeError> {
+        assert!(leaf.canonical());
+        match self
+            .signers
+            .binary_search_by_key(&leaf.signer, |l| l.signer)
+        {
+            Ok(index) if !leaf.present() => {
+                self.signers.remove(index);
+            }
+            Ok(index) => self.signers[index] = leaf,
+            Err(_) if !leaf.present() => {}
+            Err(index) => {
+                if self.signers.len() >= STATE_SIGNERS_MAX as usize {
+                    return Err(DecodeError::TooLarge);
+                }
+                self.signers.insert(index, leaf);
+            }
+        }
+        assert_eq!(self.signer(&leaf.signer), leaf);
+        assert!(self.signers.len() <= STATE_SIGNERS_MAX as usize);
+        Ok(())
+    }
+
+    /// The last sequence number `signer` used, on a manifest or a signed entry; 0 if none.
+    pub fn seq(&self, signer: &[u8; 32]) -> u64 {
+        self.signer(signer).seq
+    }
+
+    /// Records `signer`'s latest sequence number, which must be non-zero.
     /// Fails when a new signer would exceed `STATE_SIGNERS_MAX`.
     pub fn set_seq(&mut self, signer: &[u8; 32], seq: u64) -> Result<(), DecodeError> {
         assert!(seq != 0);
-        match self.seqs.binary_search_by_key(signer, |(s, _)| *s) {
-            Ok(index) => self.seqs[index].1 = seq,
-            Err(index) => {
-                if self.spend(signer) == Spend::default()
-                    && self.signers_count() >= STATE_SIGNERS_MAX as usize
-                {
-                    return Err(DecodeError::TooLarge);
-                }
-                self.seqs.insert(index, (*signer, seq));
-            }
-        }
-        assert!(self.signers_count() <= STATE_SIGNERS_MAX as usize);
-        Ok(())
+        self.set_signer(SignerLeaf {
+            seq,
+            ..self.signer(signer)
+        })
     }
 
     /// `signer`'s spending in its current window; the default if none.
     pub fn spend(&self, signer: &[u8; 32]) -> Spend {
-        match self.spends.binary_search_by_key(signer, |(s, _)| *s) {
-            Ok(index) => self.spends[index].1,
-            Err(_) => Spend::default(),
-        }
+        self.signer(signer).spend
     }
 
-    /// Records `signer`'s spending. A zero `spent` removes the record, so
-    /// its `period` is not kept. Fails when a new signer would exceed
-    /// `STATE_SIGNERS_MAX`.
+    /// Records `signer`'s spending. A zero `spent` drops its `period`. Fails
+    /// when a new signer would exceed `STATE_SIGNERS_MAX`.
     pub fn set_spend(&mut self, signer: &[u8; 32], spend: Spend) -> Result<(), DecodeError> {
-        match self.spends.binary_search_by_key(signer, |(s, _)| *s) {
-            Ok(index) if spend.spent == 0 => {
-                self.spends.remove(index);
-            }
-            Ok(index) => self.spends[index].1 = spend,
-            Err(_) if spend.spent == 0 => {}
-            Err(index) => {
-                if self.seq(signer) == 0 && self.signers_count() >= STATE_SIGNERS_MAX as usize {
-                    return Err(DecodeError::TooLarge);
-                }
-                self.spends.insert(index, (*signer, spend));
-            }
-        }
-        assert!(self.spend(signer).spent == spend.spent);
-        assert!(self.signers_count() <= STATE_SIGNERS_MAX as usize);
-        Ok(())
+        let spend = if spend.spent == 0 {
+            Spend::default()
+        } else {
+            spend
+        };
+        self.set_signer(SignerLeaf {
+            spend,
+            ..self.signer(signer)
+        })
     }
 
     /// Signers with a sequence number or spending.
-    pub(crate) fn signers_count(&self) -> usize {
-        let both = self
-            .spends
-            .iter()
-            .filter(|(s, _)| self.seqs.binary_search_by_key(s, |(t, _)| *t).is_ok())
-            .count();
-        self.seqs.len() + self.spends.len() - both
-    }
-
-    /// Restores a sequence number saved before a change; 0 removes it.
-    pub(crate) fn remove_or_set_seq(&mut self, signer: &[u8; 32], seq: u64) {
-        if seq != 0 {
-            self.set_seq(signer, seq)
-                .expect("restores a state that fit");
-            return;
-        }
-        if let Ok(index) = self.seqs.binary_search_by_key(signer, |(s, _)| *s) {
-            self.seqs.remove(index);
-        }
-        assert_eq!(self.seq(signer), 0);
+    pub fn signer_count(&self) -> usize {
+        self.signers.len()
     }
 
     /// Entries already accepted under the open manifest, whose digest is not
@@ -363,58 +357,59 @@ impl State {
         leaves
     }
 
-    /// Root of the account tree.
-    pub fn accounts_root(&self) -> Hash {
-        accounts_tree::root(&self.account_leaves())
+    /// Signer records in signer order.
+    pub fn signer_leaves(&self) -> &[SignerLeaf] {
+        &self.signers
     }
 
-    /// This state without its accounts: the meta a partial state carries.
-    pub(crate) fn without_accounts(&self) -> State {
+    /// Every leaf of the state tree: accounts, then signers.
+    pub fn tree_leaves(&self) -> Vec<TreeLeaf> {
+        let accounts = self.account_leaves().into_iter().map(TreeLeaf::Account);
+        let signers = self.signers.iter().copied().map(TreeLeaf::Signer);
+        accounts.chain(signers).collect()
+    }
+
+    /// Root of the state tree.
+    pub fn tree_root(&self) -> Hash {
+        accounts_tree::root(&self.tree_leaves())
+    }
+
+    /// This state's meta fields alone: what a partial state carries.
+    pub(crate) fn without_tree(&self) -> State {
         State {
             last_timestamp: self.last_timestamp,
-            balances: Vec::new(),
-            counterparties: Vec::new(),
-            seqs: self.seqs.clone(),
-            spends: self.spends.clone(),
             open: self.open,
             pending: self.pending,
+            ..State::default()
         }
     }
 
-    /// The meta encoding: everything but the account records.
+    pub(crate) fn counts(&self) -> Counts {
+        Counts {
+            accounts: u32::try_from(self.account_count()).expect("bounded"),
+            counterparties: u32::try_from(self.counterparty_count()).expect("bounded"),
+            signers: u32::try_from(self.signer_count()).expect("bounded"),
+        }
+    }
+
+    /// The meta encoding: everything but the tree's records.
     pub fn encode_meta(&self) -> Vec<u8> {
-        self.encode_meta_with(self.account_count(), self.counterparty_count())
+        self.encode_meta_with(self.counts())
     }
 
     /// The meta encoding with counts given by the caller: a partial state
-    /// holds only some accounts but knows the totals.
-    pub(crate) fn encode_meta_with(
-        &self,
-        account_count: usize,
-        counterparty_count: usize,
-    ) -> Vec<u8> {
-        assert!(counterparty_count <= account_count);
-        assert!(account_count <= STATE_ACCOUNTS_MAX as usize);
-        let signers = self.signer_records();
-        let mut out = Vec::with_capacity(
-            8 + 9 + 8 + 2 + signers.len() * SIGNER_RECORD_BYTES + 1 + OPEN_RECORD_BYTES + 41,
-        );
+    /// holds only some leaves but knows the totals.
+    pub(crate) fn encode_meta_with(&self, counts: Counts) -> Vec<u8> {
+        assert!(counts.counterparties <= counts.accounts);
+        assert!(counts.accounts <= STATE_ACCOUNTS_MAX);
+        assert!(counts.signers <= STATE_SIGNERS_MAX);
+        let mut out = Vec::with_capacity(8 + 9 + 8 + 2 + 1 + OPEN_RECORD_BYTES + 41);
         out.extend_from_slice(&STATE_MAGIC);
         put_u8(&mut out, u8::from(self.last_timestamp.is_some()));
         put_u64(&mut out, self.last_timestamp.unwrap_or(0));
-        put_u32(&mut out, u32::try_from(account_count).expect("bounded"));
-        put_u32(
-            &mut out,
-            u32::try_from(counterparty_count).expect("bounded"),
-        );
-        put_u16(&mut out, u16::try_from(signers.len()).expect("bounded"));
-        for (signer, seq, spend) in &signers {
-            out.extend_from_slice(signer);
-            put_u64(&mut out, *seq);
-            put_u64(&mut out, 0); // approval_seq, reserved
-            put_u64(&mut out, spend.period);
-            put_u64(&mut out, spend.spent);
-        }
+        put_u32(&mut out, counts.accounts);
+        put_u32(&mut out, counts.counterparties);
+        put_u16(&mut out, u16::try_from(counts.signers).expect("bounded"));
         put_u8(&mut out, u8::from(self.open.is_some()));
         if let Some(open) = &self.open {
             assert!(open.covered < open.count);
@@ -437,56 +432,98 @@ impl State {
         out
     }
 
-    /// The full encoding: the meta, then every account record.
+    /// The full encoding: the meta, then every account record, then every
+    /// signer record.
     pub fn encode(&self) -> Vec<u8> {
         let mut out = self.encode_meta();
         let leaves = self.account_leaves();
-        out.reserve(leaves.len() * ACCOUNT_RECORD_BYTES);
+        out.reserve(leaves.len() * ACCOUNT_RECORD_BYTES + self.signers.len() * SIGNER_RECORD_BYTES);
         for leaf in &leaves {
-            put_u64(&mut out, leaf.account);
-            put_i64(&mut out, leaf.balance);
-            put_u8(&mut out, leaf.flags);
+            put_account(&mut out, leaf);
+        }
+        for leaf in &self.signers {
+            put_signer(&mut out, leaf);
         }
         out
     }
 
     pub fn decode(bytes: &[u8]) -> Result<Self, DecodeError> {
         let mut reader = Reader::new(bytes);
-        let (mut state, account_count, counterparty_count) = decode_meta(&mut reader)?;
-        decode_accounts(&mut reader, &mut state, account_count)?;
+        let (mut state, counts) = decode_meta(&mut reader)?;
+        decode_accounts(&mut reader, &mut state, counts.accounts)?;
+        for _ in 0..counts.signers {
+            state.signers.push(read_signer(&mut reader)?);
+        }
         reader.finish()?;
-        if state.counterparty_count() != counterparty_count as usize {
+        if state.counterparty_count() != counts.counterparties as usize {
             return Err(DecodeError::NotCanonical);
         }
-        assert_eq!(state.account_count(), account_count as usize);
+        if !strictly_increasing(&state.signers, |leaf| leaf.signer) {
+            return Err(DecodeError::NotCanonical);
+        }
+        assert_eq!(state.counts(), counts);
         Ok(state)
     }
 
     pub fn commit(&self, salt: &Salt) -> StateCommitment {
         let meta_hash = sha256(&[&self.encode_meta()]);
-        StateCommitment::of_parts(&meta_hash, &self.accounts_root(), salt)
-    }
-
-    /// `(signer, seq, spend)` for every signer with either, in signer order.
-    fn signer_records(&self) -> Vec<([u8; 32], u64, Spend)> {
-        let mut signers: Vec<[u8; 32]> = self
-            .seqs
-            .iter()
-            .map(|(s, _)| *s)
-            .chain(self.spends.iter().map(|(s, _)| *s))
-            .collect();
-        signers.sort_unstable();
-        signers.dedup();
-        assert_eq!(signers.len(), self.signers_count());
-        signers
-            .into_iter()
-            .map(|s| (s, self.seq(&s), self.spend(&s)))
-            .collect()
+        StateCommitment::of_parts(&meta_hash, &self.tree_root(), salt)
     }
 }
 
-/// The meta, with the declared account and counterparty counts.
-pub(crate) fn decode_meta(reader: &mut Reader<'_>) -> Result<(State, u32, u32), DecodeError> {
+/// How many leaves of each kind the whole state holds, as its meta declares.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Counts {
+    pub accounts: u32,
+    /// Accounts with the onboarded flag.
+    pub counterparties: u32,
+    pub signers: u32,
+}
+
+pub(crate) fn put_account(out: &mut Vec<u8>, leaf: &AccountLeaf) {
+    put_u64(out, leaf.account);
+    put_i64(out, leaf.balance);
+    put_u8(out, leaf.flags);
+}
+
+pub(crate) fn put_signer(out: &mut Vec<u8>, leaf: &SignerLeaf) {
+    out.extend_from_slice(&leaf.signer);
+    put_u64(out, leaf.seq);
+    put_u64(out, 0); // approval_seq, reserved
+    put_u64(out, leaf.spend.period);
+    put_u64(out, leaf.spend.spent);
+}
+
+/// One signer record, which may be absent (a partial state's opening);
+/// callers that need a present one check it.
+pub(crate) fn read_signer_any(reader: &mut Reader<'_>) -> Result<SignerLeaf, DecodeError> {
+    let signer = reader.array::<32>()?;
+    let seq = reader.u64()?;
+    if reader.u64()? != 0 {
+        // approval_seq: reserved until the approval rule ships.
+        return Err(DecodeError::Invalid);
+    }
+    let spend = Spend {
+        period: reader.u64()?,
+        spent: reader.u64()?,
+    };
+    let leaf = SignerLeaf { signer, seq, spend };
+    if !leaf.canonical() {
+        return Err(DecodeError::NotCanonical);
+    }
+    Ok(leaf)
+}
+
+fn read_signer(reader: &mut Reader<'_>) -> Result<SignerLeaf, DecodeError> {
+    let leaf = read_signer_any(reader)?;
+    if !leaf.present() {
+        return Err(DecodeError::NotCanonical);
+    }
+    Ok(leaf)
+}
+
+/// The meta, with the declared counts.
+pub(crate) fn decode_meta(reader: &mut Reader<'_>) -> Result<(State, Counts), DecodeError> {
     if reader.array::<8>()? != STATE_MAGIC {
         return Err(DecodeError::BadHeader);
     }
@@ -503,11 +540,14 @@ pub(crate) fn decode_meta(reader: &mut Reader<'_>) -> Result<(State, u32, u32), 
     if counterparty_count > account_count {
         return Err(DecodeError::NotCanonical);
     }
+    let signer_count = u32::from(reader.u16()?);
+    if signer_count > STATE_SIGNERS_MAX {
+        return Err(DecodeError::TooLarge);
+    }
     let mut state = State {
         last_timestamp: has_timestamp.then_some(timestamp),
         ..State::default()
     };
-    decode_signers(reader, &mut state)?;
     state.open = decode_open(reader)?;
     let has_pending = reader.bool()?;
     let pending = PendingPolicy {
@@ -519,45 +559,12 @@ pub(crate) fn decode_meta(reader: &mut Reader<'_>) -> Result<(State, u32, u32), 
         return Err(DecodeError::NotCanonical);
     }
     state.pending = has_pending.then_some(pending);
-    Ok((state, account_count, counterparty_count))
-}
-
-fn decode_signers(reader: &mut Reader<'_>, state: &mut State) -> Result<(), DecodeError> {
-    let count = u32::from(reader.u16()?);
-    if count > STATE_SIGNERS_MAX {
-        return Err(DecodeError::TooLarge);
-    }
-    let mut signers = Vec::with_capacity(count as usize);
-    for _ in 0..count {
-        let signer = reader.array::<32>()?;
-        let seq = reader.u64()?;
-        if reader.u64()? != 0 {
-            // approval_seq: reserved until the approval rule ships.
-            return Err(DecodeError::Invalid);
-        }
-        let spend = Spend {
-            period: reader.u64()?,
-            spent: reader.u64()?,
-        };
-        if seq == 0 && spend.spent == 0 {
-            return Err(DecodeError::NotCanonical);
-        }
-        if spend.spent == 0 && spend.period != 0 {
-            return Err(DecodeError::NotCanonical);
-        }
-        signers.push(signer);
-        if seq != 0 {
-            state.seqs.push((signer, seq));
-        }
-        if spend.spent != 0 {
-            state.spends.push((signer, spend));
-        }
-    }
-    if !strictly_increasing(&signers, |signer| *signer) {
-        return Err(DecodeError::NotCanonical);
-    }
-    assert_eq!(state.signers_count(), signers.len());
-    Ok(())
+    let counts = Counts {
+        accounts: account_count,
+        counterparties: counterparty_count,
+        signers: signer_count,
+    };
+    Ok((state, counts))
 }
 
 /// The open-manifest list. Only the signer slot exists today.
@@ -632,12 +639,13 @@ mod tests {
     // module docs, not from the encoder.
     const ACCOUNT_COUNT_AT: usize = 8 + 1 + 8;
     const COUNTERPARTY_COUNT_AT: usize = ACCOUNT_COUNT_AT + 4;
-    const SIGNERS_AT: usize = COUNTERPARTY_COUNT_AT + 4 + 2;
+    const SIGNER_COUNT_AT: usize = COUNTERPARTY_COUNT_AT + 4;
     const SIGNER_BYTES: usize = 32 + 8 + 8 + 8 + 8;
-    const OPEN_COUNT_AT: usize = SIGNERS_AT + 2 * SIGNER_BYTES;
+    const OPEN_COUNT_AT: usize = SIGNER_COUNT_AT + 2;
     const MANIFEST_COUNT_AT: usize = OPEN_COUNT_AT + 1 + 1 + 32 + 32 + 8;
     const PENDING_AT: usize = OPEN_COUNT_AT + 1 + 1 + 32 + 32 + 8 + 2 + 2 + 32 + 32;
     const ACCOUNTS_AT: usize = PENDING_AT + 1 + 32 + 8;
+    const SIGNERS_AT: usize = ACCOUNTS_AT + 3 * (8 + 8 + 1);
 
     /// Accounts 3 (balance -2, onboarded), 9 (balance 5), 12 (onboarded
     /// only); signers [3; 32] (spending only) and [9; 32] (seq only); an
@@ -684,14 +692,36 @@ mod tests {
         let state = sample();
         let bytes = state.encode();
         assert_eq!(state.encode_meta().len(), ACCOUNTS_AT);
-        assert_eq!(bytes.len(), ACCOUNTS_AT + 3 * ACCOUNT_RECORD_BYTES);
-        assert_eq!(&bytes[..8], b"arbor/v3");
+        assert_eq!(bytes.len(), SIGNERS_AT + 2 * SIGNER_BYTES);
+        assert_eq!(SIGNER_BYTES, SIGNER_RECORD_BYTES);
+        assert_eq!(&bytes[..8], b"arbor/v4");
+        assert_eq!(bytes[SIGNER_COUNT_AT], 2);
+        assert_eq!(&bytes[SIGNERS_AT..SIGNERS_AT + 32], &[3; 32]);
         assert_eq!(bytes[OPEN_COUNT_AT], 1);
         assert_eq!(bytes[OPEN_COUNT_AT + 1], OPEN_ROLE_SIGNER);
         assert_eq!(State::decode(&bytes).unwrap(), state);
         assert_eq!(state.account_count(), 3);
         assert_eq!(state.counterparty_count(), 2);
         assert_eq!(state.entries_pending(), 3);
+        assert_eq!(state.signer_count(), 2);
+        assert_eq!(
+            state.signer_leaves(),
+            [
+                SignerLeaf {
+                    signer: [3; 32],
+                    seq: 0,
+                    spend: Spend {
+                        period: 7,
+                        spent: 100
+                    },
+                },
+                SignerLeaf {
+                    signer: [9; 32],
+                    seq: 4,
+                    spend: Spend::default(),
+                },
+            ]
+        );
         assert_eq!(
             state.account_leaves(),
             [
@@ -723,16 +753,19 @@ mod tests {
     #[test]
     fn rejects_every_second_encoding() {
         use DecodeError::*;
-        // Magics from states v1 and v2.
+        // Magics from states v1, v2, and v3.
         assert_eq!(mutated(0, b"arbor/s2"), Err(BadHeader));
         assert_eq!(mutated(0, b"arbor/v2"), Err(BadHeader));
+        assert_eq!(mutated(0, b"arbor/v3"), Err(BadHeader));
         // A timestamp hidden behind has_timestamp = false.
         assert_eq!(mutated(8, &[0]), Err(NotCanonical));
         // Counts that disagree with the records.
         assert_eq!(mutated(COUNTERPARTY_COUNT_AT, &[1]), Err(NotCanonical));
         assert_eq!(mutated(COUNTERPARTY_COUNT_AT, &[4]), Err(NotCanonical));
         assert!(mutated(ACCOUNT_COUNT_AT, &[2]).is_err());
-        assert_eq!(mutated(ACCOUNT_COUNT_AT, &[4]), Err(Truncated));
+        assert_eq!(mutated(ACCOUNT_COUNT_AT, &[4]), Err(NotCanonical));
+        assert_eq!(mutated(SIGNER_COUNT_AT, &[1]), Err(TrailingBytes));
+        assert_eq!(mutated(SIGNER_COUNT_AT, &[3]), Err(Truncated));
         // Signer [3; 32]: period kept with zero spending.
         assert_eq!(mutated(SIGNERS_AT + 56, &[0; 8]), Err(NotCanonical));
         // Signer [9; 32]: an empty record (seq 0, approval_seq 0, spent 0).
@@ -823,11 +856,11 @@ mod tests {
 
     #[test]
     fn genesis_is_recomputable_from_the_layout() {
-        let mut meta = b"arbor/v3".to_vec();
+        let mut meta = b"arbor/v4".to_vec();
         meta.extend_from_slice(&[0; 1 + 8 + 4 + 4 + 2 + 1 + 1 + 32 + 8]);
         assert_eq!(State::default().encode_meta(), meta);
-        assert_eq!(State::default().accounts_root(), ACCOUNTS_ROOT_EMPTY);
-        let expected = sha256(&[b"arbor/state/v3", &[0; 32], &sha256(&[&meta]), &[0; 32]]);
+        assert_eq!(State::default().tree_root(), ACCOUNTS_ROOT_EMPTY);
+        let expected = sha256(&[b"arbor/state/v4", &[0; 32], &sha256(&[&meta]), &[0; 32]]);
         assert_eq!(State::genesis_commitment(), StateCommitment(expected));
     }
 

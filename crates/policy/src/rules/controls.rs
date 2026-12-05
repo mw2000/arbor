@@ -3,11 +3,12 @@
 //! - Two-person rule ([`ApprovalRule`]): a transaction whose debits sum above
 //!   a threshold carries an approval, the last field of the entry:
 //!   `approver key ID (32) || signature (64)` over
-//!   `"arbor/a1" || every entry byte before the approval field`. The approver
+//!   `"arbor/a2" || every entry byte before the approval field`. The approver
 //!   is on the rule's list and is not the initiator (the entry's signer, or
 //!   its manifest's signer), so one person cannot both initiate and approve.
-//!   The approved bytes include the initiator, timestamp, and every other
-//!   field, so an approval is for one transaction only.
+//!   The approved bytes include the log origin, the initiator and its
+//!   sequence number, the timestamp, and every other field, so an approval is
+//!   for one transaction, in one log, only.
 //! - Per-signer limits ([`LimitRule`]): the initiator moves at most
 //!   `entry_max` per transaction and `period_max` per period, where the
 //!   period of a timestamp is `timestamp / period`. The committed state keeps
@@ -32,11 +33,11 @@ use super::Violation;
 use crate::balances::{Halt, PolicyState};
 use crate::entry::{Entry, SIGNATURE_BYTES, SIGNER_BYTES};
 use crate::policy::{ApprovalRule, CounterpartyRule, LedgerRule, LimitRule};
-use crate::state::{Spend, State};
+use crate::state::Spend;
 use crate::{ONBOARDING_ACCOUNTS_MAX, STATE_ACCOUNTS_MAX, STATE_SIGNERS_MAX};
 
 /// Domain separator of approval signatures.
-pub const APPROVAL_DOMAIN: [u8; 8] = *b"arbor/a1";
+pub const APPROVAL_DOMAIN: [u8; 8] = *b"arbor/a2";
 /// Bytes of an approval field: approver key ID and signature.
 pub const APPROVAL_BYTES: usize = SIGNER_BYTES + SIGNATURE_BYTES;
 /// Bytes of a field header (tag u16, len u16).
@@ -92,23 +93,24 @@ pub fn check_approval(
 }
 
 /// The signer's spend after a transaction of `amount` at `timestamp`.
-pub fn plan_limit(
+pub fn plan_limit<S: PolicyState>(
     rule: &LimitRule,
-    state: &State,
+    state: &S,
     signer: &[u8; SIGNER_BYTES],
     timestamp: u64,
     amount: u128,
-) -> Result<Spend, Violation> {
+) -> Result<Spend, Halt> {
     assert!(rule.period > 0 && amount > 0);
     if amount > u128::from(rule.entry_max) {
-        return Err(Violation::LimitPerEntry);
+        return Err(Violation::LimitPerEntry.into());
     }
-    let before = state.spend(signer);
+    let record = state.signer(signer)?;
+    let before = record.spend;
     let period = timestamp / rule.period;
     let carried = if before.spent == 0 {
-        // A signer with a manifest sequence number already has a record.
-        if state.seq(signer) == 0 && state.signers_count() >= STATE_SIGNERS_MAX as usize {
-            return Err(Violation::SignersTooMany);
+        // A signer with a sequence number already has a record.
+        if !record.present() && state.signer_count() >= STATE_SIGNERS_MAX as usize {
+            return Err(Violation::SignersTooMany.into());
         }
         0
     } else if before.period == period {
@@ -118,11 +120,11 @@ pub fn plan_limit(
     } else {
         // The time rule keeps timestamps monotonic, so this needs a state
         // carried over from a policy without one. Never restart a period.
-        return Err(Violation::TimestampNotMonotonic);
+        return Err(Violation::TimestampNotMonotonic.into());
     };
     let spent = u128::from(carried) + amount;
     if spent > u128::from(rule.period_max) {
-        return Err(Violation::LimitPerPeriod);
+        return Err(Violation::LimitPerPeriod.into());
     }
     Ok(Spend {
         period,

@@ -8,8 +8,8 @@ use arbor_chain::{
 use arbor_core::{AppendStatement, CommittedEntry, CompactRange, EntriesNew, LeafMode};
 use arbor_policy::rules::ledger::{encode_postings, Posting, Side};
 use arbor_policy::{
-    EntryBuilder, LedgerRule, Policy, Rejection, SignerKey, SignerRule, State, TimeRule, Violation,
-    Window,
+    EntryBuilder, LedgerRule, OriginId, Policy, Rejection, SignerKey, SignerRule, State, TimeRule,
+    Violation, Window,
 };
 use ed25519_dalek::{Signer, SigningKey};
 
@@ -28,7 +28,7 @@ fn policy(key: &SigningKey) -> Policy {
             issuers: vec![ISSUER],
         }),
         manifest: None,
-        ..Policy::default()
+        ..Policy::new(ORIGIN)
     }
 }
 
@@ -51,23 +51,31 @@ fn committed(entries: Vec<Vec<u8>>) -> EntriesNew {
     )
 }
 
+const ORIGIN: &str = "example.com/chain";
+
+/// Entries 0 through `count - 1` by `key`, its first `count` signed messages.
 fn raw_entries(key: &SigningKey, count: u64) -> Vec<Vec<u8>> {
-    (0..count)
-        .map(|i| {
-            let (from, to) = if i % 2 == 0 { (ISSUER, 1) } else { (1, 2) };
-            let posting = |account, side| Posting {
-                account,
-                side,
-                amount: 10,
-            };
-            EntryBuilder::new(100 + i)
-                .field(
-                    TAG_POSTINGS,
-                    encode_postings(&[posting(from, Side::Debit), posting(to, Side::Credit)]),
-                )
-                .build(&key.verifying_key().to_bytes(), |m| key.sign(m).to_bytes())
-        })
-        .collect()
+    (0..count).map(|i| raw_entry(key, i, i + 1)).collect()
+}
+
+/// Entry `i`, signed by `key` as its `seq`th message.
+fn raw_entry(key: &SigningKey, i: u64, seq: u64) -> Vec<u8> {
+    let (from, to) = if i.is_multiple_of(2) {
+        (ISSUER, 1)
+    } else {
+        (1, 2)
+    };
+    let posting = |account, side| Posting {
+        account,
+        side,
+        amount: 10,
+    };
+    EntryBuilder::new(OriginId::of(ORIGIN), seq, 100 + i)
+        .field(
+            TAG_POSTINGS,
+            encode_postings(&[posting(from, Side::Debit), posting(to, Side::Credit)]),
+        )
+        .build(&key.verifying_key().to_bytes(), |m| key.sign(m).to_bytes())
 }
 
 const WINDOW: Window = Window {
@@ -329,7 +337,7 @@ fn plan_reports_violations_by_batch_index_across_chunk_boundaries() {
     let key = SigningKey::from_bytes(&[1; 32]);
     let policy = policy(&key);
     let mut raw = raw_entries(&key, 6);
-    raw[4] = EntryBuilder::new(103)
+    raw[4] = EntryBuilder::new(OriginId::of(ORIGIN), 5, 103)
         .field(
             TAG_POSTINGS,
             encode_postings(&[
@@ -400,10 +408,16 @@ fn policy_switches_only_at_a_proven_transition() {
 
     // Entries 100..=102 by key 1, the revocation at 103, then 104..=105 by key 0.
     let mut raw = raw_entries(&keys[1], 3);
-    raw.push(build_transition(103, &old.id(), &new.encode(), 103, |m| {
-        vec![(admin.verifying_key().to_bytes(), admin.sign(m).to_bytes())]
-    }));
-    raw.extend(raw_entries(&keys[0], 6).into_iter().skip(4));
+    raw.push(build_transition(
+        &old.origin_id(),
+        103,
+        &old.id(),
+        &new.encode(),
+        103,
+        |m| vec![(admin.verifying_key().to_bytes(), admin.sign(m).to_bytes())],
+    ));
+    // Key 0's first two signed messages.
+    raw.extend((4..6).map(|i| raw_entry(&keys[0], i, i - 3)));
     let plan = plan_chunks(
         &CompactRange::new(),
         Some(carry(&old)),

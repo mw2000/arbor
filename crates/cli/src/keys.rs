@@ -250,9 +250,10 @@ mod tests {
 
             let policy = arbor_policy::Policy {
                 signer: Some(arbor_policy::SignerRule::new(vec![signer.public_key()])),
-                ..Default::default()
+                ..arbor_policy::Policy::new("example.com/keys")
             };
-            let leaf = loaded.sign(&EntryBuilder::new(5).field(1, b"x".to_vec()));
+            let leaf =
+                loaded.sign(&EntryBuilder::new(policy.origin_id(), 1, 5).field(1, b"x".to_vec()));
             let result = arbor_policy::check_batch(
                 &policy.encode(),
                 arbor_policy::State::default(),

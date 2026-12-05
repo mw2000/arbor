@@ -14,9 +14,10 @@
 //! unknown versions, and bound every size before allocating, because these
 //! files come from untrusted parties.
 //!
-//! This crate only encodes and decodes. It checks shapes and limits, never
-//! signatures or proofs: `arbor-verify` checks the Jolt proof, and the `arbor`
-//! CLI (`crates/cli`) checks anchors and chains.
+//! This crate encodes and decodes. It checks shapes and limits, and that a
+//! proof's policy governs its anchored log ([`ProofFile::check_origin`]),
+//! never signatures or proofs: `arbor-verify` checks the Jolt proof, and the
+//! `arbor` CLI (`crates/cli`) checks anchors and chains.
 
 #[cfg(feature = "disclosure")]
 mod disclosure;
@@ -90,6 +91,13 @@ pub enum FormatError {
     },
 }
 
+/// The origin of a `trillian://host:port/<log id>` locator
+/// ([`arbor_policy::trillian_origin`]); `None` for any other locator.
+pub fn trillian_locator_origin(locator: &str) -> Option<String> {
+    let (_, id) = locator.strip_prefix("trillian://")?.rsplit_once('/')?;
+    Some(arbor_policy::trillian_origin(id.parse().ok()?))
+}
+
 /// What ties a statement's `root_new` to a tree head the log committed to.
 ///
 /// `consistency` proves that the tree of `statement.tree_size_new` leaves
@@ -117,6 +125,19 @@ pub enum Anchor {
 }
 
 impl Anchor {
+    /// The log origin this anchor names: a checkpoint's first line, or
+    /// `trillian/<log id>` from a Trillian locator
+    /// ([`arbor_policy::trillian_origin`]). `None` when it names none.
+    pub fn origin(&self) -> Option<String> {
+        match self {
+            Anchor::Checkpoint { note, .. } => {
+                let origin = note.split('\n').next()?;
+                arbor_policy::origin_valid(origin).then(|| origin.to_string())
+            }
+            Anchor::TrillianLogRoot { log, .. } => trillian_locator_origin(log),
+        }
+    }
+
     pub fn consistency(&self) -> &[Hash] {
         match self {
             Anchor::Checkpoint { consistency, .. }
@@ -148,6 +169,45 @@ pub struct ProofFile {
 }
 
 impl ProofFile {
+    /// The policy this proof checked, from the bytes it carries, which must
+    /// decode and hash to the statement's `policy_id`. `None` when the
+    /// statement has no policy.
+    pub fn policy(&self) -> Result<Option<arbor_policy::Policy>, String> {
+        let Some(statement) = self.statement.policy else {
+            return Ok(None);
+        };
+        let bytes = self
+            .policy_bytes
+            .as_deref()
+            .ok_or("the proof carries no policy bytes")?;
+        if arbor_policy::PolicyId::of_bytes(bytes).0 != statement.policy_id {
+            return Err("the policy bytes are not the statement's policy_id".into());
+        }
+        let policy = arbor_policy::Policy::decode(bytes)
+            .map_err(|e| format!("the policy bytes do not decode: {e:?}"))?;
+        Ok(Some(policy))
+    }
+
+    /// Checks that the policy this proof checked governs the anchored log:
+    /// its origin is the anchor's. Signed entries name the policy's origin,
+    /// so without this an operator could replay another log's signed entries
+    /// under a policy that names that log. Passes when the proof has no
+    /// policy or no anchor; auditors then compare [`ProofFile::policy`]'s
+    /// origin with the log they check the head against.
+    pub fn check_origin(&self) -> Result<(), String> {
+        let (Some(policy), Some(anchor)) = (self.policy()?, &self.anchor) else {
+            return Ok(());
+        };
+        let log = anchor.origin().ok_or("the anchor names no log origin")?;
+        if policy.origin != log {
+            return Err(format!(
+                "the policy governs log {:?}, but the anchor is log {log:?}",
+                policy.origin
+            ));
+        }
+        Ok(())
+    }
+
     /// The bundle `arbor_verify::Verifier::verify_append` takes.
     pub fn append_proof(&self) -> AppendProof {
         AppendProof::new(self.statement, self.proof_bytes.clone())
@@ -635,6 +695,54 @@ mod tests {
         assert_eq!(ReceiptFile::from_json(json.as_bytes()).unwrap(), receipt);
         assert_eq!(receipt.entry_receipt().inclusion.tree_size, 5);
         assert_eq!(receipt.entry_receipt().nonce, Some([7; 32]));
+    }
+
+    #[test]
+    fn the_policy_must_govern_the_anchored_log() {
+        // F3. Catches a verifier that trusts the policy's origin without
+        // comparing it with the log the proof is anchored to: an operator of
+        // log B running a policy that names log A could replay A's signed
+        // entries into B.
+        let with_policy = |origin: &str, anchor: Anchor| {
+            let bytes = arbor_policy::Policy::new(origin).encode();
+            let mut file = sample();
+            let policy = file.statement.policy.as_mut().unwrap();
+            policy.policy_id = arbor_policy::PolicyId::of_bytes(&bytes).0;
+            file.policy_bytes = Some(bytes);
+            file.anchor = Some(anchor);
+            file
+        };
+        let checkpoint = sample().anchor.unwrap();
+        let trillian = Anchor::TrillianLogRoot {
+            log: "trillian://localhost:8090/42".into(),
+            log_root: vec![],
+            consistency: vec![],
+        };
+        assert_eq!(checkpoint.origin().as_deref(), Some("example.com/log"));
+        assert_eq!(trillian.origin().as_deref(), Some("trillian/42"));
+        assert_eq!(
+            with_policy("example.com/log", checkpoint.clone()).check_origin(),
+            Ok(())
+        );
+        assert_eq!(
+            with_policy("trillian/42", trillian.clone()).check_origin(),
+            Ok(())
+        );
+        for (origin, anchor) in [
+            ("example.com/other", checkpoint.clone()),
+            ("example.com/log/", checkpoint.clone()),
+            ("trillian/43", trillian.clone()),
+            ("example.com/log", trillian),
+        ] {
+            let file = with_policy(origin, anchor);
+            assert!(file.check_origin().is_err(), "{origin}");
+        }
+        // Bytes that are not the statement's policy prove nothing.
+        let mut swapped = with_policy("example.com/log", checkpoint);
+        swapped.statement.policy.as_mut().unwrap().policy_id = [3; 32];
+        assert!(swapped.check_origin().is_err());
+        swapped.policy_bytes = None;
+        assert!(swapped.check_origin().is_err());
     }
 
     #[test]

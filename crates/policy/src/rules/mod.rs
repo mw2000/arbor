@@ -19,6 +19,12 @@ use crate::codec::DecodeError;
 pub enum Violation {
     /// The entry envelope is malformed.
     EntryMalformed(DecodeError),
+    /// An entry, manifest, or transition was made for another log: its
+    /// origin ID is not the policy's.
+    OriginMismatch,
+    /// A signed entry's sequence number is not above its signer's last one:
+    /// a replayed or reordered entry.
+    EntrySequence,
     /// The signer's key is not on the allowlist.
     SignerNotAllowed,
     /// An allowlisted key is not a valid public key.
@@ -56,13 +62,14 @@ pub enum Violation {
     ManifestPolicyMismatch,
     /// A manifest covers no entries or more than the policy's `entries_max`.
     ManifestCount,
-    /// A manifest's sequence number is not exactly its signer's previous one plus 1.
+    /// A manifest's sequence number is not above its signer's previous one.
     ManifestSequence,
     /// A manifest's time is outside the batch window.
     ManifestTimeOutsideWindow,
     /// A covered entry names a signer other than its manifest's.
     ManifestSignerMismatch,
-    /// A covered entry carries a signature of its own; covered entries carry zeros.
+    /// A covered entry carries a signature or a sequence number of its own;
+    /// covered entries carry zeros.
     ManifestEntrySigned,
     /// A covered entry is timestamped after its manifest was signed.
     ManifestEntryLate,
@@ -70,8 +77,10 @@ pub enum Violation {
     ManifestDigest,
     /// An entry under a manifest came without its leaf commitment (a plain log).
     ManifestNeedsCommitment,
-    /// The state would exceed `STATE_SIGNERS_MAX` manifest signers, or
-    /// signers with tracked spending.
+    /// The state is full: a new signer would exceed `STATE_SIGNERS_MAX`
+    /// signers with a sequence number or tracked spending. Records are never
+    /// evicted, since dropping a sequence number would let its signer's old
+    /// messages be replayed.
     SignersTooMany,
     /// A transaction above the two-person threshold carries no approval.
     ApprovalMissing,
@@ -101,6 +110,8 @@ pub enum Violation {
     TransitionMalformed(DecodeError),
     /// The transition starts from a policy other than the one in force.
     TransitionPolicyMismatch,
+    /// The new policy names another log origin. A log keeps its origin.
+    TransitionOriginChanged,
     /// The new policy is not canonical, or does not hash to `policy_id_new`.
     TransitionPolicyInvalid,
     /// The transition's time is outside the batch window.

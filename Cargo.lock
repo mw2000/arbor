@@ -633,6 +633,7 @@ version = "0.1.0"
 dependencies = [
  "arbor-core",
  "arbor-disclosure",
+ "arbor-policy",
  "base64",
  "jolt-sdk",
  "serde",

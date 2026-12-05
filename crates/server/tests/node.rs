@@ -497,7 +497,9 @@ mod policy {
     use super::*;
     use arbor_chain::{check_links, ChainHead, ChainRules, PolicyRequirement};
     use arbor_policy::rules::ledger::{encode_postings, Posting, Side};
-    use arbor_policy::{EntryBuilder, LedgerRule, Policy, SignerKey, SignerRule, TimeRule, Window};
+    use arbor_policy::{
+        EntryBuilder, LedgerRule, OriginId, Policy, SignerKey, SignerRule, TimeRule, Window,
+    };
     use arbor_server::node::{Incident, NodeError, PolicyConfig};
     use ed25519_dalek::{Signer, SigningKey};
 
@@ -520,18 +522,22 @@ mod policy {
                 issuers: vec![ISSUER],
             }),
             manifest: None,
-            ..Policy::default()
+            ..Policy::new(ORIGIN)
         }
     }
 
-    /// Entry i moves 10 from `from` to `to` at timestamp `timestamp`.
+    const ORIGIN: &str = "example.com/node";
+
+    /// Moves 10 from `from` to `to` at `timestamp`. Each test's timestamps
+    /// count up from 100 by one per signed message, so the signer's sequence
+    /// number is `timestamp - 99`.
     fn transfer(key: &SigningKey, timestamp: u64, from: u64, to: u64) -> Vec<u8> {
         let posting = |account, side| Posting {
             account,
             side,
             amount: 10,
         };
-        EntryBuilder::new(timestamp)
+        EntryBuilder::new(OriginId::of(ORIGIN), timestamp - 99, timestamp)
             .field(
                 TAG_POSTINGS,
                 encode_postings(&[posting(from, Side::Debit), posting(to, Side::Credit)]),

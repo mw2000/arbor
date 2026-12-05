@@ -18,14 +18,15 @@ use arbor_disclosure::{
 use arbor_policy::rules::ledger::{encode_postings, Posting, Side};
 use arbor_policy::transition::build_transition;
 use arbor_policy::{
-    build_manifest, open_for_batch, EntryBuilder, LedgerRule, ManifestRule, PartialState, Policy,
-    SchemaRule, SignerKey, SignerRule, State, TimeRule, Window,
+    build_manifest, open_for_batch, EntryBuilder, LedgerRule, ManifestRule, OriginId, PartialState,
+    Policy, SchemaRule, SignerKey, SignerRule, State, TimeRule, Window,
 };
 use arbor_proof_file::{DisclosureFile, ProofFile, ReceiptFile};
 use ed25519_dalek::{Signer, SigningKey};
 
 const POSTINGS_TAG: u16 = 3;
 const ACCOUNTS: u64 = 12;
+const ORIGIN: &str = "fuzz.arbor/log";
 
 fn main() {
     let dir = std::env::args().nth(1).expect("corpus directory");
@@ -39,7 +40,7 @@ fn main() {
             postings_tag: POSTINGS_TAG,
             issuers: vec![],
         }),
-        ..Policy::default()
+        ..Policy::new(ORIGIN)
     };
     let signed = Policy {
         signer: Some(SignerRule::new(vec![SignerKey::Ed25519(signer)])),
@@ -54,13 +55,14 @@ fn main() {
             fields: vec![],
         }),
         time: Some(TimeRule { strict: false }),
-        ..Policy::default()
+        ..Policy::new(ORIGIN)
     };
     let mut state = State::default();
     for account in 0..ACCOUNTS {
         state.set_balance(account, 100).unwrap();
     }
-    let transfer = |t: u64, covered: bool| {
+    // Transfer `t` is the signer's `t`th signed message; covered ones carry 0.
+    let transfer_in = |origin: &str, t: u64, covered: bool| {
         let postings = encode_postings(&[
             Posting {
                 account: t % ACCOUNTS,
@@ -73,13 +75,15 @@ fn main() {
                 amount: 1,
             },
         ]);
-        let builder = EntryBuilder::new(t).field(POSTINGS_TAG, postings);
+        let seq = if covered { 0 } else { t };
+        let builder = EntryBuilder::new(OriginId::of(origin), seq, t).field(POSTINGS_TAG, postings);
         if covered {
             builder.build(&signer, |_| [0; 64])
         } else {
             builder.build(&signer, |m| sign(m))
         }
     };
+    let transfer = |t: u64, covered: bool| transfer_in(ORIGIN, t, covered);
     let committed = |entries: Vec<Vec<u8>>| {
         entries
             .into_iter()
@@ -95,17 +99,39 @@ fn main() {
     let transfers = committed((1..=6).map(|t| transfer(t, false)).collect());
     let covered = committed((1..=3).map(|t| transfer(t, true)).collect());
     let digest: Vec<_> = covered.iter().map(CommittedEntry::leaf).collect();
-    let manifest = build_manifest(&signed.id(), &signer, 1, 3, &digest, |m| sign(m));
+    let manifest = build_manifest(
+        &signed.origin_id(),
+        &signed.id(),
+        &signer,
+        1,
+        3,
+        &digest,
+        |m| sign(m),
+    );
     let mut manifested = committed(vec![manifest.clone()]);
     manifested.extend(covered);
     let schema_entries = committed(
         (1..=3)
-            .map(|t| EntryBuilder::new(t).build(&signer, |m| sign(m)))
+            .map(|t| EntryBuilder::new(OriginId::of(ORIGIN), t, t).build(&signer, |m| sign(m)))
             .collect(),
     );
-    let transition = build_transition(5, &ledger.id(), &schema.encode(), 5, |_| {
-        vec![([1; 32], [2; 64])]
-    });
+    // Replays the policy must reject: a transfer appended twice (F1), and
+    // transfers signed for another log (F3).
+    let mut doubled = transfers.clone();
+    doubled.push(doubled[2].clone());
+    let foreign = committed(
+        (1..=3)
+            .map(|t| transfer_in("other.arbor/log", t, false))
+            .collect(),
+    );
+    let transition = build_transition(
+        &ledger.origin_id(),
+        5,
+        &ledger.id(),
+        &schema.encode(),
+        5,
+        |_| vec![([1; 32], [2; 64])],
+    );
 
     let mut tree = CompactRange::new();
     for i in 0..5u8 {
@@ -136,6 +162,18 @@ fn main() {
         ),
         witness(
             EntriesNew::Committed(manifested.clone()),
+            Some((&signed, state.encode())),
+        ),
+        witness(
+            EntriesNew::Committed(transfers.clone()),
+            Some((&signed, state.encode())),
+        ),
+        witness(
+            EntriesNew::Committed(doubled),
+            Some((&signed, state.encode())),
+        ),
+        witness(
+            EntriesNew::Committed(foreign),
             Some((&signed, state.encode())),
         ),
         witness(
@@ -173,7 +211,7 @@ fn main() {
         &[[3].as_slice(), &PartialState::open(&state, &[3]).encode()].concat(),
     );
 
-    for (i, policy) in [&ledger, &signed, &schema, &Policy::default()]
+    for (i, policy) in [&ledger, &signed, &schema, &Policy::new(ORIGIN)]
         .into_iter()
         .enumerate()
     {

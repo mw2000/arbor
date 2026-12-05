@@ -186,16 +186,19 @@ fn prove_append(witness: jolt::PrivateInput<AppendWitness>) -> AppendStatement {
 mod tests {
     use super::*;
     use arbor_core::CompactRange;
-    use arbor_policy::{EntryBuilder, Policy, State, TimeRule, Violation};
+    use arbor_policy::{EntryBuilder, OriginId, Policy, State, TimeRule, Violation};
 
+    const ORIGIN: &str = "example.com/guest";
+
+    /// Unsigned: the policy below has no signer rule, so no sequence number either.
     fn entry(timestamp: u64) -> Vec<u8> {
-        EntryBuilder::new(timestamp).build(&[0; 32], |_| [0; 64])
+        EntryBuilder::new(OriginId::of(ORIGIN), 0, timestamp).build(&[0; 32], |_| [0; 64])
     }
 
     fn time_policy_witness(timestamps: &[u64]) -> AppendWitness {
         let policy = Policy {
             time: Some(TimeRule { strict: true }),
-            ..Policy::default()
+            ..Policy::new(ORIGIN)
         };
         AppendWitness {
             frontier_old: vec![],

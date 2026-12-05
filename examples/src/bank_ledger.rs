@@ -45,7 +45,7 @@ use arbor_policy::rules::ledger::{encode_postings, Posting, Side};
 use arbor_policy::transition::build_transition;
 use arbor_policy::{
     ApprovalRule, CounterpartyRule, EntryBuilder, FieldKind, FieldRule, GovernanceRule, LedgerRule,
-    LimitRule, ManifestRule, Policy, SchemaRule, SignerKey, SignerRule, TimeRule, Window,
+    LimitRule, ManifestRule, OriginId, Policy, SchemaRule, SignerKey, SignerRule, TimeRule, Window,
 };
 
 const TAG_MEMO: u16 = 1;
@@ -71,6 +71,8 @@ const MALLORY: u64 = 6666;
 
 /// 2026-12-01T00:00:00Z, the start of this demo's window.
 const DAY_START: u64 = 1_796_083_200;
+/// The log the policy governs: every signed entry and manifest names it.
+const ORIGIN: &str = "bank-a.example/ledger";
 
 /// The treasury manager approves; compliance onboards accounts.
 /// Least time between the board announcing a loosening and its taking effect.
@@ -102,6 +104,7 @@ fn bank_policy(signers: &[&EntrySigner], roles: &Roles, signer_limit: u64) -> Po
         max_len,
     };
     Policy {
+        origin: ORIGIN.into(),
         signer: Some(SignerRule::new(
             signers
                 .iter()
@@ -152,7 +155,7 @@ fn bank_policy(signers: &[&EntrySigner], roles: &Roles, signer_limit: u64) -> Po
 
 fn onboard(seconds: u64, reference: &str, accounts: &[u64]) -> EntryBuilder {
     let changes: Vec<(u64, bool)> = accounts.iter().map(|&a| (a, true)).collect();
-    EntryBuilder::new(DAY_START + seconds)
+    EntryBuilder::new(OriginId::of(ORIGIN), 0, DAY_START + seconds)
         .field(TAG_MEMO, b"KYC complete".to_vec())
         .field(TAG_REFERENCE, reference.as_bytes().to_vec())
         .field(TAG_ONBOARDING, encode_onboarding(&changes))
@@ -166,7 +169,8 @@ fn transfer(
     to: u64,
     cents: u64,
 ) -> EntryBuilder {
-    EntryBuilder::new(DAY_START + seconds)
+    // The signer sets the sequence number when it signs (0 under a manifest).
+    EntryBuilder::new(OriginId::of(ORIGIN), 0, DAY_START + seconds)
         .field(TAG_MEMO, memo.as_bytes().to_vec())
         .field(TAG_REFERENCE, reference.as_bytes().to_vec())
         .field(
@@ -222,7 +226,6 @@ fn main() {
     ))]);
     batch_one.extend(hsm.sign_manifest(
         &policy,
-        1,
         DAY_START + 32_700,
         &[
             transfer(
@@ -259,7 +262,6 @@ fn main() {
     println!("Batch 2: Bob pays a vendor out of the balance batch 1 created (HSM manifest 2)");
     let batch_two = hsm.sign_manifest(
         &policy,
-        2,
         DAY_START + 37_800,
         &[transfer(
             37_800,
@@ -327,9 +329,10 @@ fn main() {
         "  A deposit altered after signing:  {}",
         bank.check(&[forged], window).unwrap_err()
     );
-    let mut slipped = hsm.sign_manifest(
+    // After each rejection the signer asks the log for its last admitted
+    // sequence number, so its next message reuses the rejected one.
+    let mut slipped = hsm.sync(bank.state()).sign_manifest(
         &policy,
-        3,
         DAY_START + 40_200,
         &[transfer(
             40_200,
@@ -361,10 +364,14 @@ fn main() {
     );
     println!(
         "  A $15,000 wire nobody approved:   {}",
-        bank.check(&[teller.sign(&big_deposit(40_300))], window)
-            .unwrap_err()
+        bank.check(
+            &[teller.sync(bank.state()).sign(&big_deposit(40_300))],
+            window
+        )
+        .unwrap_err()
     );
-    let self_approved = teller.approve(big_deposit(40_400), TAG_APPROVAL, &teller);
+    let self_approved =
+        teller.approve(big_deposit(40_400), TAG_APPROVAL, teller.sync(bank.state()));
     println!(
         "  The teller approving its own:     {}",
         bank.check(&[teller.sign(&self_approved)], window)
@@ -374,25 +381,48 @@ fn main() {
     let over_day = transfer(41_000, "TXN-00009", "Transfer", BOB, ALICE, 400_000);
     println!(
         "  The teller past its daily limit:  {}",
-        bank.check(&[teller.sign(&over_day)], window).unwrap_err()
+        bank.check(&[teller.sync(bank.state()).sign(&over_day)], window)
+            .unwrap_err()
     );
     let to_mallory = transfer(41_100, "TXN-00010", "Consulting", BOB, MALLORY, 10_000);
     println!(
         "  Paying an account never onboarded: {}",
-        bank.check(&[teller.sign(&to_mallory)], window).unwrap_err()
+        bank.check(&[teller.sync(bank.state()).sign(&to_mallory)], window)
+            .unwrap_err()
     );
     println!(
         "  The teller onboarding it itself:  {}",
         bank.check(
-            &[teller.sign(&onboard(41_200, "KYC-0002", &[MALLORY]))],
+            &[teller
+                .sync(bank.state())
+                .sign(&onboard(41_200, "KYC-0002", &[MALLORY]))],
             window
         )
         .unwrap_err()
+    );
+    // F1 in docs/soundness.md: on a ledger, a replayed transfer is a double payment.
+    println!(
+        "  The teller's wire, appended again: {}",
+        bank.check_leaves(&batch_one[4..], window).unwrap_err()
+    );
+    // F3: the same signed wire copied into another bank's log, same keys.
+    let other_bank = Operator::new(&Policy {
+        origin: "bank-b.example/ledger".into(),
+        ..policy.clone()
+    });
+    println!(
+        "  That wire sent to another bank:   {}",
+        other_bank
+            .check_leaves(&batch_one[4..], window)
+            .unwrap_err()
     );
     println!(
         "  Replaying batch 1 to the auditor: {}",
         auditor.accept(&proof_one).unwrap_err()
     );
+    for signer in [&hsm, &teller, &compliance] {
+        signer.sync(bank.state());
+    }
     println!();
 
     println!("Batch 4: the teller's key leaks; two board members revoke it at once");
@@ -400,6 +430,7 @@ fn main() {
     let transition =
         |seconds: u64, from: &Policy, to: &Policy, effective: u64, signers: &[&EntrySigner]| {
             build_transition(
+                &from.origin_id(),
                 DAY_START + seconds,
                 &from.id(),
                 &to.encode(),

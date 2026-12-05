@@ -23,12 +23,13 @@ use common::{marker_totals, Captured};
 use arbor_core::CompactRange;
 use arbor_policy::transition::build_transition;
 use arbor_policy::{
-    check_batch, EntryBuilder, GovernanceRule, Policy, SignerKey, SignerRule, State, TimeRule,
-    Window,
+    check_batch, EntryBuilder, GovernanceRule, OriginId, Policy, SignerKey, SignerRule, State,
+    TimeRule, Window,
 };
 use arbor_policy_guest::{analyze_append_with_policy, PolicyAppendInput, PolicyAppendOutput};
 use ed25519_dalek::{Signer as _, SigningKey};
 
+const ORIGIN: &str = "example.com/transitions";
 const ENTRIES_COUNT: u64 = 8;
 const START: u64 = 1_700_000_000;
 const DELAY: u64 = 3_600;
@@ -57,37 +58,48 @@ fn policy(signers: &[u8]) -> Policy {
             quorum: 2,
             delay: DELAY,
         }),
-        ..Policy::default()
+        ..Policy::new(ORIGIN)
     }
 }
 
-fn entry(time: u64) -> Vec<u8> {
+/// Signer 1's `seq`th signed message.
+fn entry(seq: u64, time: u64) -> Vec<u8> {
     let key = key(1);
-    EntryBuilder::new(time).build(&key.verifying_key().to_bytes(), |m| key.sign(m).to_bytes())
+    EntryBuilder::new(OriginId::of(ORIGIN), seq, time)
+        .build(&key.verifying_key().to_bytes(), |m| key.sign(m).to_bytes())
 }
 
 /// `ENTRIES_COUNT` entries from signer 1 starting at `time`, with `middle`
 /// (if any) inserted halfway at its own timestamp.
-fn batch(time: u64, middle: Option<Vec<u8>>) -> Vec<Vec<u8>> {
+/// Signer 1 continues from its sequence number in `state`.
+fn batch(state: &State, time: u64, middle: Option<Vec<u8>>) -> Vec<Vec<u8>> {
     let half = ENTRIES_COUNT / 2;
-    let mut leaves: Vec<Vec<u8>> = (0..half).map(|i| entry(time + i)).collect();
+    let first = state.seq(&key(1).verifying_key().to_bytes()) + 1;
+    let mut leaves: Vec<Vec<u8>> = (0..half).map(|i| entry(first + i, time + i)).collect();
     leaves.extend(middle);
-    leaves.extend((half..ENTRIES_COUNT).map(|i| entry(time + i + 1)));
+    leaves.extend((half..ENTRIES_COUNT).map(|i| entry(first + i, time + i + 1)));
     leaves
 }
 
 fn transition(time: u64, old: &Policy, new: &Policy, effective: u64, admins: &[u8]) -> Vec<u8> {
-    build_transition(time, &old.id(), &new.encode(), effective, |message| {
-        admins
-            .iter()
-            .map(|&a| {
-                (
-                    key(a).verifying_key().to_bytes(),
-                    key(a).sign(message).to_bytes(),
-                )
-            })
-            .collect()
-    })
+    build_transition(
+        &old.origin_id(),
+        time,
+        &old.id(),
+        &new.encode(),
+        effective,
+        |message| {
+            admins
+                .iter()
+                .map(|&a| {
+                    (
+                        key(a).verifying_key().to_bytes(),
+                        key(a).sign(message).to_bytes(),
+                    )
+                })
+                .collect()
+        },
+    )
 }
 
 fn input(policy: &Policy, state: &State, entries: Vec<Vec<u8>>) -> PolicyAppendInput {
@@ -151,7 +163,7 @@ fn transition_cycles() {
     let (_, pending) = native(&input(
         &old,
         &State::default(),
-        batch(START, Some(announce.clone())),
+        batch(&State::default(), START, Some(announce.clone())),
     ));
     assert!(pending.pending.is_some());
     let later = START + DELAY + 10;
@@ -172,7 +184,7 @@ fn transition_cycles() {
     let mut baseline = BTreeMap::new();
     for (name, state, time, middle) in scenarios {
         let has_transition = middle.is_some();
-        let (length, totals) = trace(&log, input(&old, state, batch(time, middle)));
+        let (length, totals) = trace(&log, input(&old, state, batch(state, time, middle)));
         let base = *baseline.entry(state.pending.is_some()).or_insert(length);
         let rule = totals.get("rule_transition").copied().unwrap_or(0);
         assert_eq!(rule > 0, has_transition);

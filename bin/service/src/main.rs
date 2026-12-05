@@ -268,6 +268,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let policy = match &args.policy {
         Some(path) => Some(load_policy(
             path,
+            &log_identity,
             args.policy_not_before,
             args.policy_not_after,
         )?),
@@ -507,8 +508,19 @@ where
 /// Largest policy file the service reads.
 const POLICY_FILE_BYTES_MAX: u64 = 64 * 1024;
 
+/// The log origin a policy for the log the store is bound to must name: a
+/// tile log's checkpoint origin (its vkey's name), or `trillian/<tree id>`.
+fn log_origin(log_identity: &str) -> Option<String> {
+    if let Some(vkey) = log_identity.strip_prefix("tlog-tiles:") {
+        return vkey.split('+').next().map(str::to_string);
+    }
+    let tree_id = log_identity.strip_prefix("trillian:")?.parse().ok()?;
+    Some(arbor_policy::trillian_origin(tree_id))
+}
+
 fn load_policy(
     path: &std::path::Path,
+    log_identity: &str,
     not_before: u64,
     not_after: u64,
 ) -> Result<node::PolicyConfig, Box<dyn std::error::Error>> {
@@ -521,6 +533,17 @@ fn load_policy(
     let policy_bytes = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
     let policy = arbor_policy::Policy::decode(&policy_bytes)
         .map_err(|e| format!("{}: not a canonical policy: {e:?}", path.display()))?;
+    // Signed entries name their policy's origin; a policy for another log
+    // would let that log's signed entries be appended here.
+    let origin = log_origin(log_identity).ok_or("the store's log has no origin")?;
+    if policy.origin != origin {
+        return Err(format!(
+            "refusing to start: {} governs log {:?}, but this service's log is {origin:?}",
+            path.display(),
+            policy.origin
+        )
+        .into());
+    }
     if not_before > not_after {
         return Err("--policy-not-before is after --policy-not-after".into());
     }
@@ -732,6 +755,27 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_policy_for_another_log_is_refused() {
+        // F3: the service must not append signed entries under a policy that
+        // names another log, whose entries could then be replayed here.
+        let dir = std::env::temp_dir().join(format!("arbor-origin-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let write = |origin: &str| {
+            let path = dir.join(format!("{}.policy", origin.replace('/', "_")));
+            std::fs::write(&path, arbor_policy::Policy::new(origin).encode()).unwrap();
+            path
+        };
+        let tiles =
+            "tlog-tiles:example.com/log+33d7b496+AeHTu4Q3hEIMHNqc6fASMsq3rKNx280NI+oO5xCFkkSx";
+        assert!(load_policy(&write("example.com/log"), tiles, 0, 1).is_ok());
+        assert!(load_policy(&write("example.com/other"), tiles, 0, 1).is_err());
+        assert!(load_policy(&write("trillian/42"), "trillian:42", 0, 1).is_ok());
+        assert!(load_policy(&write("trillian/43"), "trillian:42", 0, 1).is_err());
+        assert!(load_policy(&write("example.com/log"), "trillian:42", 0, 1).is_err());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 
     #[test]
     fn prover_flags_need_mtls_or_explicit_plaintext() {

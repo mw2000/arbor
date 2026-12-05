@@ -8,14 +8,18 @@
 //! - every receipt `BatchTree` issues verifies against the statement, and fails
 //!   for a different entry;
 //! - with a policy: a partial state reaches the full state's statement, and
-//!   the incremental `Checker` (admission) agrees with `check_batch` (proving).
+//!   the incremental `Checker` (admission) agrees with `check_batch` (proving);
+//! - replay (F1): under a signer rule, no leaf of an accepted batch is accepted
+//!   again right after it;
+//! - cross-log replay (F3): an accepted batch is rejected under the same
+//!   policy for another log origin.
 #![no_main]
 
 use arbor_core::{
     apply_append, apply_append_committed, verify_receipt, AppendWitness, BatchTree, CommittedEntry,
     EntriesNew,
 };
-use arbor_policy::{check_batch, open_for_batch, Checker, PartialState, State, Window};
+use arbor_policy::{check_batch, open_for_batch, Checker, PartialState, Policy, State, Window};
 use libfuzzer_sys::fuzz_target;
 
 /// Receipts checked per input; each costs a path of hashes.
@@ -92,9 +96,44 @@ fuzz_target!(|data: &[u8]| {
         );
         if let (Ok(()), Ok((_, after))) = (&verdict, &proven) {
             assert!(admitted == *after, "admission reached another state");
+            // Inside an open manifest a leaf is only provisionally accepted
+            // until the digest closes it, so check replays between leaves.
+            if checker.policy().signer.is_some() && after.open.is_none() {
+                // `checker` carries any policy switch, and a rejected leaf
+                // changes neither it nor the state.
+                for leaf in entries {
+                    assert!(
+                        checker.apply(&mut admitted, leaf).is_err(),
+                        "a leaf was accepted twice"
+                    );
+                }
+            }
         }
         if verdict.is_err() {
             assert!(admitted == full, "a rejected submission changed the state");
+        }
+    }
+
+    // The same batch under the same rules for another log never verifies.
+    if let (Ok(_), Ok(mut elsewhere)) = (&proven, Policy::decode(&policy.policy_bytes)) {
+        if !entries.is_empty() {
+            if elsewhere.origin.len() < arbor_policy::ORIGIN_BYTES_MAX as usize {
+                elsewhere.origin.push('x');
+            } else {
+                elsewhere.origin.pop();
+            }
+            let moved = check_batch(
+                &elsewhere.encode(),
+                full.clone(),
+                salt_before,
+                salt_after,
+                window,
+                entries,
+            );
+            assert!(
+                moved.is_err(),
+                "a batch verified under another log's origin"
+            );
         }
     }
 

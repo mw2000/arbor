@@ -23,14 +23,16 @@ use arbor_core::{commit_entry, CommittedEntry};
 use arbor_policy::rules::ledger::{encode_postings, Posting, Side};
 use arbor_policy::{
     build_manifest, check_batch, open_for_batch, Checker, EntryBuilder, LedgerRule, Manifest,
-    ManifestRule, PartialState, Policy, PolicyState, Rejection, Salt, SignerKey, SignerRule, State,
-    StateCommitment, StateError, Statement, TimeRule, Violation, Window,
+    ManifestRule, OriginId, PartialState, Policy, PolicyState, Rejection, Salt, SignerKey,
+    SignerLeaf, SignerRule, State, StateCommitment, StateError, Statement, TimeRule, Violation,
+    Window,
 };
 use ed25519_dalek::{Signer, SigningKey};
 use std::cell::RefCell;
 
 /// Every leaf is opened with the same nonce.
 const NONCE: [u8; 32] = [5; 32];
+const ORIGIN: &str = "example.com/compose";
 
 fn opened(entry: &[u8]) -> CommittedEntry {
     CommittedEntry {
@@ -98,7 +100,7 @@ fn world() -> World {
             issuers: vec![ISSUER],
         }),
         manifest: Some(ManifestRule { entries_max: 4 }),
-        ..Policy::default()
+        ..Policy::new(ORIGIN)
     };
     let bytes = policy.encode();
     World {
@@ -108,7 +110,8 @@ fn world() -> World {
     }
 }
 
-fn transaction(rng: &mut Rng, timestamp: u64) -> EntryBuilder {
+/// A transaction that is its signer's `seq`th signed message (0 when covered).
+fn transaction(rng: &mut Rng, seq: u64, timestamp: u64) -> EntryBuilder {
     // Mostly issuance; sometimes a transfer, which may overdraw.
     let (from, amount) = if rng.one_in(8) {
         (1 + rng.below(4), 1 + rng.below(40))
@@ -129,11 +132,13 @@ fn transaction(rng: &mut Rng, timestamp: u64) -> EntryBuilder {
             amount: credited,
         },
     ];
-    EntryBuilder::new(timestamp).field(TAG_POSTINGS, encode_postings(&postings))
+    EntryBuilder::new(OriginId::of(ORIGIN), seq, timestamp)
+        .field(TAG_POSTINGS, encode_postings(&postings))
 }
 
 /// A random leaf sequence. Timestamps mostly increase; manifests use each
-/// signer's next sequence number unless the generator chooses to break it.
+/// signer's next sequence number unless the generator chooses to break it,
+/// and so do signed entries, which share the counter.
 fn sequence(world: &World, rng: &mut Rng) -> Vec<Vec<u8>> {
     let mut leaves = Vec::new();
     let mut time = 1u64;
@@ -154,7 +159,7 @@ fn sequence(world: &World, rng: &mut Rng) -> Vec<Vec<u8>> {
                 1 + rng.below(4) as usize
             };
             let mut body: Vec<Vec<u8>> = (0..count)
-                .map(|i| transaction(rng, time + i as u64 * 2).build(&id(key), |_| [0; 64]))
+                .map(|i| transaction(rng, 0, time + i as u64 * 2).build(&id(key), |_| [0; 64]))
                 .collect();
             let manifest_time = time + count as u64 * 2;
             seqs[signer] += 1;
@@ -164,6 +169,7 @@ fn sequence(world: &World, rng: &mut Rng) -> Vec<Vec<u8>> {
                 seqs[signer]
             };
             let manifest = build_manifest(
+                &world.policy.origin_id(),
                 &world.policy.id(),
                 &id(key),
                 seq,
@@ -176,13 +182,21 @@ fn sequence(world: &World, rng: &mut Rng) -> Vec<Vec<u8>> {
             );
             if rng.one_in(40) {
                 let victim = rng.below(count as u64) as usize;
-                body[victim] = transaction(rng, time).build(&id(key), |_| [0; 64]);
+                body[victim] = transaction(rng, 0, time).build(&id(key), |_| [0; 64]);
             }
             leaves.push(manifest);
             leaves.extend(body);
             time = manifest_time;
         } else {
-            let builder = transaction(rng, time);
+            // Entries share the signer's counter with its manifests; some
+            // replay the last number or skip one.
+            seqs[signer] += 1;
+            let seq = match rng.below(80) {
+                0 => seqs[signer] - 1,
+                1 => seqs[signer] + 1,
+                _ => seqs[signer],
+            };
+            let builder = transaction(rng, seq, time);
             let bad_signature = rng.one_in(150);
             leaves.push(builder.build(&id(key), |m| {
                 let mut signature = key.sign(m).to_bytes();
@@ -419,6 +433,19 @@ impl PolicyState for Partial {
 
     fn counterparty_count(&self) -> usize {
         self.full.counterparty_count()
+    }
+
+    fn signer(&self, signer: &[u8; 32]) -> Result<SignerLeaf, StateError> {
+        Ok(self.full.signer(signer))
+    }
+
+    fn set_signer(&mut self, leaf: SignerLeaf) -> Result<(), StateError> {
+        self.full.set_signer(leaf).unwrap();
+        Ok(())
+    }
+
+    fn signer_count(&self) -> usize {
+        self.full.signer_count()
     }
 
     fn commit(&self, salt: &Salt) -> StateCommitment {

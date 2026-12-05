@@ -3,7 +3,9 @@ use alloc::vec;
 use alloc::vec::Vec;
 use arbor_core::{CommittedEntry, CompactRange, LeafMode};
 use arbor_policy::rules::ledger::{encode_postings, Posting, Side};
-use arbor_policy::{EntryBuilder, LedgerRule, Policy, Window};
+use arbor_policy::{EntryBuilder, LedgerRule, OriginId, Policy, Window};
+
+const ORIGIN: &str = "example.com/disclosure";
 
 const POSTINGS_TAG: u16 = 7;
 
@@ -34,7 +36,7 @@ fn transfer(timestamp: u64, from: u64, to: u64, amount: u64, kind: &[u8]) -> Vec
             amount,
         },
     ]);
-    EntryBuilder::new(timestamp)
+    EntryBuilder::new(OriginId::of(ORIGIN), 0, timestamp)
         .field(KIND_TAG, kind.to_vec())
         .field(POSTINGS_TAG, postings)
         .build(&[0xAB; 32], |_| [0; 64])
@@ -103,7 +105,7 @@ fn ledger_state() -> (State, Hash, arbor_policy::StateCommitment) {
             postings_tag: POSTINGS_TAG,
             issuers: vec![ISSUER],
         }),
-        ..Policy::default()
+        ..Policy::new(ORIGIN)
     };
     let salt_after = [0x5A; 32];
     let (statement, state) = arbor_policy::check_batch(
@@ -291,7 +293,7 @@ fn volume_and_count_totals_follow_the_filter() {
 fn membership_and_non_membership_of_an_entry_id() {
     let mut log = entries();
     log.push(
-        EntryBuilder::new(140)
+        EntryBuilder::new(OriginId::of(ORIGIN), 0, 140)
             .field(KIND_TAG, b"id-42".to_vec())
             .build(&[0xAB; 32], |_| [0; 64]),
     );

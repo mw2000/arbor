@@ -27,11 +27,12 @@ use arbor_policy::rules::ledger::{encode_postings, Posting, Side};
 use arbor_policy::rules::p256 as p256_rule;
 use arbor_policy::{
     check_batch, ApprovalRule, CounterpartyRule, EntryBuilder, FieldKind, FieldRule, LedgerRule,
-    LimitRule, Policy, SchemaRule, SignerKey, SignerRule, State, TimeRule, Window,
+    LimitRule, OriginId, Policy, SchemaRule, SignerKey, SignerRule, State, TimeRule, Window,
 };
 use arbor_policy_guest::{analyze_append_with_policy, PolicyAppendInput, PolicyAppendOutput};
 use p256::ecdsa::signature::Signer as _;
 
+const ORIGIN: &str = "example.com/controls";
 const TRACE_LENGTH_MAX: u64 = 1 << 24;
 const ISSUER: u64 = 0;
 const TAG_MEMO: u16 = 1;
@@ -80,8 +81,9 @@ struct Bank {
     admin: Signer,
 }
 
+/// Transfer `index`, the teller's `index + 1`th signed message.
 fn transfer(index: u64) -> EntryBuilder {
-    EntryBuilder::new(START + index)
+    EntryBuilder::new(OriginId::of(ORIGIN), index + 1, START + index)
         .field(
             TAG_MEMO,
             format!("Invoice #{index:06} payment").into_bytes(),
@@ -163,7 +165,7 @@ fn policy(bank: &Bank, controls: bool, approval: bool) -> Policy {
             approval_tag: TAG_APPROVAL,
             approvers: sorted(vec![bank.manager.id()]),
         }),
-        ..Policy::default()
+        ..Policy::new(ORIGIN)
     }
 }
 
@@ -172,7 +174,7 @@ fn entries(bank: &Bank, policy: &Policy, count: u64) -> Vec<Vec<u8>> {
     if policy.counterparty.is_some() {
         entries.push(
             bank.admin.sign(
-                &EntryBuilder::new(START - 1)
+                &EntryBuilder::new(OriginId::of(ORIGIN), 1, START - 1)
                     .field(TAG_MEMO, b"KYC batch".to_vec())
                     .field(TAG_REFERENCE, b"KYC-1".to_vec())
                     .field(
@@ -313,14 +315,14 @@ fn guest_rejects_control_breaches_like_native() {
     let n = flipped.len();
     flipped[n - 64..].copy_from_slice(&bank.teller.sign_bytes(&message));
     let unapproved = bank.teller.sign(&transfer(0));
-    let not_onboarded = bank.teller.sign(&transfer(8).approve(
+    let not_onboarded = bank.teller.sign(&transfer(8).with_seq(1).approve(
         TAG_APPROVAL,
         &bank.teller.id(),
         &bank.manager.id(),
         |m| bank.manager.sign_bytes(m),
     ));
     let rogue_kyc = bank.teller.sign(
-        &EntryBuilder::new(START - 1)
+        &EntryBuilder::new(OriginId::of(ORIGIN), 1, START - 1)
             .field(TAG_MEMO, b"KYC".to_vec())
             .field(TAG_REFERENCE, b"KYC-2".to_vec())
             .field(TAG_ONBOARDING, encode_onboarding(&[(1, true)])),

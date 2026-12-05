@@ -22,7 +22,7 @@
 use arbor_core::{hash_rfc6962_leaf, Hash};
 use arbor_examples::policy::{setup, EntrySigner, Operator};
 use arbor_policy::{
-    EntryBuilder, FieldKind, FieldRule, Policy, SchemaRule, SignerRule, TimeRule, Window,
+    EntryBuilder, FieldKind, FieldRule, OriginId, Policy, SchemaRule, SignerRule, TimeRule, Window,
 };
 use arbor_proof_file::ProofFile;
 use arbor_tiles::testing::{root, sign_checkpoint, TestLog};
@@ -34,6 +34,8 @@ use arbor_witness::{AddRequest, AppendVerifier, AttestConfig, MemoryStore, Witne
 /// 2026-12-01T00:00:00Z.
 const DAY_START: u64 = 1_796_083_200;
 const NOW_S: u64 = DAY_START + 86_400;
+/// The log the policy governs.
+const ORIGIN: &str = "example.com/attested-log";
 
 fn policy(signer: &EntrySigner, max_entry_bytes: u32) -> Policy {
     Policy {
@@ -52,12 +54,13 @@ fn policy(signer: &EntrySigner, max_entry_bytes: u32) -> Policy {
         time: Some(TimeRule { strict: true }),
         ledger: None,
         manifest: None,
-        ..Policy::default()
+        ..Policy::new(ORIGIN)
     }
 }
 
 fn event(signer: &EntrySigner, seconds: u64, text: &str) -> Vec<u8> {
-    signer.sign(&EntryBuilder::new(DAY_START + seconds).field(1, text.as_bytes().to_vec()))
+    let entry = EntryBuilder::new(OriginId::of(ORIGIN), 0, DAY_START + seconds);
+    signer.sign(&entry.field(1, text.as_bytes().to_vec()))
 }
 
 /// The log operator's view: entries' leaf hashes, for checkpoints and proofs.

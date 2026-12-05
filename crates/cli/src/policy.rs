@@ -1,6 +1,6 @@
 //! `arbor policy create` and `arbor policy show`.
 //!
-//! A policy file holds the canonical policy bytes (`arbor/p1`): the exact
+//! A policy file holds the canonical policy bytes (`arbor/p2`): the exact
 //! bytes the guest checks and whose hash is the policy_id in every proof.
 
 use std::path::PathBuf;
@@ -34,11 +34,18 @@ pub enum PolicyCommand {
 pub struct CreateArgs {
     #[arg(long)]
     out: PathBuf,
+    /// The log this policy governs, as in its checkpoints, such as
+    /// example.com/ledger. Every signed entry and manifest names it, so
+    /// nothing signed for one log is accepted by another.
+    #[arg(long)]
+    origin: String,
     /// An allowed signer: a public key (p256:HEX, ed25519:HEX, PEM) or a file with one (repeatable).
     #[arg(long = "signer", value_name = "KEY")]
     signers: Vec<String>,
-    /// Timestamps must be inside the batch window and `strict`ly increasing or `non-decreasing`.
-    #[arg(long, value_name = "strict|non-decreasing")]
+    /// Timestamps must be inside the batch window and `strict`ly increasing
+    /// or `non-decreasing`, or are not checked (`none`). Default: strict when
+    /// there is a signer or ledger rule, else none.
+    #[arg(long, value_name = "strict|non-decreasing|none")]
     time: Option<String>,
     /// A schema field, TAG:ascii|bytes:MIN:MAX[:optional] (repeatable).
     #[arg(long = "field", value_name = "TAG:KIND:MIN:MAX")]
@@ -100,7 +107,13 @@ pub fn run(command: PolicyCommand) -> Result<(), String> {
 }
 
 fn build(args: &CreateArgs) -> Result<Policy, String> {
-    let mut policy = Policy::default();
+    if !arbor_policy::origin_valid(&args.origin) {
+        return Err(format!(
+            "--origin {:?}: use 1 to 255 printable ASCII bytes without spaces",
+            args.origin
+        ));
+    }
+    let mut policy = Policy::new(&args.origin);
     if !args.signers.is_empty() {
         let mut keys = Vec::with_capacity(args.signers.len());
         for signer in &args.signers {
@@ -124,10 +137,14 @@ fn build(args: &CreateArgs) -> Result<Policy, String> {
         });
     }
     policy.time = match args.time.as_deref() {
-        None => None,
+        None | Some("none") => None,
         Some("strict") => Some(TimeRule { strict: true }),
         Some("non-decreasing") => Some(TimeRule { strict: false }),
-        Some(other) => return Err(format!("--time {other:?}: use strict or non-decreasing")),
+        Some(other) => {
+            return Err(format!(
+                "--time {other:?}: use strict, non-decreasing, or none"
+            ))
+        }
     };
     if let Some(tag) = args.ledger_tag {
         let mut issuers = args.issuers.clone();
@@ -138,6 +155,11 @@ fn build(args: &CreateArgs) -> Result<Policy, String> {
         });
     } else if !args.issuers.is_empty() {
         return Err("--issuer needs --ledger-tag".into());
+    }
+    // Defense in depth against replays: sequence numbers already stop a
+    // signed entry from being appended twice.
+    if args.time.is_none() && (policy.signer.is_some() || policy.ledger.is_some()) {
+        policy.time = Some(TimeRule { strict: true });
     }
     policy.manifest = args
         .manifest_entries_max
@@ -217,7 +239,11 @@ fn key_text(key: &SignerKey) -> String {
 }
 
 pub fn describe(policy: &Policy) -> String {
-    let mut out = format!("policy_id {}\n", hex(&policy.id().0));
+    let mut out = format!(
+        "policy_id {}\norigin    {}\n",
+        hex(&policy.id().0),
+        policy.origin
+    );
     match &policy.signer {
         Some(rule) => {
             out.push_str(&format!("signer    one of {} keys:\n", rule.keys.len()));
@@ -286,6 +312,7 @@ pub fn describe(policy: &Policy) -> String {
 fn describe_json(policy: &Policy) -> serde_json::Value {
     serde_json::json!({
         "policy_id": hex(&policy.id().0),
+        "origin": policy.origin,
         "signers": policy.signer.as_ref().map(|r| r.keys.iter().map(format_public_key).collect::<Vec<_>>()),
         "schema": policy.schema.as_ref().map(|r| serde_json::json!({
             "max_entry_bytes": r.max_entry_bytes,

@@ -23,8 +23,8 @@ use arbor_core::{CommittedEntry, CompactRange, EntriesNew, LeafMode};
 use arbor_policy::rules::ledger::{encode_postings, Posting, Side};
 use arbor_policy::rules::p256 as p256_rule;
 use arbor_policy::{
-    EntryBuilder, FieldKind, FieldRule, LedgerRule, Policy, SchemaRule, SignerKey, SignerRule,
-    State, TimeRule, Window,
+    EntryBuilder, FieldKind, FieldRule, LedgerRule, OriginId, Policy, SchemaRule, SignerKey,
+    SignerRule, State, TimeRule, Window,
 };
 use arbor_verify::Verifier;
 
@@ -102,7 +102,7 @@ fn policy(key: &SignerKey) -> Policy {
             issuers: vec![ISSUER],
         }),
         manifest: None,
-        ..Policy::default()
+        ..Policy::new("example.com/prove-chain")
     }
 }
 
@@ -116,20 +116,25 @@ fn entries(key: &p256::ecdsa::SigningKey, count: usize) -> Vec<Vec<u8>> {
                 side,
                 amount: 150_000,
             };
-            EntryBuilder::new(1_700_000_000 + i)
-                .field(1, format!("Invoice #{i:06} payment").into_bytes())
-                .field(2, format!("TXN-2026-{i:05}").into_bytes())
-                .field(
-                    3,
-                    encode_postings(&[
-                        posting(ISSUER, Side::Debit),
-                        posting(1 + i % 8, Side::Credit),
-                    ]),
-                )
-                .build(&id, |message| {
-                    let signature: p256::ecdsa::Signature = key.sign(message);
-                    p256_rule::normalize_s(&signature.to_bytes().into())
-                })
+            // One signer, so entry `i` is its `i + 1`th signed message.
+            EntryBuilder::new(
+                OriginId::of("example.com/prove-chain"),
+                i + 1,
+                1_700_000_000 + i,
+            )
+            .field(1, format!("Invoice #{i:06} payment").into_bytes())
+            .field(2, format!("TXN-2026-{i:05}").into_bytes())
+            .field(
+                3,
+                encode_postings(&[
+                    posting(ISSUER, Side::Debit),
+                    posting(1 + i % 8, Side::Credit),
+                ]),
+            )
+            .build(&id, |message| {
+                let signature: p256::ecdsa::Signature = key.sign(message);
+                p256_rule::normalize_s(&signature.to_bytes().into())
+            })
         })
         .collect()
 }

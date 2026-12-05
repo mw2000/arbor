@@ -93,7 +93,7 @@ external cash, may go negative.
 ```sh
 arbor keys generate --scheme p256 --out hsm.key
 arbor keys generate --scheme ed25519 --out teller.key
-arbor policy create --out bank.policy --signer hsm.key.pub --signer teller.key.pub \
+arbor policy create --out bank.policy --origin "${LOG_KEY%%+*}" --signer hsm.key.pub --signer teller.key.pub \
   --field 1:ascii:1:64 --field 3:bytes:1:273 --time strict --ledger-tag 3 --issuer 0
 ```
 
@@ -101,9 +101,9 @@ arbor policy create --out bank.policy --signer hsm.key.pub --signer teller.key.p
 
 ```sh
 T=$(date +%s)
-arbor sign --key hsm.key --entries day1.entries --timestamp $T \
+arbor sign --key hsm.key --policy bank.policy --entries day1.entries --timestamp $T \
   --field "1=Payroll deposit" --postings-tag 3 --posting 0:debit:500000 --posting 1001:credit:500000
-arbor sign --key teller.key --entries day1.entries --timestamp $((T+60)) \
+arbor sign --key teller.key --policy bank.policy --entries day1.entries --timestamp $((T+60)) \
   --field "1=Invoice 1028" --postings-tag 3 --posting 1001:debit:150000 --posting 2044:credit:150000
 arbor prove --log $LOG --log-key $LOG_KEY --policy bank.policy --entries day1.entries
 ```
@@ -210,7 +210,7 @@ entry was read, which a zero count needs to prove absence. See
 ```text
 Arbor audit report
 ==================
-Verifier key   4df67afd4c52bf81b61d95d3a659f42501428ec82ed37ffb828c2bf7411ef014
+Verifier key   3382cb249360badf3ae11767d200d2d28a2014940a2635b53c771a9d61046447
 Policy         b119cf013ae3ed4468f66428ede3d884f4d43f42b5a3339d903f930ae1266bcb
 Trusted start  size 0, root e3b0c442…7852b855  [genesis (empty log, genesis policy state)]
 

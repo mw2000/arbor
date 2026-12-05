@@ -23,7 +23,7 @@ use arbor_disclosure::{
     LedgerMatch, QueryPolicy, RangeWitness,
 };
 use arbor_policy::rules::ledger::{encode_postings, Posting, Side};
-use arbor_policy::{EntryBuilder, PartialState, State, STATE_ACCOUNTS_MAX};
+use arbor_policy::{EntryBuilder, OriginId, PartialState, State, STATE_ACCOUNTS_MAX};
 use arbor_verify::DisclosureVerifier;
 use jolt_sdk::PrivateInput;
 
@@ -153,7 +153,7 @@ fn transfer(timestamp: u64, from: u64, to: u64, amount: u64) -> Vec<u8> {
             amount,
         },
     ]);
-    EntryBuilder::new(timestamp)
+    EntryBuilder::new(OriginId::of("bench.arbor/disclosure"), timestamp, timestamp)
         .field(POSTINGS_TAG, postings)
         .build(&[0xC3; 32], |_| [0x3C; 64])
 }

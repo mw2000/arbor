@@ -180,6 +180,26 @@ pub async fn gather(args: &LogArgs, report: &AuditReport, key_id: Hash) -> HeadE
         size: head_report.size,
         root: unhex_hash(&head_report.root).expect("report hex"),
     };
+    // The live log, witness checkpoints, and attestations are all for the
+    // log `args` names, which must be the one the policy governs.
+    let log_origin = match args.checkpoint_verifier() {
+        Ok(Some(verifier)) => Some(verifier.origin().to_string()),
+        _ => args
+            .log
+            .as_deref()
+            .and_then(arbor_proof_file::trillian_locator_origin),
+    };
+    if let (Some(policy), Some(log)) = (&report.origin, &log_origin) {
+        if policy != log {
+            let error = CheckError::OriginMismatch(format!(
+                "the policy governs log {policy:?}, but --log names {log:?}"
+            ));
+            return HeadEvidence {
+                live: Some(Err(error)),
+                ..HeadEvidence::none()
+            };
+        }
+    }
     let log = match &args.log {
         Some(_) => match log::open(args).await {
             Ok(log) => Some(log),

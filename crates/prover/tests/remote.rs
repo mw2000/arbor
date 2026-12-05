@@ -9,7 +9,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use arbor_core::{AppendProof, AppendWitness, CommittedEntry, EntriesNew, PolicyWitness};
-use arbor_policy::{EntryBuilder, Policy, State, TimeRule};
+use arbor_policy::{EntryBuilder, OriginId, Policy, State, TimeRule};
 use arbor_prover::worker::{self, ProveFn};
 use arbor_prover::{RemoteProver, RemoteProverConfig};
 use arbor_server::node::Prover;
@@ -17,7 +17,7 @@ use arbor_server::node::Prover;
 fn witness(timestamps: &[u64]) -> AppendWitness {
     let policy = Policy {
         time: Some(TimeRule { strict: true }),
-        ..Policy::default()
+        ..Policy::new("example.com/remote")
     };
     AppendWitness {
         frontier_old: vec![],
@@ -27,7 +27,8 @@ fn witness(timestamps: &[u64]) -> AppendWitness {
                 .iter()
                 .map(|t| CommittedEntry {
                     nonce: [*t as u8; 32],
-                    entry: EntryBuilder::new(*t).build(&[0; 32], |_| [0; 64]),
+                    entry: EntryBuilder::new(OriginId::of("example.com/remote"), 0, *t)
+                        .build(&[0; 32], |_| [0; 64]),
                 })
                 .collect(),
         ),

@@ -24,6 +24,7 @@ use jolt_sdk::PrivateInput;
 
 const TARGET_DIR: &str = "/tmp/arbor-guest-targets";
 const LEAF_BYTES: usize = 48;
+const ORIGIN: &str = "example.com/prove-verify";
 
 struct Fixture {
     verifier: Verifier,
@@ -106,21 +107,27 @@ fn witness_with_policy() -> AppendWitness {
         signer: Some(SignerRule::new(vec![SignerKey::Ed25519(signer)])),
         time: Some(TimeRule { strict: true }),
         manifest: Some(ManifestRule { entries_max: 2 }),
-        ..Policy::default()
+        ..Policy::new(ORIGIN)
     };
     let mut witness = witness_with_history(2, 0);
     let covered = [1_000u64, 1_001]
         .iter()
-        .map(|t| EntryBuilder::new(*t).build(&signer, |_| [0; 64]));
+        .map(|t| EntryBuilder::new(policy.origin_id(), 0, *t).build(&signer, |_| [0; 64]));
     // Placeholder first, so the covered entries get their final nonces.
     let mut leaves = committed(core::iter::once(vec![]).chain(covered).collect());
     let EntriesNew::Committed(entries) = &mut leaves else {
         unreachable!()
     };
     let commitments: Vec<_> = entries[1..].iter().map(CommittedEntry::leaf).collect();
-    entries[0].entry = build_manifest(&policy.id(), &signer, 1, 1_005, &commitments, |m| {
-        key.sign(m).to_bytes()
-    });
+    entries[0].entry = build_manifest(
+        &policy.origin_id(),
+        &policy.id(),
+        &signer,
+        1,
+        1_005,
+        &commitments,
+        |m| key.sign(m).to_bytes(),
+    );
     // The state goes in as a partial opening, the way provers send it.
     let window = arbor_policy::Window {
         not_before: 1_000,
@@ -163,7 +170,7 @@ fn governed_policy(signers: &[u8]) -> Policy {
             quorum: 2,
             delay: 3_600,
         }),
-        ..Policy::default()
+        ..Policy::new(ORIGIN)
     }
 }
 
@@ -173,19 +180,28 @@ fn governed_policy(signers: &[u8]) -> Policy {
 fn witness_with_transition() -> (AppendWitness, Policy, Policy) {
     let old = governed_policy(&[7, 8]);
     let new = governed_policy(&[7]);
+    // Each signer's first signed message.
     let entry = |seed: u8, time: u64| {
         let key = ed25519_key(seed);
-        EntryBuilder::new(time).build(&key.verifying_key().to_bytes(), |m| key.sign(m).to_bytes())
+        EntryBuilder::new(old.origin_id(), 1, time)
+            .build(&key.verifying_key().to_bytes(), |m| key.sign(m).to_bytes())
     };
-    let revoke = build_transition(1_001, &old.id(), &new.encode(), 1_001, |m| {
-        [10, 11]
-            .iter()
-            .map(|&s| {
-                let key = ed25519_key(s);
-                (key.verifying_key().to_bytes(), key.sign(m).to_bytes())
-            })
-            .collect()
-    });
+    let revoke = build_transition(
+        &old.origin_id(),
+        1_001,
+        &old.id(),
+        &new.encode(),
+        1_001,
+        |m| {
+            [10, 11]
+                .iter()
+                .map(|&s| {
+                    let key = ed25519_key(s);
+                    (key.verifying_key().to_bytes(), key.sign(m).to_bytes())
+                })
+                .collect()
+        },
+    );
     let mut witness = witness_with_history(2, 0);
     let leaves = committed(vec![entry(8, 1_000), revoke, entry(7, 1_002)]);
     let window = arbor_policy::Window {

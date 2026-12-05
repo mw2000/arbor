@@ -4,10 +4,12 @@
 //! covers. Layout, all integers little-endian:
 //!
 //! ```text
-//! magic      8 bytes   "arbor/m2"
+//! magic      8 bytes   "arbor/m3"
+//! origin_id  32 bytes  OriginId of the log the manifest is for
 //! policy_id  32 bytes  the policy the signer vouches the entries satisfy
 //! signer     32 bytes  key ID, as in an entry envelope
-//! seq        u64       the signer's manifest sequence number: exactly previous + 1, from 1
+//! seq        u64       the signer's sequence number, shared with its signed entries:
+//!                      exactly its last one + 1 (signed entries may skip numbers)
 //! time       u64       when the signer signed; no covered entry is later
 //! count      u16       entries covered, 1 through the policy's entries_max
 //! digest     32 bytes  link_count of the chain below
@@ -39,25 +41,28 @@
 //! Soundness: the next `count` leaves after a manifest are its entries, so
 //! coverage is a contiguous partition of the log. No entry is covered twice
 //! and a manifest cannot cover part of a list. The per-signer sequence number
-//! in the committed state rejects replayed, reordered, and skipped manifests.
+//! in the committed state rejects replayed, reordered, and skipped manifests,
+//! and the origin ID rejects a manifest signed for another log. Covered
+//! entries carry sequence number 0: the manifest's number orders them.
 
 use alloc::vec::Vec;
 
 use crate::codec::{put_u16, put_u64, DecodeError, Reader};
 use crate::entry::{SIGNATURE_BYTES, SIGNER_BYTES};
 use crate::hash::{sha256, Hash};
-use crate::policy::PolicyId;
+use crate::policy::{OriginId, PolicyId};
 
 /// First bytes of every manifest, and its signature domain separator.
-pub const MANIFEST_MAGIC: [u8; 8] = *b"arbor/m2";
+pub const MANIFEST_MAGIC: [u8; 8] = *b"arbor/m3";
 /// Bytes of a manifest, signature included.
-pub const MANIFEST_BYTES: usize = 8 + 32 + SIGNER_BYTES + 8 + 8 + 2 + 32 + SIGNATURE_BYTES;
+pub const MANIFEST_BYTES: usize = 8 + 32 + 32 + SIGNER_BYTES + 8 + 8 + 2 + 32 + SIGNATURE_BYTES;
 const MANIFEST_LINK_DOMAIN: &[u8] = b"arbor/manifest/v2";
 
 /// A parsed manifest.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Manifest<'a> {
     bytes: &'a [u8],
+    pub origin_id: OriginId,
     pub policy_id: PolicyId,
     pub signer: [u8; SIGNER_BYTES],
     pub seq: u64,
@@ -84,6 +89,7 @@ impl<'a> Manifest<'a> {
         }
         let manifest = Self {
             bytes,
+            origin_id: OriginId(reader.array()?),
             policy_id: PolicyId(reader.array()?),
             signer: reader.array()?,
             seq: reader.u64()?,
@@ -127,6 +133,7 @@ pub fn digest(commitments: &[Hash]) -> Hash {
 /// Used by signers and tests, not the guest. Covered entries carry an all-zero
 /// signature of their own; build them with `EntryBuilder::build(signer, |_| [0; 64])`.
 pub fn build_manifest(
+    origin_id: &OriginId,
     policy_id: &PolicyId,
     signer: &[u8; SIGNER_BYTES],
     seq: u64,
@@ -137,6 +144,7 @@ pub fn build_manifest(
     let count = u16::try_from(commitments.len()).expect("manifest count fits u16");
     let mut out = Vec::with_capacity(MANIFEST_BYTES);
     out.extend_from_slice(&MANIFEST_MAGIC);
+    out.extend_from_slice(&origin_id.0);
     out.extend_from_slice(&policy_id.0);
     out.extend_from_slice(signer);
     put_u64(&mut out, seq);
@@ -156,8 +164,17 @@ mod tests {
     #[test]
     fn round_trips_and_rejects_wrong_lengths() {
         let entries = [[1u8; 32], [2u8; 32]];
-        let bytes = build_manifest(&PolicyId([7; 32]), &[9; 32], 3, 50, &entries, |_| [1; 64]);
+        let bytes = build_manifest(
+            &OriginId([5; 32]),
+            &PolicyId([7; 32]),
+            &[9; 32],
+            3,
+            50,
+            &entries,
+            |_| [1; 64],
+        );
         let manifest = Manifest::parse(&bytes).unwrap();
+        assert_eq!(manifest.origin_id, OriginId([5; 32]));
         assert_eq!(manifest.policy_id, PolicyId([7; 32]));
         assert_eq!((manifest.seq, manifest.time, manifest.count), (3, 50, 2));
         assert_eq!(manifest.digest, digest(&entries));

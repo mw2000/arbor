@@ -25,8 +25,9 @@ example one with fake balances. Each batch uses a fresh random salt, so equal st
 produce equal commitments.
 
 The guest does not need the whole state. `open_for_batch` runs the check natively, records
-every account a rule touches, and returns a `PartialState`: the meta, those accounts, and a
-multiproof against the account tree. Checking the batch against it gives the same verdict and
+every account and signer record a rule touches, and returns a `PartialState`: the meta, those
+leaves, and a multiproof against the state tree (state v4: accounts and signer records are
+leaves of one sparse Merkle tree, under separate BLAKE3 key domains). Checking the batch against it gives the same verdict and
 the same commitments as the full state (property-tested in `tests/compose.rs`), at a cost of
 about log2(accounts) hashes per touched account instead of one per account in the state.
 
@@ -35,6 +36,19 @@ about log2(accounts) hashes per touched account instead of one per account in th
 A policy has at most one of each rule. The rules are checked in this order, and the first
 violation rejects the batch (the guest panics, so no valid proof exists):
 
+- **Origin and sequence** (every signed message). A policy names the log it governs
+  (`Policy::new(origin)`, encoded in `"arbor/p2"`). Every entry, manifest, and transition starts
+  with its domain tag and `origin_id = SHA-256("arbor/origin/v1" || origin)`, which must be the
+  policy's, so nothing signed for one log is accepted under another log's policy. Verifiers
+  check that the policy's origin is the anchored log's (`ProofFile::check_origin`;
+  `docs/soundness.md`, F3). Each signer has one sequence counter in the committed state, shared
+  by its signed entries and manifests:
+  - a signed entry or manifest carries `seq > last` (gaps allowed, so a rejected message never
+    blocks the signer's later ones);
+  - an entry a manifest covers carries 0.
+  A signed entry is therefore accepted once. Counter records are never evicted, so at most
+  `STATE_SIGNERS_MAX` (1,024) signers ever sign under one log; the next is refused with
+  `SignersTooMany`. See `docs/soundness.md`.
 - **Signer.** The entry's signer ID is on the allowlist and the signature over the envelope
   verifies.
   - Ed25519 uses `verify_strict`, which rejects non-canonical `s`, small-order `R`, and weak
@@ -46,17 +60,17 @@ violation rejects the batch (the guest panics, so no valid proof exists):
   - Allowlists can mix schemes. Key IDs are domain-separated per scheme, so the same 64 bytes
     under P-256 and secp256k1 are two different keys.
 - **Manifest** (optional, needs a signer rule and a committed log). An allowlisted signer
-  signs one manifest leaf (`"arbor/m2"`) over `(policy_id, signer, seq, time, count, digest)`
+  signs one manifest leaf (`"arbor/m3"`) over `(origin_id, policy_id, signer, seq, time, count, digest)`
   instead of signing each entry. The next `count` leaves are its entries; `digest` chains
   their leaf commitments `c_i = commit_entry(nonce_i, entry_i)` in order, one SHA-256
   compression each (`link_i = compress(link_{i-1}, c_i || 0^32)`). The commitment binds the
   entry and its nonce, so the signer must compute each `c_i` from an entry it approves. The
   guest chains the very commitments it appends to the tree. The rules:
   - `seq` is exactly the signer's previous sequence number plus 1, tracked in the committed
-    state, so replayed, reordered, or withheld manifests fail.
+    state and shared with its signed entries, so replayed, reordered, or withheld manifests fail.
   - Coverage is positional, so no entry is covered twice and a manifest cannot vouch for part
     of its list; a new manifest cannot start while one is open.
-  - Covered entries name the manifest's signer, carry an all-zero signature, are not
+  - Covered entries name the manifest's signer, carry sequence number 0 and an all-zero signature, are not
     timestamped after the manifest, and still pass every other rule.
   - A manifest may span proof batches. The open manifest lives in the committed state, and the
     statement's `entries_pending` says how many of its entries are not yet proven signed.
@@ -156,6 +170,23 @@ compression over the commitment), ledger (2,599), envelope parse (2,500), and sc
 The first manifest format chained the raw entry (8,587 per entry, about 4 compressions);
 chaining the commitment the guest already computes saves 5,756 cycles per entry, from about
 387 to 447 entries per proof (+15.5%).
+
+### Signer records
+
+Every key that signs keeps a record (sequence number, spend) in the state tree. One full
+Ed25519 transfer with other signers' records already in the state, from the partial state the
+production guest takes (`tests/cycles.rs`, `cycles_per_signer_record`):
+
+| Signers in state | Trace length | Above one signer | `state_commit` | `state_decode` |
+| ---: | ---: | ---: | ---: | ---: |
+| 1 | 898,871 | 0 | 29,562 | 10,082 |
+| 256 | 988,212 | 89,341 | 61,750 | 50,995 |
+| 1,024 | 995,038 | 96,167 | 57,722 | 59,009 |
+
+State v3 kept these records in the meta and hashed every one into both commitments: 2.59M
+cycles above one signer at 256 and 10.56M at 1,024 (63% of a 2^24 trace), almost all in
+`state_commit` (8.26M) and `state_decode` (1.02M). As tree leaves they cost one path of
+about log2(n) BLAKE3 calls per touched signer.
 
 ### Controls pack
 

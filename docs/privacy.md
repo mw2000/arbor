@@ -41,8 +41,9 @@ The key is public, so it gives no secrecy; it is a fixed domain separator.
 `keyed_hash` starts from the key instead of BLAKE3's IV and sets the
 `KEYED_HASH` flag on every compression, so no input to it yields the same
 compression chain as plain `hash`, `derive_key`, or a different key: leaf v2
-commitments cannot collide with the account tree's BLAKE3 hashes (state v3
-keys "arbor/state-key/v3", "arbor/state-leaf/v3", "arbor/state-node/v3") or
+commitments cannot collide with the state tree's BLAKE3 hashes (keys
+"arbor/state-key/v3", "arbor/state-leaf/v3", "arbor/state-node/v3",
+"arbor/state-signer-key/v4", "arbor/state-signer-leaf/v4") or
 any other use of BLAKE3. With a fixed public key, `keyed_hash` is a hash
 function with BLAKE3's claimed security: 128-bit collision resistance and
 256-bit preimage resistance for its 256-bit output.
@@ -186,10 +187,10 @@ guest's `#[jolt::provable]` attributes and `--features guest`. The repo pins all
 
 | Pin | Value |
 | --- | --- |
-| `APPEND_GUEST_ELF_SHA256` | `e66d53dc7fceb09ac35a93b76ba366d37db8536bcef0f06d64db50bdc92ee439` |
-| `APPEND_VERIFIER_KEY_ID` | `4df67afd4c52bf81b61d95d3a659f42501428ec82ed37ffb828c2bf7411ef014` |
-| `DISCLOSURE_GUEST_ELF_SHA256` | `6a903eb98ba9792f192ba499e2e16654b3f6b7bf53c6a624076170ae67ff2d68` |
-| `DISCLOSURE_VERIFIER_KEY_ID` | `88a6cd9a1efa74dd4470e779c62ee0c122e54d8eaa58915369e60f66de929e8d` |
+| `APPEND_GUEST_ELF_SHA256` | `e1765acc5acc7799c094e30ec715a572d87a51dbb7d5388df0f31a9c71d10d30` |
+| `APPEND_VERIFIER_KEY_ID` | `3382cb249360badf3ae11767d200d2d28a2014940a2635b53c771a9d61046447` |
+| `DISCLOSURE_GUEST_ELF_SHA256` | `62e3a335854b9d6235aaa694cf667e1a37f98c8a99882b3eaa39da6e9a7912af` |
+| `DISCLOSURE_VERIFIER_KEY_ID` | `84edb22f568b6a57113b44ecc6e61c34f6e35b4a140ddc9ed6cb5ce244b8cb27` |
 
 The CI job "Verifier keys reproduce from public data" deletes the Dory cache,
 rebuilds both guests in an empty directory, and compares all four.
@@ -239,12 +240,12 @@ mechanism each:
 ### What makes them sound
 
 - **Balance.** The guest decodes the private bytes as a canonical
-  `arbor_policy::State` (state v3) and recomputes its commitment
-  `SHA-256("arbor/state/v3" || salt || SHA-256(meta) || accounts_root)`,
-  where `accounts_root` is the sparse Merkle root over every account
-  (account keys, leaves, and nodes are each one BLAKE3 `keyed_hash` of a
-  64-byte block under a separate public key; the collision argument is at
-  the top of `crates/policy/src/accounts_tree.rs`). The
+  `arbor_policy::State` (state v4) and recomputes its commitment
+  `SHA-256("arbor/state/v4" || salt || SHA-256(meta) || tree_root)`,
+  where `tree_root` is the sparse Merkle root over every account and signer
+  record (keys, leaves, and nodes are each one BLAKE3 `keyed_hash` of a
+  64-byte block under a separate public key per kind; the collision
+  argument is at the top of `crates/policy/src/accounts_tree.rs`). The
   witness is usually a `PartialState`: the meta and the one account, with a
   multiproof the guest walks from the root along the account's key, so the
   root, and hence the commitment, comes out right only if the opened balance
@@ -332,7 +333,7 @@ says so publicly (the CLI uses it until it gains `--query-policy`).
   and the statement or the refusal) to a `QueryLog` the operator must persist.
   Records hold only public data.
 
-Range totals also count signed batch manifests (`arbor/m2` leaves) in
+Range totals also count signed batch manifests (`arbor/m3` leaves) in
 `totals.leaves_manifest`, apart from unreadable entries, so a log with
 manifests still supports absence claims.
 

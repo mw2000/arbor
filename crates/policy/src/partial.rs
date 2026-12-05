@@ -1,89 +1,99 @@
-//! A partial policy state: the meta plus the few accounts a batch touches,
-//! opened against the account tree with one multiproof.
+//! A partial policy state: the meta plus the few accounts and signers a
+//! batch touches, opened against the state tree with one multiproof.
 //!
 //! The guest checks a batch against a [`PartialState`] instead of the full
-//! [`State`], so its cost grows with the accounts the batch touches times
-//! the tree depth (about log2(n)), not with every account in the state.
+//! [`State`], so its cost grows with the leaves the batch touches times the
+//! tree depth (about log2(n)), not with every account or signer in the state.
 //!
-//! The multiproof is the account tree pruned to the paths of the opened
-//! accounts, written in pre-order:
+//! The multiproof is the state tree pruned to the paths of the opened
+//! leaves, written in pre-order:
 //!
 //! ```text
 //! Node        a node on an opened path; its two children follow
-//! Hash(h)     a subtree that no opened path enters, with two or more accounts
-//! Leaf(rec)   a subtree holding exactly one account that is not opened
-//! Opened      a subtree holding exactly the opened accounts whose paths end here
+//! Hash(h)     a subtree that no opened path enters, with two or more leaves
+//! Leaf(rec)   a subtree holding exactly one leaf that is not opened
+//! Opened      a subtree holding exactly the opened leaves whose paths end here
 //! ```
 //!
 //! [`PartialState::commit`] rebuilds the root from the proof and the opened
 //! accounts' current values. At the start of a batch that is the old root, so
 //! the commitment equals `state_before` only if every opened value (present
 //! or absent) is the one in the committed tree. At the end it is the new
-//! root: accounts that appear or vanish split or collapse their subtree, the
-//! same way [`State::accounts_root`] builds it. Each account path is followed
-//! bit by bit from the root, so an account can only be opened where its key
-//! leads, and its answer is unique for a given root.
+//! root: leaves that appear or vanish split or collapse their subtree, the
+//! same way [`State::tree_root`] builds it. Each path is followed bit by bit
+//! from the root, so a leaf can only be opened where its key leads, and its
+//! answer is unique for a given root.
 //!
 //! One caveat, which costs a prover nothing it could use: a `Hash(h)` claims
-//! two or more accounts. A prover that passes one account's leaf as `Hash`
-//! keeps that leaf one level deeper than the canonical tree when its sibling
-//! empties. Every account still sits on its own key path, so every later
+//! two or more leaves. A prover that passes one leaf as `Hash` keeps that
+//! leaf one level deeper than the canonical tree when its sibling empties.
+//! Every leaf still sits on its own key path, so every later
 //! opening is still unique and correct; only `State::commit` over the full
 //! state would then disagree with the chain, which hurts that prover alone.
 //!
 //! Encoding, all integers little-endian:
 //!
 //! ```text
-//! magic          8 bytes  "arbor/p3"
-//! meta           the State meta encoding (with the whole state's counts)
-//! opened_count   u32      at most STATE_ACCOUNTS_MAX
-//! opened         opened_count x { account u64, balance i64, flags u8 },
-//!                strictly increasing; balance 0 and flags 0 means absent
-//! item_count     u32      at most 2 * 256 * max(opened_count, 1) + 1
-//! items          tag u8: 0 Node, 1 Hash { h 32 }, 2 Leaf { account u64,
-//!                balance i64, flags u8 }, 3 Opened
+//! magic                 8 bytes  "arbor/p4"
+//! meta                  the State meta encoding (with the whole state's counts)
+//! opened_account_count  u32      at most STATE_ACCOUNTS_MAX
+//! opened_accounts       opened_account_count x { account u64, balance i64,
+//!                       flags u8 }, strictly increasing; balance 0 and flags 0
+//!                       means absent
+//! opened_signer_count   u32      at most STATE_SIGNERS_MAX
+//! opened_signers        opened_signer_count x the state's signer record,
+//!                       strictly increasing; seq 0 and spent 0 means absent
+//! item_count            u32      at most 2 * 256 * max(opened, 1) + 1
+//! items                 tag u8: 0 Node, 1 Hash { h 32 }, 2 Leaf { account
+//!                       record }, 3 Opened, 4 SignerLeaf { signer record }
 //! ```
 
 use alloc::vec::Vec;
 use core::cell::RefCell;
 
-use crate::accounts_tree::{self, bit, shares_prefix, AccountLeaf, Subtree};
+use crate::accounts_tree::{self, bit, shares_prefix, AccountLeaf, SignerLeaf, Subtree, TreeLeaf};
 use crate::balances::{PolicyState, StateError};
 use crate::batch::{check_batch, Leaf, Rejection, Window};
-use crate::codec::{put_i64, put_u32, put_u64, put_u8, strictly_increasing, DecodeError, Reader};
+use crate::codec::{put_u32, put_u8, strictly_increasing, DecodeError, Reader};
 use crate::hash::{sha256, Digest, Hash};
-use crate::state::{decode_meta, Salt, State, StateCommitment, ACCOUNT_FLAGS_ALL};
-use crate::{ACCOUNT_FLAG_ONBOARDED, STATE_ACCOUNTS_MAX};
+use crate::state::{
+    decode_meta, put_account, put_signer, read_signer_any, Counts, Salt, State, StateCommitment,
+    ACCOUNT_FLAGS_ALL,
+};
+use crate::{ACCOUNT_FLAG_ONBOARDED, STATE_ACCOUNTS_MAX, STATE_SIGNERS_MAX};
 
 /// First bytes of a partial state encoding.
-pub const PARTIAL_MAGIC: [u8; 8] = *b"arbor/p3";
+pub const PARTIAL_MAGIC: [u8; 8] = *b"arbor/p4";
 const KEY_BITS: u32 = 256;
 
 const TAG_NODE: u8 = 0;
 const TAG_HASH: u8 = 1;
 const TAG_LEAF: u8 = 2;
 const TAG_OPENED: u8 = 3;
+const TAG_SIGNER_LEAF: u8 = 4;
 
-/// One element of the pruned account tree, in pre-order.
+/// One element of the pruned state tree, in pre-order.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TreeItem {
     Node,
     Hash(Digest),
-    Leaf(AccountLeaf),
+    Leaf(TreeLeaf),
     Opened,
 }
 
-/// The meta and some accounts of a [`State`], with a multiproof that ties
-/// them to its account tree. See the module docs.
+/// The meta and some accounts and signers of a [`State`], with a multiproof
+/// that ties them to its state tree. See the module docs.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PartialState {
-    /// Everything but accounts. Its own account lists stay empty.
+    /// The meta fields. Its own account and signer lists stay empty.
     meta: State,
-    /// Accounts in the whole state, opened or not.
-    account_count: u32,
-    counterparty_count: u32,
-    /// Sorted by account. Absent accounts have balance 0 and flags 0.
-    opened: Vec<AccountLeaf>,
+    /// Leaves in the whole state, opened or not.
+    counts: Counts,
+    /// The opened accounts sorted by account, then the opened signers sorted
+    /// by signer. Absent ones are included.
+    opened: Vec<TreeLeaf>,
+    /// How many of `opened` are accounts.
+    accounts_opened: usize,
     /// `keys[i]` is the key of `opened[i]`.
     keys: Vec<Hash>,
     /// Indices into `opened`, ordered by key.
@@ -100,13 +110,21 @@ pub struct PartialState {
 impl PartialState {
     /// Opens `accounts` (any order, duplicates allowed) of `state`.
     pub fn open(state: &State, accounts: &[u64]) -> PartialState {
+        PartialState::open_with(state, accounts, &[])
+    }
+
+    /// Opens `accounts` and `signers` (any order, duplicates allowed) of `state`.
+    pub fn open_with(state: &State, accounts: &[u64], signers: &[[u8; 32]]) -> PartialState {
         let mut accounts = accounts.to_vec();
         accounts.sort_unstable();
         accounts.dedup();
+        let mut signers = signers.to_vec();
+        signers.sort_unstable();
+        signers.dedup();
         assert!(accounts.len() <= STATE_ACCOUNTS_MAX as usize);
-        let opened: Vec<AccountLeaf> = accounts
-            .iter()
-            .map(|&account| AccountLeaf {
+        assert!(signers.len() <= STATE_SIGNERS_MAX as usize);
+        let opened_accounts = accounts.iter().map(|&account| {
+            TreeLeaf::Account(AccountLeaf {
                 account,
                 balance: state.balance(account),
                 flags: if state.counterparty(account) {
@@ -115,36 +133,54 @@ impl PartialState {
                     0
                 },
             })
-            .collect();
-        let mut leaves: Vec<(Hash, AccountLeaf)> = state
-            .account_leaves()
+        });
+        let opened_signers = signers.iter().map(|s| TreeLeaf::Signer(state.signer(s)));
+        let opened: Vec<TreeLeaf> = opened_accounts.chain(opened_signers).collect();
+        let mut leaves: Vec<(Hash, TreeLeaf)> = state
+            .tree_leaves()
             .into_iter()
             .map(|leaf| (leaf.key(), leaf))
             .collect();
         leaves.sort_unstable_by_key(|(key, _)| *key);
         let opened_keys: Vec<Hash> = {
-            let mut keys: Vec<Hash> = opened.iter().map(AccountLeaf::key).collect();
+            let mut keys: Vec<Hash> = opened.iter().map(TreeLeaf::key).collect();
             keys.sort_unstable();
             keys
         };
         let items = prune(&leaves, &opened_keys);
-        let mut partial = PartialState::assemble(state, opened, items);
+        let mut partial = PartialState::assemble(state, opened, accounts.len(), items);
         let root = partial.root();
-        assert_eq!(root, Ok(state.accounts_root()));
+        assert_eq!(root, Ok(state.tree_root()));
         partial.root_unchanged = root.ok();
         partial
     }
 
-    fn assemble(meta: &State, opened: Vec<AccountLeaf>, items: Vec<TreeItem>) -> PartialState {
-        assert!(strictly_increasing(&opened, |leaf| leaf.account));
-        let keys: Vec<Hash> = opened.iter().map(AccountLeaf::key).collect();
+    fn assemble(
+        meta: &State,
+        opened: Vec<TreeLeaf>,
+        accounts_opened: usize,
+        items: Vec<TreeItem>,
+    ) -> PartialState {
+        let (accounts, signers) = opened.split_at(accounts_opened);
+        let account_of = |leaf: &TreeLeaf| match leaf {
+            TreeLeaf::Account(leaf) => leaf.account,
+            TreeLeaf::Signer(_) => unreachable!("accounts come first"),
+        };
+        let signer_of = |leaf: &TreeLeaf| match leaf {
+            TreeLeaf::Signer(leaf) => leaf.signer,
+            TreeLeaf::Account(_) => unreachable!("signers come last"),
+        };
+        assert!(strictly_increasing(accounts, account_of));
+        assert!(strictly_increasing(signers, signer_of));
+        let keys: Vec<Hash> = opened.iter().map(TreeLeaf::key).collect();
         let mut by_key: Vec<usize> = (0..opened.len()).collect();
         by_key.sort_unstable_by_key(|&i| keys[i]);
-        // A neighbor with an empty record has no leaf hash; the walk rejects it.
+        // A neighbor with an empty or non-canonical record has no leaf hash;
+        // the walk rejects it.
         let neighbors = items
             .iter()
             .filter_map(|item| match item {
-                TreeItem::Leaf(leaf) if present(leaf) => {
+                TreeItem::Leaf(leaf) if leaf.present() && leaf.canonical() => {
                     Some((Digest(leaf.key()), Digest(leaf.hash())))
                 }
                 TreeItem::Leaf(_) => Some((Digest([0; 32]), Digest([0; 32]))),
@@ -152,10 +188,10 @@ impl PartialState {
             })
             .collect();
         PartialState {
-            meta: meta.without_accounts(),
-            account_count: u32::try_from(meta.account_count()).expect("bounded"),
-            counterparty_count: u32::try_from(meta.counterparty_count()).expect("bounded"),
+            meta: meta.without_tree(),
+            counts: meta.counts(),
             opened,
+            accounts_opened,
             keys,
             by_key,
             items,
@@ -164,21 +200,21 @@ impl PartialState {
         }
     }
 
-    /// The opened accounts, in account order, absent ones included.
-    pub fn opened(&self) -> &[AccountLeaf] {
+    /// The opened leaves: accounts in account order, then signers in signer
+    /// order, absent ones included.
+    pub fn opened(&self) -> &[TreeLeaf] {
         &self.opened
     }
 
     pub fn encode(&self) -> Vec<u8> {
         let mut out = PARTIAL_MAGIC.to_vec();
-        let account_count = self.account_count as usize;
-        out.extend(
-            self.meta
-                .encode_meta_with(account_count, self.counterparty_count as usize),
-        );
-        put_u32(&mut out, u32::try_from(self.opened.len()).expect("bounded"));
-        for leaf in &self.opened {
-            put_leaf(&mut out, leaf);
+        out.extend(self.meta.encode_meta_with(self.counts));
+        let (accounts, signers) = self.opened.split_at(self.accounts_opened);
+        for part in [accounts, signers] {
+            put_u32(&mut out, u32::try_from(part.len()).expect("bounded"));
+            for leaf in part {
+                put_leaf(&mut out, leaf);
+            }
         }
         put_u32(&mut out, u32::try_from(self.items.len()).expect("bounded"));
         for item in &self.items {
@@ -188,8 +224,12 @@ impl PartialState {
                     put_u8(&mut out, TAG_HASH);
                     out.extend_from_slice(&hash.0);
                 }
-                TreeItem::Leaf(leaf) => {
+                TreeItem::Leaf(leaf @ TreeLeaf::Account(_)) => {
                     put_u8(&mut out, TAG_LEAF);
+                    put_leaf(&mut out, leaf);
+                }
+                TreeItem::Leaf(leaf @ TreeLeaf::Signer(_)) => {
+                    put_u8(&mut out, TAG_SIGNER_LEAF);
                     put_leaf(&mut out, leaf);
                 }
                 TreeItem::Opened => put_u8(&mut out, TAG_OPENED),
@@ -206,56 +246,108 @@ impl PartialState {
         if reader.array::<8>()? != PARTIAL_MAGIC {
             return Err(DecodeError::BadHeader);
         }
-        let (meta, account_count, counterparty_count) = decode_meta(&mut reader)?;
-        let opened_count = reader.u32()?;
-        if opened_count > STATE_ACCOUNTS_MAX {
+        let (meta, counts) = decode_meta(&mut reader)?;
+        let accounts_opened = reader.u32()?;
+        if accounts_opened > STATE_ACCOUNTS_MAX {
             return Err(DecodeError::TooLarge);
         }
-        let mut opened = Vec::with_capacity(opened_count as usize);
-        for _ in 0..opened_count {
-            opened.push(read_leaf(&mut reader)?);
+        let mut accounts = Vec::with_capacity(accounts_opened as usize);
+        for _ in 0..accounts_opened {
+            accounts.push(read_account(&mut reader)?);
         }
-        if !strictly_increasing(&opened, |leaf| leaf.account) {
+        if !strictly_increasing(&accounts, |leaf| leaf.account) {
             return Err(DecodeError::NotCanonical);
         }
-        let items = read_items(&mut reader, opened_count)?;
+        let signers_opened = reader.u32()?;
+        if signers_opened > STATE_SIGNERS_MAX {
+            return Err(DecodeError::TooLarge);
+        }
+        let mut signers = Vec::with_capacity(signers_opened as usize);
+        for _ in 0..signers_opened {
+            signers.push(read_signer_any(&mut reader)?);
+        }
+        if !strictly_increasing(&signers, |leaf| leaf.signer) {
+            return Err(DecodeError::NotCanonical);
+        }
+        let items = read_items(&mut reader, accounts_opened + signers_opened)?;
         reader.finish()?;
-        let mut partial = PartialState::assemble(&meta, opened, items);
-        partial.account_count = account_count;
-        partial.counterparty_count = counterparty_count;
         // The unopened accounts must be able to hold the unopened onboarded
         // ones (every onboarded account is present). Otherwise a later,
         // legitimate update would break `counterparty_count <= account_count`.
-        let present = partial.opened.iter().filter(|l| present(l)).count();
-        let onboarded = partial.opened.iter().filter(|l| l.flags != 0).count();
-        if present > account_count as usize || onboarded > counterparty_count as usize {
+        let present = accounts.iter().filter(|l| l.present()).count();
+        let onboarded = accounts.iter().filter(|l| l.flags != 0).count();
+        if present > counts.accounts as usize || onboarded > counts.counterparties as usize {
             return Err(DecodeError::Invalid);
         }
-        let unopened = account_count as usize - present;
-        if counterparty_count as usize - onboarded > unopened {
+        let unopened = counts.accounts as usize - present;
+        if counts.counterparties as usize - onboarded > unopened {
             return Err(DecodeError::Invalid);
         }
         assert!(onboarded <= present);
+        if signers.iter().filter(|l| l.present()).count() > counts.signers as usize {
+            return Err(DecodeError::Invalid);
+        }
+        let opened: Vec<TreeLeaf> = accounts
+            .into_iter()
+            .map(TreeLeaf::Account)
+            .chain(signers.into_iter().map(TreeLeaf::Signer))
+            .collect();
+        let mut partial = PartialState::assemble(&meta, opened, accounts_opened as usize, items);
+        partial.counts = counts;
         partial.root_unchanged = Some(partial.root()?);
         Ok(partial)
     }
 
-    fn index(&self, account: u64) -> Result<usize, StateError> {
-        self.opened
-            .binary_search_by_key(&account, |leaf| leaf.account)
-            .map_err(|_| StateError::NotOpened { account })
+    fn account(&self, account: u64) -> Result<(usize, AccountLeaf), StateError> {
+        let index = self.opened[..self.accounts_opened]
+            .binary_search_by_key(&account, |leaf| match leaf {
+                TreeLeaf::Account(leaf) => leaf.account,
+                TreeLeaf::Signer(_) => unreachable!("accounts come first"),
+            })
+            .map_err(|_| StateError::NotOpened { account })?;
+        match self.opened[index] {
+            TreeLeaf::Account(leaf) => Ok((index, leaf)),
+            TreeLeaf::Signer(_) => unreachable!("accounts come first"),
+        }
     }
 
-    /// Replaces an opened account and keeps the whole-state counts.
-    fn update(&mut self, index: usize, leaf: AccountLeaf) {
+    fn signer_index(&self, signer: &[u8; 32]) -> Result<(usize, SignerLeaf), StateError> {
+        let offset = self.accounts_opened;
+        let index = self.opened[offset..]
+            .binary_search_by_key(signer, |leaf| match leaf {
+                TreeLeaf::Signer(leaf) => leaf.signer,
+                TreeLeaf::Account(_) => unreachable!("signers come last"),
+            })
+            .map_err(|_| StateError::SignerNotOpened { signer: *signer })?;
+        match self.opened[offset + index] {
+            TreeLeaf::Signer(leaf) => Ok((offset + index, leaf)),
+            TreeLeaf::Account(_) => unreachable!("signers come last"),
+        }
+    }
+
+    /// Replaces an opened leaf and keeps the whole-state counts.
+    fn update(&mut self, index: usize, leaf: TreeLeaf) {
         let before = self.opened[index];
-        assert_eq!(before.account, leaf.account);
-        let account_count = self.account_count + u32::from(present(&leaf));
-        self.account_count = account_count - u32::from(present(&before));
-        let counterparty_count = self.counterparty_count + u32::from(leaf.flags != 0);
-        self.counterparty_count = counterparty_count - u32::from(before.flags != 0);
-        assert!(self.account_count <= STATE_ACCOUNTS_MAX);
-        assert!(self.counterparty_count <= self.account_count);
+        let counts = &mut self.counts;
+        match (before, leaf) {
+            (TreeLeaf::Account(before), TreeLeaf::Account(after)) => {
+                assert_eq!(before.account, after.account);
+                let accounts = counts.accounts + u32::from(after.present());
+                counts.accounts = accounts - u32::from(before.present());
+                let counterparties = counts.counterparties + u32::from(after.flags != 0);
+                counts.counterparties = counterparties - u32::from(before.flags != 0);
+                assert!(counts.accounts <= STATE_ACCOUNTS_MAX);
+                assert!(counts.counterparties <= counts.accounts);
+            }
+            (TreeLeaf::Signer(before), TreeLeaf::Signer(after)) => {
+                assert_eq!(before.signer, after.signer);
+                assert!(after.canonical());
+                let signers = counts.signers + u32::from(after.present());
+                counts.signers = signers - u32::from(before.present());
+                assert!(counts.signers <= STATE_SIGNERS_MAX);
+            }
+            _ => unreachable!("an opened leaf keeps its kind"),
+        }
         self.opened[index] = leaf;
         self.root_unchanged = None;
     }
@@ -353,17 +445,17 @@ impl PartialState {
     /// start with that path, and it must not be one of the opened accounts.
     fn check_neighbor(
         &self,
-        leaf: &AccountLeaf,
+        leaf: &TreeLeaf,
         key: &Hash,
         path: &Hash,
         lo: usize,
         hi: usize,
         depth: u32,
     ) -> Result<(), DecodeError> {
-        if !present(leaf) || leaf.flags & !ACCOUNT_FLAGS_ALL != 0 {
+        if !leaf.present() || !leaf.canonical() {
             return Err(DecodeError::Invalid);
         }
-        // An opened account on this path would be in `by_key[lo..hi]`.
+        // An opened leaf on this path would be in `by_key[lo..hi]`.
         let opened = self.by_key[lo..hi].iter().any(|&i| self.keys[i] == *key);
         if !shares_prefix(key, path, depth) || opened {
             return Err(DecodeError::Invalid);
@@ -381,15 +473,15 @@ impl PartialState {
         neighbor: Option<(Digest, Digest)>,
     ) -> Subtree {
         let opened = &self.by_key[lo..hi];
-        let present_count = opened.iter().filter(|&&i| present(&self.opened[i])).count();
-        // Almost every terminal holds at most one account: no tree to build.
+        let present_count = opened.iter().filter(|&&i| self.opened[i].present()).count();
+        // Almost every terminal holds at most one leaf: no tree to build.
         match (present_count, neighbor) {
             (0, None) => return Subtree::Empty,
             (0, Some((_, digest))) => return Subtree::Leaf(digest),
             (1, None) => {
                 let i = *opened
                     .iter()
-                    .find(|&&i| present(&self.opened[i]))
+                    .find(|&&i| self.opened[i].present())
                     .expect("one");
                 return Subtree::Leaf(Digest(self.opened[i].hash()));
             }
@@ -397,7 +489,7 @@ impl PartialState {
         }
         let mut keyed: Vec<(Hash, Hash)> = opened
             .iter()
-            .filter(|&&i| present(&self.opened[i]))
+            .filter(|&&i| self.opened[i].present())
             .map(|&i| (self.keys[i], self.opened[i].hash()))
             .chain(neighbor.map(|(key, hash)| (key.0, hash.0)))
             .collect();
@@ -416,47 +508,50 @@ impl PolicyState for PartialState {
     }
 
     fn balance(&self, account: u64) -> Result<i64, StateError> {
-        Ok(self.opened[self.index(account)?].balance)
+        Ok(self.account(account)?.1.balance)
     }
 
     fn set_balance(&mut self, account: u64, balance: i64) -> Result<(), StateError> {
-        let index = self.index(account)?;
-        let leaf = AccountLeaf {
-            balance,
-            ..self.opened[index]
-        };
-        self.update(index, leaf);
+        let (index, leaf) = self.account(account)?;
+        self.update(index, TreeLeaf::Account(AccountLeaf { balance, ..leaf }));
         Ok(())
     }
 
     fn counterparty(&self, account: u64) -> Result<bool, StateError> {
-        Ok(self.opened[self.index(account)?].flags & ACCOUNT_FLAG_ONBOARDED != 0)
+        Ok(self.account(account)?.1.flags & ACCOUNT_FLAG_ONBOARDED != 0)
     }
 
     fn set_counterparty(&mut self, account: u64, onboarded: bool) -> Result<(), StateError> {
-        let index = self.index(account)?;
+        let (index, leaf) = self.account(account)?;
         let flags = if onboarded { ACCOUNT_FLAG_ONBOARDED } else { 0 };
-        let leaf = AccountLeaf {
-            flags,
-            ..self.opened[index]
-        };
-        self.update(index, leaf);
+        self.update(index, TreeLeaf::Account(AccountLeaf { flags, ..leaf }));
         Ok(())
     }
 
     fn account_count(&self) -> usize {
-        self.account_count as usize
+        self.counts.accounts as usize
     }
 
     fn counterparty_count(&self) -> usize {
-        self.counterparty_count as usize
+        self.counts.counterparties as usize
+    }
+
+    fn signer(&self, signer: &[u8; 32]) -> Result<SignerLeaf, StateError> {
+        Ok(self.signer_index(signer)?.1)
+    }
+
+    fn set_signer(&mut self, leaf: SignerLeaf) -> Result<(), StateError> {
+        let (index, _) = self.signer_index(&leaf.signer)?;
+        self.update(index, TreeLeaf::Signer(leaf));
+        Ok(())
+    }
+
+    fn signer_count(&self) -> usize {
+        self.counts.signers as usize
     }
 
     fn commit(&self, salt: &Salt) -> StateCommitment {
-        let meta = self.meta.encode_meta_with(
-            self.account_count as usize,
-            self.counterparty_count as usize,
-        );
+        let meta = self.meta.encode_meta_with(self.counts);
         let root = self
             .root_unchanged
             .unwrap_or_else(|| self.root().expect("shape checked when decoded or built"));
@@ -464,8 +559,9 @@ impl PolicyState for PartialState {
     }
 }
 
-/// Opens exactly the accounts that checking `entries` reads or writes, by
-/// running the check natively over the full state and recording them.
+/// Opens exactly the accounts and signers that checking `entries` reads or
+/// writes, by running the check natively over the full state and recording
+/// them.
 pub fn open_for_batch<E: Leaf>(
     policy_bytes: &[u8],
     state: &State,
@@ -475,15 +571,21 @@ pub fn open_for_batch<E: Leaf>(
     let recording = Recording {
         state: state.clone(),
         touched: RefCell::new(Vec::new()),
+        signers: RefCell::new(Vec::new()),
     };
     let (_, recording) = check_batch(policy_bytes, recording, &[0; 32], &[0; 32], window, entries)?;
-    Ok(PartialState::open(state, &recording.touched.into_inner()))
+    Ok(PartialState::open_with(
+        state,
+        &recording.touched.into_inner(),
+        &recording.signers.into_inner(),
+    ))
 }
 
-/// The full state, noting every account a rule touches.
+/// The full state, noting every account and signer a rule touches.
 struct Recording {
     state: State,
     touched: RefCell<Vec<u64>>,
+    signers: RefCell<Vec<[u8; 32]>>,
 }
 
 impl Recording {
@@ -529,6 +631,20 @@ impl PolicyState for Recording {
         self.state.counterparty_count()
     }
 
+    fn signer(&self, signer: &[u8; 32]) -> Result<SignerLeaf, StateError> {
+        self.signers.borrow_mut().push(*signer);
+        Ok(self.state.signer(signer))
+    }
+
+    fn set_signer(&mut self, leaf: SignerLeaf) -> Result<(), StateError> {
+        self.signers.borrow_mut().push(leaf.signer);
+        PolicyState::set_signer(&mut self.state, leaf)
+    }
+
+    fn signer_count(&self) -> usize {
+        self.state.signer_count()
+    }
+
     fn commit(&self, salt: &Salt) -> StateCommitment {
         self.state.commit(salt)
     }
@@ -547,17 +663,14 @@ enum Task {
     Combine,
 }
 
-fn present(leaf: &AccountLeaf) -> bool {
-    leaf.balance != 0 || leaf.flags != 0
+fn put_leaf(out: &mut Vec<u8>, leaf: &TreeLeaf) {
+    match leaf {
+        TreeLeaf::Account(leaf) => put_account(out, leaf),
+        TreeLeaf::Signer(leaf) => put_signer(out, leaf),
+    }
 }
 
-fn put_leaf(out: &mut Vec<u8>, leaf: &AccountLeaf) {
-    put_u64(out, leaf.account);
-    put_i64(out, leaf.balance);
-    put_u8(out, leaf.flags);
-}
-
-fn read_leaf(reader: &mut Reader<'_>) -> Result<AccountLeaf, DecodeError> {
+fn read_account(reader: &mut Reader<'_>) -> Result<AccountLeaf, DecodeError> {
     let leaf = AccountLeaf {
         account: reader.u64()?,
         balance: reader.i64()?,
@@ -569,6 +682,7 @@ fn read_leaf(reader: &mut Reader<'_>) -> Result<AccountLeaf, DecodeError> {
     Ok(leaf)
 }
 
+/// `opened_count` counts opened accounts and signers.
 fn read_items(reader: &mut Reader<'_>, opened_count: u32) -> Result<Vec<TreeItem>, DecodeError> {
     let count = reader.u32()?;
     let count_max = 2 * u64::from(KEY_BITS) * u64::from(opened_count.max(1)) + 1;
@@ -580,8 +694,9 @@ fn read_items(reader: &mut Reader<'_>, opened_count: u32) -> Result<Vec<TreeItem
         items.push(match reader.u8()? {
             TAG_NODE => TreeItem::Node,
             TAG_HASH => TreeItem::Hash(Digest(reader.array()?)),
-            TAG_LEAF => TreeItem::Leaf(read_leaf(reader)?),
+            TAG_LEAF => TreeItem::Leaf(TreeLeaf::Account(read_account(reader)?)),
             TAG_OPENED => TreeItem::Opened,
+            TAG_SIGNER_LEAF => TreeItem::Leaf(TreeLeaf::Signer(read_signer_any(reader)?)),
             _ => return Err(DecodeError::BadTag),
         });
     }
@@ -590,7 +705,7 @@ fn read_items(reader: &mut Reader<'_>, opened_count: u32) -> Result<Vec<TreeItem
 
 /// The pre-order proof for `opened_keys` (sorted) over every leaf of the
 /// tree (sorted by key).
-fn prune(leaves: &[(Hash, AccountLeaf)], opened_keys: &[Hash]) -> Vec<TreeItem> {
+fn prune(leaves: &[(Hash, TreeLeaf)], opened_keys: &[Hash]) -> Vec<TreeItem> {
     struct Enter {
         lo: usize,
         hi: usize,
@@ -670,8 +785,8 @@ mod tests {
         }
     }
 
-    /// `count` accounts drawn from 0..3 * count, so openings hit both
-    /// present and absent accounts.
+    /// `count` accounts drawn from 0..3 * count and as many signers from
+    /// [0; 32]..[3 * count; 32], so openings hit both present and absent ones.
     fn random_state(rng: &mut Rng, count: u64) -> State {
         let mut state = State::default();
         state.last_timestamp = Some(9);
@@ -679,8 +794,37 @@ mod tests {
             let account = rng.below(3 * count + 1);
             state.set_balance(account, rng.below(5) as i64 - 2).unwrap();
             state.set_counterparty(account, rng.below(3) == 0).unwrap();
+            random_signer_change(rng, &mut state, count);
         }
         state
+    }
+
+    fn signer(rng: &mut Rng, count: u64) -> [u8; 32] {
+        [rng.below(3 * count + 2) as u8; 32]
+    }
+
+    /// Sets a random signer's sequence number or spend, either possibly to
+    /// zero, so records appear, change, and vanish.
+    fn random_signer_change(rng: &mut Rng, state: &mut State, count: u64) {
+        let signer = signer(rng, count);
+        let after = changed(rng, state.signer(&signer));
+        state.set_signer(after).unwrap();
+    }
+
+    fn changed(rng: &mut Rng, before: SignerLeaf) -> SignerLeaf {
+        if rng.below(2) == 0 {
+            SignerLeaf {
+                seq: rng.below(3),
+                ..before
+            }
+        } else {
+            let spent = rng.below(3);
+            let period = if spent == 0 { 0 } else { 1 + rng.below(2) };
+            SignerLeaf {
+                spend: crate::Spend { period, spent },
+                ..before
+            }
+        }
     }
 
     #[test]
@@ -695,16 +839,24 @@ mod tests {
                 let opened: Vec<u64> = (0..1 + rng.below(6))
                     .map(|_| rng.below(3 * count + 2))
                     .collect();
-                let mut partial =
-                    PartialState::decode(&PartialState::open(&full, &opened).encode()).unwrap();
-                assert_eq!(partial.root(), Ok(full.accounts_root()));
+                let signers: Vec<[u8; 32]> =
+                    (0..rng.below(4)).map(|_| signer(&mut rng, count)).collect();
+                let open = PartialState::open_with(&full, &opened, &signers);
+                let mut partial = PartialState::decode(&open.encode()).unwrap();
+                assert_eq!(partial.root(), Ok(full.tree_root()));
                 assert_eq!(
                     PolicyState::commit(&partial, &[7; 32]),
                     full.commit(&[7; 32])
                 );
                 for _ in 0..12 {
                     let account = opened[rng.below(opened.len() as u64) as usize];
-                    if rng.below(2) == 0 {
+                    if !signers.is_empty() && rng.below(3) == 0 {
+                        let signer = signers[rng.below(signers.len() as u64) as usize];
+                        let after = changed(&mut rng, full.signer(&signer));
+                        full.set_signer(after).unwrap();
+                        partial.set_signer(after).unwrap();
+                        assert_eq!(PolicyState::signer_count(&partial), full.signer_count());
+                    } else if rng.below(2) == 0 {
                         let balance = rng.below(3) as i64 - 1;
                         full.set_balance(account, balance).unwrap();
                         partial.set_balance(account, balance).unwrap();
@@ -725,24 +877,50 @@ mod tests {
                     partial.balance(unopened),
                     Err(StateError::NotOpened { account: unopened })
                 );
+                let hidden = (0..=u8::MAX)
+                    .map(|b| [b; 32])
+                    .find(|s| !signers.contains(s))
+                    .unwrap();
+                assert_eq!(
+                    PolicyState::signer(&partial, &hidden),
+                    Err(StateError::SignerNotOpened { signer: hidden })
+                );
             }
         }
     }
 
-    /// Accounts 0..40 with balances 1..=40; opens 3 (present) and 1000 (absent).
+    /// Accounts 0..40 with balances 1..=40 and signers [0; 32]..[40; 32]
+    /// with sequence numbers 1..=40; opens accounts 3 (present) and 1000
+    /// (absent) and signers [5; 32] (present) and [99; 32] (absent).
     fn sample() -> (State, PartialState) {
         let mut state = State::default();
-        for account in 0..40 {
-            state.set_balance(account, account as i64 + 1).unwrap();
+        for i in 0..40u8 {
+            state.set_balance(u64::from(i), i64::from(i) + 1).unwrap();
+            state.set_seq(&[i; 32], u64::from(i) + 1).unwrap();
         }
-        let partial = PartialState::open(&state, &[3, 1000]);
+        let partial = PartialState::open_with(&state, &[3, 1000], &[[5; 32], [99; 32]]);
         (state, partial)
+    }
+
+    fn account_mut(leaf: &mut TreeLeaf) -> &mut AccountLeaf {
+        match leaf {
+            TreeLeaf::Account(leaf) => leaf,
+            TreeLeaf::Signer(_) => panic!("an account"),
+        }
+    }
+
+    fn signer_mut(leaf: &mut TreeLeaf) -> &mut SignerLeaf {
+        match leaf {
+            TreeLeaf::Signer(leaf) => leaf,
+            TreeLeaf::Account(_) => panic!("a signer"),
+        }
     }
 
     #[test]
     fn forged_openings_miss_the_commitment() {
-        // Catches: a prover opening an account with a balance, flag, or
-        // presence other than the committed one, or editing a neighbor.
+        // Catches: a prover opening an account or signer with a value or
+        // presence other than the committed one (a signer replaying an old
+        // sequence number), or editing a neighbor.
         let (state, honest) = sample();
         let expected = state.commit(&[1; 32]);
         assert_eq!(PolicyState::commit(&honest, &[1; 32]), expected);
@@ -752,18 +930,29 @@ mod tests {
             change(&mut forged);
             PartialState::decode(&forged.encode()).map(|p| PolicyState::commit(&p, &[1; 32]))
         };
-        forgeries.push(forge(&|p| p.opened[0].balance = 5));
-        forgeries.push(forge(&|p| p.opened[0].flags = 1));
-        forgeries.push(forge(&|p| p.opened[0].balance = 0));
-        forgeries.push(forge(&|p| p.opened[1].balance = 5));
+        forgeries.push(forge(&|p| account_mut(&mut p.opened[0]).balance = 5));
+        forgeries.push(forge(&|p| account_mut(&mut p.opened[0]).flags = 1));
+        forgeries.push(forge(&|p| account_mut(&mut p.opened[0]).balance = 0));
+        forgeries.push(forge(&|p| account_mut(&mut p.opened[1]).balance = 5));
+        forgeries.push(forge(&|p| signer_mut(&mut p.opened[2]).seq = 1));
+        forgeries.push(forge(&|p| signer_mut(&mut p.opened[2]).seq = 0));
+        forgeries.push(forge(&|p| signer_mut(&mut p.opened[3]).seq = 1));
         forgeries.push(forge(&|p| {
             let leaf = p.items.iter_mut().find_map(|item| match item {
-                TreeItem::Leaf(leaf) => Some(leaf),
+                TreeItem::Leaf(leaf @ TreeLeaf::Account(_)) => Some(leaf),
                 _ => None,
             });
-            leaf.expect("a neighbor leaf").balance += 1;
+            account_mut(leaf.expect("a neighbor account")).balance += 1;
         }));
-        forgeries.push(forge(&|p| p.account_count += 1));
+        forgeries.push(forge(&|p| {
+            let leaf = p.items.iter_mut().find_map(|item| match item {
+                TreeItem::Leaf(leaf @ TreeLeaf::Signer(_)) => Some(leaf),
+                _ => None,
+            });
+            signer_mut(leaf.expect("a neighbor signer")).seq -= 1;
+        }));
+        forgeries.push(forge(&|p| p.counts.accounts += 1));
+        forgeries.push(forge(&|p| p.counts.signers += 1));
         for (index, forged) in forgeries.iter().enumerate() {
             assert_ne!(forged.as_ref().ok(), Some(&expected), "forgery {index}");
         }
@@ -779,7 +968,7 @@ mod tests {
         };
         // The whole tree as one hash: an opened path must be walked.
         assert_eq!(
-            root(&|items| *items = vec![TreeItem::Hash(Digest(state.accounts_root()))]),
+            root(&|items| *items = vec![TreeItem::Hash(Digest(state.tree_root()))]),
             Err(DecodeError::Invalid)
         );
         // An opened account passed as a neighbor leaf as well.
@@ -802,7 +991,7 @@ mod tests {
             Err(DecodeError::TrailingBytes)
         );
         let mut bytes = honest.encode();
-        bytes[..8].copy_from_slice(b"arbor/v3");
+        bytes[..8].copy_from_slice(b"arbor/p3");
         assert_eq!(PartialState::decode(&bytes), Err(DecodeError::BadHeader));
     }
 
@@ -815,15 +1004,28 @@ mod tests {
         let mut state = State::default();
         state.set_balance(5, 10).unwrap();
         let mut partial = PartialState::open(&state, &[5]);
-        assert_eq!((partial.account_count, partial.counterparty_count), (1, 0));
+        assert_eq!(
+            (partial.counts.accounts, partial.counts.counterparties),
+            (1, 0)
+        );
         assert!(PartialState::decode(&partial.encode()).is_ok());
-        partial.counterparty_count = 1;
+        partial.counts.counterparties = 1;
         assert_eq!(
             PartialState::decode(&partial.encode()),
             Err(DecodeError::Invalid)
         );
         // With room for an unopened onboarded account, the counts decode.
-        partial.account_count = 2;
+        partial.counts.accounts = 2;
         assert!(PartialState::decode(&partial.encode()).is_ok());
+        // More present signers opened than the state holds.
+        let mut state = State::default();
+        state.set_seq(&[1; 32], 1).unwrap();
+        let mut partial = PartialState::open_with(&state, &[], &[[1; 32]]);
+        assert!(PartialState::decode(&partial.encode()).is_ok());
+        partial.counts.signers = 0;
+        assert_eq!(
+            PartialState::decode(&partial.encode()),
+            Err(DecodeError::Invalid)
+        );
     }
 }

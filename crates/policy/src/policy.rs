@@ -3,8 +3,10 @@
 //! Layout, all integers little-endian:
 //!
 //! ```text
-//! magic       8 bytes  "arbor/p1"
-//! rule_count  u8       at most 5
+//! magic       8 bytes  "arbor/p2"
+//! origin_len  u8       1 through ORIGIN_BYTES_MAX
+//! origin      origin_len bytes, printable ASCII without spaces (0x21 through 0x7E)
+//! rule_count  u8       at most 9
 //! rules       rule_count x { kind: u8, body }, kinds strictly increasing
 //!
 //! kind 1, signer:  key_count u16, keys x { scheme u8, key }, key IDs strictly increasing
@@ -26,7 +28,14 @@
 //!
 //! Decoding accepts only canonical bytes, so `encode(decode(b)) == b` and the
 //! policy ID, a hash of the bytes, names exactly one rule set.
+//!
+//! The origin names the one log the policy governs, as a tlog checkpoint's
+//! origin line does. Every signed envelope (entry, manifest, transition, and
+//! so approval) carries [`OriginId::of`] it, and the guest requires it to be
+//! this policy's, so nothing signed for one log is accepted by another. It
+//! is part of the policy ID, so policy IDs are per log too.
 
+use alloc::string::String;
 use alloc::vec::Vec;
 use serde::{Deserialize, Serialize};
 
@@ -36,12 +45,13 @@ use crate::codec::{
 use crate::hash::{sha256, Hash};
 use crate::{
     ENTRY_BYTES_MAX, GOVERNANCE_ADMINS_MAX, LEDGER_ISSUERS_MAX, MANIFEST_ENTRIES_MAX,
-    SCHEMA_FIELDS_MAX, SIGNER_KEYS_MAX,
+    ORIGIN_BYTES_MAX, SCHEMA_FIELDS_MAX, SIGNER_KEYS_MAX,
 };
 
 /// First bytes of every policy encoding.
-pub const POLICY_MAGIC: [u8; 8] = *b"arbor/p1";
+pub const POLICY_MAGIC: [u8; 8] = *b"arbor/p2";
 const POLICY_ID_DOMAIN: &[u8] = b"arbor/policy-id/v1";
+const ORIGIN_ID_DOMAIN: &[u8] = b"arbor/origin/v1";
 
 const KIND_SIGNER: u8 = 1;
 const KIND_SCHEMA: u8 = 2;
@@ -57,6 +67,36 @@ const KIND_COUNT: u32 = 9;
 /// The hash that names a policy in the public statement.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct PolicyId(pub Hash);
+
+/// The hash of a log origin that every signed envelope carries:
+/// `SHA-256("arbor/origin/v1" || origin)`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct OriginId(pub Hash);
+
+impl OriginId {
+    /// The ID of `origin`, which should be a valid origin (see [`origin_valid`]).
+    pub fn of(origin: &str) -> Self {
+        Self(sha256(&[ORIGIN_ID_DOMAIN, origin.as_bytes()]))
+    }
+}
+
+/// Whether `origin` may name a log: 1 through `ORIGIN_BYTES_MAX` bytes of
+/// printable ASCII without spaces, like a tlog checkpoint origin.
+pub fn origin_valid(origin: &str) -> bool {
+    !origin.is_empty()
+        && origin.len() <= ORIGIN_BYTES_MAX as usize
+        && origin.bytes().all(|byte| (0x21..=0x7E).contains(&byte))
+}
+
+/// The origin of Trillian tree `tree_id`, as the service binds its store
+/// (`trillian:<tree_id>`). Trillian signs no origin: a Trillian log root
+/// names no log, so this origin is a convention that whoever anchors the
+/// trusted start vouches for, not something the log attests.
+pub fn trillian_origin(tree_id: i64) -> alloc::string::String {
+    let origin = alloc::format!("trillian/{tree_id}");
+    assert!(origin_valid(&origin));
+    origin
+}
 
 const P256_KEY_ID_DOMAIN: &[u8] = b"arbor/p256-key/v1";
 const SECP256K1_KEY_ID_DOMAIN: &[u8] = b"arbor/secp256k1-key/v1";
@@ -214,9 +254,12 @@ pub struct GovernanceRule {
     pub delay: u64,
 }
 
-/// A policy: each rule is optional and appears at most once.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+/// A policy: the log it governs, and rules that are each optional and
+/// appear at most once. Start from [`Policy::new`].
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Policy {
+    /// The log this policy governs. See the module docs.
+    pub origin: String,
     pub signer: Option<SignerRule>,
     pub schema: Option<SchemaRule>,
     pub time: Option<TimeRule>,
@@ -236,6 +279,27 @@ impl PolicyId {
 }
 
 impl Policy {
+    /// A policy for the log `origin` with no rules.
+    pub fn new(origin: &str) -> Self {
+        Self {
+            origin: origin.into(),
+            signer: None,
+            schema: None,
+            time: None,
+            ledger: None,
+            manifest: None,
+            approval: None,
+            limit: None,
+            counterparty: None,
+            governance: None,
+        }
+    }
+
+    /// The origin ID every signed envelope under this policy must carry.
+    pub fn origin_id(&self) -> OriginId {
+        OriginId::of(&self.origin)
+    }
+
     /// The policy's ID: a hash of its canonical encoding.
     pub fn id(&self) -> PolicyId {
         PolicyId::of_bytes(&self.encode())
@@ -247,6 +311,8 @@ impl Policy {
         self.validate().expect("policy must be valid to encode");
         let mut out = Vec::new();
         out.extend_from_slice(&POLICY_MAGIC);
+        put_count_u8(&mut out, self.origin.len());
+        out.extend_from_slice(self.origin.as_bytes());
         let rule_count = [
             self.signer.is_some(),
             self.schema.is_some(),
@@ -323,8 +389,11 @@ impl Policy {
         if reader.array::<8>()? != POLICY_MAGIC {
             return Err(DecodeError::BadHeader);
         }
+        let origin_len = reader.count_u8(ORIGIN_BYTES_MAX)?;
+        let origin = core::str::from_utf8(reader.take(origin_len as usize)?)
+            .map_err(|_| DecodeError::Invalid)?;
         let rule_count = reader.count_u8(KIND_COUNT)?;
-        let mut policy = Policy::default();
+        let mut policy = Policy::new(origin);
         let mut kind_previous = 0u8;
         for _ in 0..rule_count {
             let kind = reader.u8()?;
@@ -383,6 +452,9 @@ impl Policy {
 
     /// Checks limits and orderings that make the encoding canonical.
     pub fn validate(&self) -> Result<(), DecodeError> {
+        if !origin_valid(&self.origin) {
+            return Err(DecodeError::Invalid);
+        }
         if let Some(rule) = &self.signer {
             check_list(&rule.keys, SIGNER_KEYS_MAX, SignerKey::id)?;
             if rule.keys.is_empty() {
@@ -481,6 +553,7 @@ impl Policy {
         signer
             && approval
             && counterparty
+            && self.origin == next.origin
             && self.schema == next.schema
             && self.time == next.time
             && self.ledger == next.ledger
@@ -681,7 +754,7 @@ mod tests {
                 issuers: vec![0],
             }),
             manifest: Some(ManifestRule { entries_max: 100 }),
-            ..Policy::default()
+            ..Policy::new("example.com/log")
         }
     }
 
@@ -876,8 +949,40 @@ mod tests {
     }
 
     #[test]
+    fn origin_is_validated_and_names_the_policy() {
+        // Catches: an unchecked origin (empty, spaces, control bytes, too
+        // long) and an origin left out of the policy ID.
+        let long = "a".repeat(ORIGIN_BYTES_MAX as usize);
+        assert!(Policy::new(&long).validate().is_ok());
+        for origin in ["", "a b", "a\nb", "\u{e9}", &long[..1].repeat(256)] {
+            assert_eq!(
+                Policy::new(origin).validate(),
+                Err(DecodeError::Invalid),
+                "{origin:?}"
+            );
+        }
+        let (a, b) = (
+            full_policy(),
+            Policy {
+                origin: "example.com/other".into(),
+                ..full_policy()
+            },
+        );
+        assert_ne!(a.id(), b.id());
+        assert_ne!(a.origin_id(), b.origin_id());
+        // Version 1 policies, which name no log, are refused.
+        let mut bytes = a.encode();
+        bytes[7] = b'1';
+        assert_eq!(Policy::decode(&bytes), Err(DecodeError::BadHeader));
+        // A non-UTF-8 or non-printable origin fails to decode.
+        let mut bytes = a.encode();
+        bytes[9] = 0x20;
+        assert_eq!(Policy::decode(&bytes), Err(DecodeError::Invalid));
+    }
+
+    #[test]
     fn round_trips_canonically() {
-        for policy in [full_policy(), Policy::default()] {
+        for policy in [full_policy(), Policy::new("o")] {
             let bytes = policy.encode();
             let decoded = Policy::decode(&bytes).unwrap();
             assert_eq!(decoded, policy);
@@ -985,16 +1090,18 @@ mod tests {
 
     #[test]
     fn decode_rejects_repeated_or_unknown_rule_kinds() {
+        // Magic and the one-byte origin "o".
+        let header = [&POLICY_MAGIC[..], &[1, b'o']].concat();
         // Two time rules: kinds 3, 3.
-        let mut bytes = POLICY_MAGIC.to_vec();
+        let mut bytes = header.clone();
         bytes.extend_from_slice(&[2, KIND_TIME, 1, KIND_TIME, 0]);
         assert_eq!(Policy::decode(&bytes), Err(DecodeError::NotCanonical));
         // Unknown kind 10.
-        let mut bytes = POLICY_MAGIC.to_vec();
+        let mut bytes = header.clone();
         bytes.extend_from_slice(&[1, 10]);
         assert_eq!(Policy::decode(&bytes), Err(DecodeError::BadTag));
         // A boolean that is neither 0 nor 1.
-        let mut bytes = POLICY_MAGIC.to_vec();
+        let mut bytes = header;
         bytes.extend_from_slice(&[1, KIND_TIME, 2]);
         assert_eq!(Policy::decode(&bytes), Err(DecodeError::BadTag));
     }
