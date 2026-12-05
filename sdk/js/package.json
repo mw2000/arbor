@@ -1,0 +1,22 @@
+{
+  "name": "@arbor/verify",
+  "version": "0.1.0",
+  "description": "Verify Arbor checkpoints, witness cosignatures, proof chains, receipts, and Jolt zero-knowledge append proofs, in WebAssembly",
+  "license": "MIT",
+  "type": "module",
+  "main": "index.js",
+  "types": "index.d.ts",
+  "exports": {
+    ".": { "types": "./index.d.ts", "default": "./index.js" },
+    "./wasm/explorer.wasm": "./wasm/explorer.wasm",
+    "./wasm/zk.wasm": "./wasm/zk.wasm"
+  },
+  "files": ["index.js", "index.d.ts", "wasm/explorer.wasm", "wasm/zk.wasm", "README.md"],
+  "engines": { "node": ">=18" },
+  "scripts": {
+    "build": "bash scripts/build-wasm.sh",
+    "prepack": "bash scripts/build-wasm.sh",
+    "test": "node --test test/"
+  },
+  "repository": { "type": "git", "url": "https://github.com/mw2000/arbor", "directory": "sdk/js" }
+}

@@ -161,3 +161,28 @@ jobs:
             kubectl kustomize --load-restrictor LoadRestrictionsNone "etc/deploy/$overlay" \
               | kubeconform -strict -summary -kubernetes-version 1.33.0 -
           done
+
+  sdk:
+    name: SDKs (@arbor/verify, arbor-client)
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup toolchain install && rustup target add wasm32-unknown-unknown
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: sdk-wasm
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      # The explorer's wasm modules, with this commit's verifier-key pin compiled in. The live
+      # half (real proofs, chains, receipts) runs in the Docker workflow against the stack.
+      - name: "@arbor/verify: build the wasm and test"
+        working-directory: sdk/js
+        run: npm run build && npm test
+      - uses: astral-sh/setup-uv@v6
+      - name: "arbor-client: the committed stubs match arbor.proto"
+        run: sdk/python/generate.sh && git diff --exit-code sdk/python/src
+      - name: "arbor-client: test (fake service, TLS, bearer token)"
+        working-directory: sdk/python
+        run: uv run --locked --group dev pytest -v

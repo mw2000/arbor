@@ -26,3 +26,9 @@ Thumbs.db
 .amp/portals/*
 # Built by apps/explorer/build-wasm.sh
 apps/explorer/web/*.wasm
+
+# SDK build outputs (sdk/js/scripts/build-wasm.sh, uv)
+sdk/js/wasm/
+sdk/js/node_modules/
+sdk/python/.venv/
+__pycache__/

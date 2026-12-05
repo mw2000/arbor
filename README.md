@@ -293,6 +293,8 @@ bin/
   service/     arbor-service-bin (gRPC server)
   witness/     arbor-witness (witness server)
 apps/explorer/ Arbor Explorer: browser-verified log, proofs, receipts (docs/explorer.md)
+sdk/js/        @arbor/verify: verify checkpoints, receipts, and ZK proofs in Node or a browser
+sdk/python/    arbor-client: Python client for the gRPC service
 examples/      Rust examples (bank-ledger, audit-log, tessera-tiles, ...)
 etc/docker/    Dockerfile and docker-compose
 etc/deploy/    Kubernetes manifests (kustomize) and a kind demo

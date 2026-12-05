@@ -16,6 +16,7 @@ on:
       - "crates/witness/**"
       - ".github/workflows/docker.yml"
       - "apps/explorer/**"
+      - "sdk/**"
       - "crates/log/**"
       # The bank demo (below) runs the CLI and both guests on every format.
       - "crates/core/**"
@@ -76,6 +77,15 @@ jobs:
           name: explorer-smoke
           path: /tmp/explorer-smoke
           if-no-files-found: ignore
+      # The SDKs against the live stack: @arbor/verify checks the explorer's cosigned checkpoints,
+      # proof chain, Jolt proofs, and sample receipts (and that tampered ones fail) in Node, with
+      # the stack's own wasm; arbor-client submits to Arbor on Tessera and fetches the receipts.
+      - name: "@arbor/verify against the live explorer"
+        run: ARBOR_EXPLORER_URL=http://localhost:8080 node --test sdk/js/test/live.test.js
+      - uses: astral-sh/setup-uv@v6
+      - name: arbor-client against Arbor on Tessera
+        working-directory: sdk/python
+        run: ARBOR_GRPC=localhost:50052 uv run --locked --group dev pytest -v
       - name: Install protoc
         run: sudo apt-get update -qq && sudo apt-get install -y -qq protobuf-compiler libprotobuf-dev
       - run: rustup toolchain install
