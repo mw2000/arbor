@@ -14,6 +14,7 @@ Order of priorities: safety, performance, developer experience.
 | `crates/verify` | Proof verification |
 | `crates/log` | `LogBackend` (read) and `LogWriter` (submit) traits: what Arbor needs from any log |
 | `crates/trillian` | Trillian `LogBackend` |
+| `crates/tiles` | C2SP tlog-tiles `LogBackend` (Tessera, Sunlight, Static CT, Rekor v2): checkpoints, witnesses, tiles, proofs |
 | `crates/store` | Durable job, proof, and checkpoint storage (SQLite) |
 | `crates/server` | gRPC service; sync, job queue, and prover engine and metrics (landing) |
 | `crates/sim` | Deterministic simulation testing (DST) of the engine (landing) |

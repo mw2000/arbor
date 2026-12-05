@@ -6,6 +6,9 @@ publish = false
 
 [dependencies]
 arbor-server = { path = "../crates/server" }
+arbor-core = { path = "../crates/core" }
+arbor-log = { path = "../crates/log" }
+arbor-tiles = { path = "../crates/tiles" }
 tonic = "0.12"
 tokio = { version = "1", features = ["full"] }
 serde = { version = "1", features = ["derive"] }
@@ -26,3 +29,7 @@ path = "src/audit_log.rs"
 [[example]]
 name = "certificate-transparency"
 path = "src/certificate_transparency.rs"
+
+[[example]]
+name = "tessera-tiles"
+path = "src/tessera_tiles.rs"

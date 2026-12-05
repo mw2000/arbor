@@ -10,6 +10,7 @@ Runnable Rust examples demonstrating different use cases for Arbor.
 | software-supply-chain | `cargo run --example software-supply-chain` | Binary transparency for release artifacts |
 | audit-log | `cargo run --example audit-log` | Tamper-evident user access tracking |
 | certificate-transparency | `cargo run --example certificate-transparency` | Publicly auditable TLS certificate issuance |
+| tessera-tiles | `cargo run --example tessera-tiles` | Write to a Tessera tile log, sync and verify from tiles, build proofs (needs only `docker compose ... up -d tessera`) |
 
 ## Setup
 

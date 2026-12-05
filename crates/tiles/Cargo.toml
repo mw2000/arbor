@@ -1,0 +1,27 @@
+[package]
+name = "arbor-tiles"
+version = "0.1.0"
+edition = "2021"
+description = "C2SP tlog-tiles client: signed notes, checkpoints, witness cosignatures, tiles, and proofs"
+
+[features]
+default = ["http"]
+# HTTP fetcher (reqwest + rustls). Disable for simulation-only or embedded use.
+http = ["dep:reqwest", "dep:futures-util"]
+
+[dependencies]
+arbor-core = { path = "../core" }
+arbor-log = { path = "../log" }
+base64 = "0.22"
+ed25519-dalek = "2"
+p256 = { version = "0.13", default-features = false, features = ["ecdsa", "pkcs8", "std"] }
+sha2 = "0.10"
+thiserror = "2"
+futures-util = { version = "0.3", default-features = false, features = ["alloc"], optional = true }
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "gzip"], optional = true }
+
+[dev-dependencies]
+base64 = "0.22"
+ed25519-dalek = { version = "2", features = ["rand_core"] }
+p256 = { version = "0.13", default-features = false, features = ["ecdsa", "pkcs8", "pem", "std"] }
+tokio = { version = "1", features = ["macros", "rt-multi-thread"] }

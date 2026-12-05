@@ -11,6 +11,7 @@
 #   cargo run --example audit-log
 #   cargo run --example software-supply-chain
 #   cargo run --example certificate-transparency
+#   cargo run --example tessera-tiles      # needs only the tessera service
 #
 # Tear down:
 #   docker compose -f etc/docker/docker-compose.examples.yml down -v
@@ -62,6 +63,27 @@ services:
       mysql:
         condition: service_healthy
 
+  # Tessera POSIX log (C2SP tlog-tiles), read by arbor-tiles. The keys are
+  # Tessera's public demo keys: never use them outside local testing.
+  tessera:
+    build:
+      context: .
+      dockerfile: tessera.Dockerfile
+    environment:
+      LOG_PRIVATE_KEY: "PRIVATE+KEY+example.com/log/testdata+33d7b496+AeymY/SZAX0jZcJ8enZ5FY1Dz+wTML2yWSkK+9DSF3eg"
+    command:
+      - --storage_dir=/data/log
+      - --listen=:2025
+    ports:
+      - "2025:2025"
+    volumes:
+      - tessera_data:/data
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://localhost:2025/checkpoint"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+
   arbor:
     build:
       context: ../..
@@ -98,5 +120,6 @@ services:
       - /opt/arbor/guest-elf
 
 volumes:
+  tessera_data:
   mysql_data:
   arbor_data:

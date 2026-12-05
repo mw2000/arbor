@@ -18,6 +18,7 @@ arbor/
     policy/     -- no_std policy engine the guest runs over private entries
     log/        -- LogBackend / LogWriter traits
     trillian/   -- Trillian gRPC client: syncs log leaves, verifies roots
+    tiles/      -- C2SP tlog-tiles client (Tessera, Sunlight, Rekor v2): checkpoints, witnesses, proofs
     server/     -- gRPC service layer (library)
     store/      -- Proof + job storage (SQLite)
     verify/     -- Standalone verifier for all proof types
