@@ -8,6 +8,10 @@ description = "C2SP tlog-witness: verify consistency and cosign transparency log
 # Verify append proofs with arbor-verify (Jolt). Off for tests and DST, which
 # use a fake AppendVerifier.
 jolt = ["dep:arbor-verify"]
+# Keys in a PKCS#11 HSM (SoftHSM2, AWS CloudHSM, YubiHSM, Thales, ...).
+pkcs11 = ["dep:cryptoki"]
+# Keys in Google Cloud KMS (EC_SIGN_ED25519), over REST.
+gcp-kms = ["dep:ureq"]
 
 [dependencies]
 arbor-core = { path = "../core" }
@@ -19,13 +23,16 @@ arbor-verify = { path = "../verify", optional = true }
 arbor-tiles = { path = "../tiles", default-features = false, features = ["ml-dsa"] }
 aws-lc-rs = "1.19"
 base64 = "0.22"
+cryptoki = { version = "0.10", optional = true }
 ed25519-dalek = "2"
 sha2 = "0.10"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 thiserror = "2"
+ureq = { version = "2", optional = true, features = ["json"] }
 
 [dev-dependencies]
 arbor-tiles = { path = "../tiles" }
+ed25519-dalek = "2"
 base64 = "0.22"
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "time"] }

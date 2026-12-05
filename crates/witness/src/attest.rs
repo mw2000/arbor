@@ -23,7 +23,7 @@ use arbor_core::{AppendProof, AppendStatement, Hash};
 use arbor_proof_file::ProofFile;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use base64::Engine as _;
-use ed25519_dalek::{Signer as _, SigningKey};
+use ed25519_dalek::SigningKey;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
@@ -225,7 +225,7 @@ fn first_policy(statement: &AppendStatement) -> Result<arbor_core::PolicyStateme
 /// The witness's attestation signing key.
 pub struct AttestationKey {
     pub name: String,
-    signer: SigningKey,
+    signer: Box<dyn crate::Ed25519Signer>,
 }
 
 impl AttestationKey {
@@ -236,15 +236,19 @@ impl AttestationKey {
         hasher.update(ATTESTATION_SEED_DOMAIN);
         hasher.update(ed25519_seed);
         let seed: [u8; 32] = hasher.finalize().into();
+        AttestationKey::new(witness_name, Box::new(SigningKey::from_bytes(&seed)))
+    }
+
+    /// An attestation key held elsewhere (an HSM or KMS).
+    pub fn new(witness_name: &str, signer: Box<dyn crate::Ed25519Signer>) -> AttestationKey {
         AttestationKey {
             name: format!("{witness_name}{ATTESTATION_KEY_SUFFIX}"),
-            signer: SigningKey::from_bytes(&seed),
+            signer,
         }
     }
 
     pub fn verifier_key(&self) -> VerifierKey {
-        VerifierKey::ed25519(&self.name, self.signer.verifying_key().to_bytes())
-            .expect("valid name")
+        VerifierKey::ed25519(&self.name, self.signer.public_key()).expect("valid name")
     }
 
     /// Sign the attestation for a checkpoint transition.
@@ -257,7 +261,7 @@ impl AttestationKey {
         attested: &Attested,
         verifier_key_id: &str,
         now_s: u64,
-    ) -> Vec<u8> {
+    ) -> Result<Vec<u8>, crate::SignerError> {
         let text = attestation_text(
             witness_name,
             checkpoint,
@@ -267,12 +271,12 @@ impl AttestationKey {
             verifier_key_id,
             now_s,
         );
-        let public = self.signer.verifying_key().to_bytes();
+        let public = self.signer.public_key();
         let mut body = key_id(&self.name, SIGNATURE_TYPE_ED25519, &public)
             .to_be_bytes()
             .to_vec();
-        body.extend_from_slice(&self.signer.sign(text.as_bytes()).to_bytes());
-        format!("{text}\n\u{2014} {} {}\n", self.name, BASE64.encode(body)).into_bytes()
+        body.extend_from_slice(&self.signer.sign(text.as_bytes())?);
+        Ok(format!("{text}\n\u{2014} {} {}\n", self.name, BASE64.encode(body)).into_bytes())
     }
 }
 

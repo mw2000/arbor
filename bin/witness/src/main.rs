@@ -113,9 +113,34 @@ struct Serve {
     /// Witness name, such as witness.example.com/w1.
     #[arg(long)]
     name: String,
-    /// Key file from `keygen`.
-    #[arg(long)]
-    key: PathBuf,
+    /// Key file from `keygen` (for --signer file).
+    #[arg(long, required_if_eq("signer", "file"))]
+    key: Option<PathBuf>,
+    /// Where the Ed25519 keys live: `file` (development), `pkcs11` (an HSM), or
+    /// `gcp-kms` (Google Cloud KMS). With an HSM or KMS, ML-DSA-44 cosigning is off.
+    #[arg(long, value_enum, default_value_t = SignerKind::File)]
+    signer: SignerKind,
+    /// PKCS#11 module, such as /usr/lib/softhsm/libsofthsm2.so.
+    #[arg(long, required_if_eq("signer", "pkcs11"))]
+    pkcs11_module: Option<PathBuf>,
+    /// PKCS#11 token label.
+    #[arg(long, required_if_eq("signer", "pkcs11"))]
+    pkcs11_token: Option<String>,
+    /// File holding the token's user PIN (a mounted secret).
+    #[arg(long, required_if_eq("signer", "pkcs11"))]
+    pkcs11_pin_file: Option<PathBuf>,
+    /// Label of the Ed25519 key pair that cosigns checkpoints.
+    #[arg(long, default_value = "arbor-witness-cosign")]
+    pkcs11_cosign_label: String,
+    /// Label of the Ed25519 key pair that signs attestations (must differ).
+    #[arg(long, default_value = "arbor-witness-attest")]
+    pkcs11_attest_label: String,
+    /// Cloud KMS key version that cosigns: projects/…/cryptoKeyVersions/N (EC_SIGN_ED25519).
+    #[arg(long, required_if_eq("signer", "gcp-kms"))]
+    gcp_kms_cosign_key: Option<String>,
+    /// Cloud KMS key version that signs attestations (must differ).
+    #[arg(long, required_if_eq("signer", "gcp-kms"))]
+    gcp_kms_attest_key: Option<String>,
     /// Directory for per-log state.
     #[arg(long)]
     store: PathBuf,
@@ -247,11 +272,72 @@ fn log_verifiers(
     Ok(logs)
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
+enum SignerKind {
+    File,
+    Pkcs11,
+    GcpKms,
+}
+
+/// The witness's keys from wherever --signer says they live. HSM and KMS signers are
+/// wrapped in `Checked`: each signature is verified before the witness uses it.
+fn witness_keys(serve: &Serve) -> Result<WitnessKeys, Box<dyn std::error::Error>> {
+    use arbor_witness::Checked;
+    let (cosigner, attestor): (
+        Box<dyn arbor_witness::Ed25519Signer>,
+        Box<dyn arbor_witness::Ed25519Signer>,
+    ) = match serve.signer {
+        SignerKind::File => {
+            let path = serve.key.as_deref().ok_or("--signer file needs --key")?;
+            return load_keys(path, &serve.name, serve.mldsa);
+        }
+        SignerKind::Pkcs11 => {
+            let pin = std::fs::read_to_string(
+                serve.pkcs11_pin_file.as_ref().ok_or("--pkcs11-pin-file")?,
+            )?;
+            let token = arbor_witness::pkcs11::Token::open(
+                serve.pkcs11_module.as_ref().ok_or("--pkcs11-module")?,
+                serve.pkcs11_token.as_deref().ok_or("--pkcs11-token")?,
+                pin.trim(),
+            )?;
+            (
+                Box::new(Checked::new(token.signer(&serve.pkcs11_cosign_label)?)?),
+                Box::new(Checked::new(token.signer(&serve.pkcs11_attest_label)?)?),
+            )
+        }
+        SignerKind::GcpKms => {
+            use arbor_witness::gcp_kms::{Endpoints, GcpKmsSigner};
+            let open = |name: &Option<String>| -> Result<_, Box<dyn std::error::Error>> {
+                let name = name
+                    .as_deref()
+                    .ok_or("--gcp-kms-cosign-key and --gcp-kms-attest-key")?;
+                Ok(Checked::new(GcpKmsSigner::open(
+                    name,
+                    Endpoints::default(),
+                )?)?)
+            };
+            (
+                Box::new(open(&serve.gcp_kms_cosign_key)?),
+                Box::new(open(&serve.gcp_kms_attest_key)?),
+            )
+        }
+    };
+    if serve.mldsa {
+        info!("ML-DSA-44 cosigning is off: its key is not held by the HSM or KMS");
+    }
+    Ok(WitnessKeys::from_signers(
+        &serve.name,
+        cosigner,
+        attestor,
+        None,
+    )?)
+}
+
 type AppWitness = Arc<Witness<DirectoryStore>>;
 
 async fn run(serve: Serve) -> Result<(), Box<dyn std::error::Error>> {
     arbor_witness::metrics::init();
-    let keys = load_keys(&serve.key, &serve.name, serve.mldsa)?;
+    let keys = witness_keys(&serve)?;
     for key in keys.verifier_keys() {
         info!(
             vkey = key.to_vkey().expect("cosigner keys encode"),

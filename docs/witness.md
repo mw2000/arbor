@@ -110,6 +110,39 @@ arbor-witness serve --name witness.example.com/w1 \
   name**, publish it, and tell log operators and the witness network. Never
   reuse a name with a new key: clients identify witnesses by name and key.
 
+### Keys in an HSM or KMS
+
+`--signer` chooses where the Ed25519 keys live. File keys (above) are for
+development; in production the private keys should never be on the host.
+
+| `--signer` | Keys | Flags |
+| --- | --- | --- |
+| `file` (default) | the key file | `--key` |
+| `pkcs11` | an HSM: SoftHSM2, AWS CloudHSM, YubiHSM 2, Thales Luna, nShield | `--pkcs11-module`, `--pkcs11-token`, `--pkcs11-pin-file`, `--pkcs11-cosign-label`, `--pkcs11-attest-label` |
+| `gcp-kms` | Google Cloud KMS, `EC_SIGN_ED25519` (HSM or software protection) | `--gcp-kms-cosign-key`, `--gcp-kms-attest-key` (key version names) |
+
+- Two Ed25519 keys, which must differ: one cosigns checkpoints, one signs
+  attestations. The token or KMS signs; the private keys never leave it. Each
+  signature is verified against the public key before the witness uses it, so a
+  misconfigured slot or substituted key fails loudly instead of publishing
+  unverifiable cosignatures. The witness refuses to start until both keys sign.
+- PKCS#11: generate the pairs inside the token (`CKK_EC_EDWARDS`, signs with
+  `CKM_EDDSA`), for example
+  `pkcs11-tool --module $MODULE --login --keypairgen --key-type EC:edwards25519 --label arbor-witness-cosign`.
+  The PIN comes from a file (a mounted secret), never a flag.
+- Cloud KMS: the pod's service account (Workload Identity) needs
+  `roles/cloudkms.signerVerifier` on both key versions; tokens come from the
+  metadata server.
+- AWS KMS also signs Ed25519 (`ECC_NIST_EDWARDS25519`, `ED25519_SHA_512` with
+  `MessageType: RAW`), but Arbor has no AWS KMS signer yet; use AWS CloudHSM
+  through `pkcs11`.
+- ML-DSA-44 cosigning is off with an HSM or KMS: few offer it. The witness then
+  publishes two vkeys (Ed25519 cosigner, attestation).
+- Rotating a key is a new key under a new witness name, as above.
+- Tested: SoftHSM2 end to end (`cargo test -p arbor-witness --features pkcs11
+  --test pkcs11 -- --ignored`, also in CI), and Cloud KMS against a stand-in for
+  its REST API. No real Cloud KMS key has been exercised.
+
 ## Backups and recovery
 
 - State is one JSON file per log in `--store` (`<sha256(origin)>.json`),

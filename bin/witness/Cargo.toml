@@ -15,7 +15,7 @@ arbor-tiles = { path = "../../crates/tiles" }
 arbor-log = { path = "../../crates/log" }
 arbor-metrics = { path = "../../crates/metrics" }
 arbor-proof-file = { path = "../../crates/proof-file" }
-arbor-witness = { path = "../../crates/witness", features = ["jolt"] }
+arbor-witness = { path = "../../crates/witness", features = ["jolt", "pkcs11", "gcp-kms"] }
 aws-lc-rs = "1.19"
 axum = "0.7"
 base64 = "0.22"

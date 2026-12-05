@@ -14,7 +14,12 @@
 
 pub mod attest;
 pub mod feed;
+#[cfg(feature = "gcp-kms")]
+pub mod gcp_kms;
 pub mod metrics;
+#[cfg(feature = "pkcs11")]
+pub mod pkcs11;
+pub mod signer;
 pub mod store;
 
 use std::collections::BTreeMap;
@@ -32,9 +37,10 @@ use arbor_tiles::{Checkpoint, CheckpointVerifier, Note, VerifierKey};
 use aws_lc_rs::signature::{KeyPair as _, PqdsaKeyPair, ML_DSA_44_SIGNING};
 use base64::engine::general_purpose::STANDARD as BASE64;
 use base64::Engine as _;
-use ed25519_dalek::{Signer as _, SigningKey};
+use ed25519_dalek::SigningKey;
 
 pub use attest::{AppendVerifier, AttestConfig, AttestationHead, AttestationKey};
+pub use signer::{Checked, Ed25519Signer, SignerError};
 pub use store::{origin_hash, DirectoryStore, LogState, MemoryStore, StoreError, WitnessStore};
 
 /// Most consistency proof lines a request may carry (the spec's limit).
@@ -70,6 +76,9 @@ pub enum AddError {
     /// 500: the store failed.
     #[error("store: {0}")]
     Store(String),
+    /// 500: the signing key (file, HSM, or KMS) failed; nothing was cosigned or stored.
+    #[error("signer: {0}")]
+    Signer(String),
 }
 
 impl AddError {
@@ -82,6 +91,7 @@ impl AddError {
             AddError::Conflict { .. } => "conflict",
             AddError::Unprocessable(_) => "unprocessable",
             AddError::Store(_) => "store_error",
+            AddError::Signer(_) => "signer_error",
         }
     }
 
@@ -92,7 +102,7 @@ impl AddError {
             AddError::UnknownLog(_) => 404,
             AddError::Conflict { .. } => 409,
             AddError::Unprocessable(_) => 422,
-            AddError::Store(_) => 500,
+            AddError::Store(_) | AddError::Signer(_) => 500,
         }
     }
 }
@@ -165,8 +175,9 @@ impl AddRequest {
 /// The witness's signing keys.
 pub struct WitnessKeys {
     pub name: String,
-    pub ed25519: SigningKey,
+    cosigner: Box<dyn Ed25519Signer>,
     pub mldsa44: Option<PqdsaKeyPair>,
+    attestation: AttestationKey,
 }
 
 impl WitnessKeys {
@@ -188,19 +199,38 @@ impl WitnessKeys {
         };
         Ok(WitnessKeys {
             name: name.to_string(),
-            ed25519: SigningKey::from_bytes(&ed25519_seed),
+            cosigner: Box::new(SigningKey::from_bytes(&ed25519_seed)),
             mldsa44,
+            // Derived from the Ed25519 seed, so a file key needs no second file.
+            attestation: AttestationKey::derive(name, &ed25519_seed),
         })
     }
 
-    /// The key that signs attestations, derived from the Ed25519 seed.
-    pub fn attestation_key(&self) -> AttestationKey {
-        AttestationKey::derive(&self.name, &self.ed25519.to_bytes())
+    /// Keys held elsewhere (an HSM or KMS): one Ed25519 key cosigns, a different one
+    /// signs attestations. ML-DSA-44 stays a file seed or off: HSMs rarely offer it.
+    pub fn from_signers(
+        name: &str,
+        cosigner: Box<dyn Ed25519Signer>,
+        attestation: Box<dyn Ed25519Signer>,
+        mldsa44_seed: Option<[u8; 32]>,
+    ) -> Result<WitnessKeys, String> {
+        if cosigner.public_key() == attestation.public_key() {
+            return Err("the cosigning and attestation keys must differ".into());
+        }
+        let mut keys = WitnessKeys::from_seeds(name, [0; 32], mldsa44_seed)?;
+        keys.cosigner = cosigner;
+        keys.attestation = AttestationKey::new(name, attestation);
+        Ok(keys)
+    }
+
+    /// The key that signs attestations.
+    pub fn attestation_key(&self) -> &AttestationKey {
+        &self.attestation
     }
 
     /// Verifier keys for clients, Ed25519 first.
     pub fn verifier_keys(&self) -> Vec<VerifierKey> {
-        let ed25519 = self.ed25519.verifying_key().to_bytes();
+        let ed25519 = self.cosigner.public_key();
         let mut keys =
             vec![VerifierKey::cosignature_ed25519(&self.name, ed25519).expect("valid name")];
         if let Some(pair) = &self.mldsa44 {
@@ -211,13 +241,18 @@ impl WitnessKeys {
     }
 
     /// Cosignature lines for a verified checkpoint at `now_s`.
-    fn cosign(&self, text: &str, checkpoint: &Checkpoint, now_s: u64) -> Vec<NoteSignature> {
-        let public = self.ed25519.verifying_key().to_bytes();
+    fn cosign(
+        &self,
+        text: &str,
+        checkpoint: &Checkpoint,
+        now_s: u64,
+    ) -> Result<Vec<NoteSignature>, SignerError> {
+        let public = self.cosigner.public_key();
         let signature = self
-            .ed25519
-            .sign(cosignature_message(now_s, text).as_bytes());
+            .cosigner
+            .sign(cosignature_message(now_s, text).as_bytes())?;
         let mut body = now_s.to_be_bytes().to_vec();
-        body.extend_from_slice(&signature.to_bytes());
+        body.extend_from_slice(&signature);
         let mut lines = vec![NoteSignature {
             name: self.name.clone(),
             key_id: key_id(&self.name, SIGNATURE_TYPE_COSIGNATURE_ED25519, &public),
@@ -238,7 +273,7 @@ impl WitnessKeys {
                 signature: body,
             });
         }
-        lines
+        Ok(lines)
     }
 }
 
@@ -263,7 +298,6 @@ pub struct Witness<S> {
     origins_by_hash: BTreeMap<String, String>,
     store: S,
     attest: Option<AttestConfig>,
-    attestation_key: AttestationKey,
 }
 
 /// What a request establishes once its checkpoint verified and is consistent.
@@ -293,14 +327,12 @@ impl<S: WitnessStore> Witness<S> {
             }
         }
         assert_eq!(by_origin.len(), origins_by_hash.len());
-        let attestation_key = keys.attestation_key();
         Ok(Witness {
             keys,
             logs: by_origin,
             origins_by_hash,
             store,
             attest: None,
-            attestation_key,
         })
     }
 
@@ -320,7 +352,7 @@ impl<S: WitnessStore> Witness<S> {
     }
 
     pub fn attestation_key(&self) -> &AttestationKey {
-        &self.attestation_key
+        self.keys.attestation_key()
     }
 
     pub fn keys(&self) -> &WitnessKeys {
@@ -422,15 +454,19 @@ impl<S: WitnessStore> Witness<S> {
             now_s,
         )
         .map_err(AddError::Unprocessable)?;
-        let attestation = self.attestation_key.sign(
-            &self.keys.name,
-            &transition.checkpoint,
-            request.size_old,
-            &root_old,
-            &attested,
-            config.verifier.key_id(),
-            now_s,
-        );
+        let attestation = self
+            .keys
+            .attestation_key()
+            .sign(
+                &self.keys.name,
+                &transition.checkpoint,
+                request.size_old,
+                &root_old,
+                &attested,
+                config.verifier.key_id(),
+                now_s,
+            )
+            .map_err(|e| AddError::Signer(e.to_string()))?;
         let lines = self.commit(
             request,
             &transition,
@@ -511,7 +547,10 @@ impl<S: WitnessStore> Witness<S> {
     ) -> Result<Vec<u8>, AddError> {
         let checkpoint = &transition.checkpoint;
         let verifier = &self.logs[&checkpoint.origin];
-        let cosignatures = self.keys.cosign(&transition.note.text, checkpoint, now_s);
+        let cosignatures = self
+            .keys
+            .cosign(&transition.note.text, checkpoint, now_s)
+            .map_err(|e| AddError::Signer(e.to_string()))?;
         let state = LogState {
             size: checkpoint.size,
             root_hash: checkpoint.root_hash,
