@@ -268,6 +268,27 @@ pub enum AppendError {
 /// history gets a different `root_old` (barring a SHA-256 collision), and
 /// a verifier who expects the real one rejects the proof.
 pub fn apply_append(witness: &AppendWitness) -> Result<AppendStatement, AppendError> {
+    apply_append_with(witness, None)
+}
+
+/// [`apply_append`] with the committed leaves already computed, so a caller
+/// that also needs them (the guest's policy check, for signed manifests)
+/// hashes each entry once. `leaves` must be `entries[i].leaf()` for a
+/// committed witness; this is checked by length and mode, and the caller
+/// derives them from the same witness.
+pub fn apply_append_committed(
+    witness: &AppendWitness,
+    leaves: &[Hash],
+) -> Result<AppendStatement, AppendError> {
+    assert_eq!(witness.entries_new.leaf_mode(), LeafMode::Committed);
+    assert_eq!(witness.entries_new.len(), leaves.len());
+    apply_append_with(witness, Some(leaves))
+}
+
+fn apply_append_with(
+    witness: &AppendWitness,
+    leaves: Option<&[Hash]>,
+) -> Result<AppendStatement, AppendError> {
     let tree_size_old = witness.tree_size_old;
     if witness.frontier_old.len() != tree_size_old.count_ones() as usize {
         return Err(AppendError::FrontierShape);
@@ -282,7 +303,14 @@ pub fn apply_append(witness: &AppendWitness) -> Result<AppendStatement, AppendEr
 
     let mut compact = CompactRange::from_parts(witness.frontier_old.clone(), tree_size_old);
     let root_old = compact.root();
-    witness.entries_new.append_to(&mut compact);
+    match leaves {
+        Some(leaves) => {
+            for leaf in leaves {
+                compact.append(leaf);
+            }
+        }
+        None => witness.entries_new.append_to(&mut compact),
+    }
     assert_eq!(compact.size(), tree_size_new);
     assert!(tree_size_new >= tree_size_old);
 

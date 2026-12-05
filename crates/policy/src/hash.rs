@@ -26,6 +26,52 @@ pub fn sha256(parts: &[&[u8]]) -> Hash {
     }
 }
 
+/// The SHA-256 compression function: `state` as eight big-endian words,
+/// one 64-byte block, no padding. Returns the next state as big-endian bytes.
+///
+/// Inside the guest this is one Jolt `SHA256_INLINE` instruction (the same
+/// encoding `jolt-inlines-sha2` emits; its wrapper is crate-private), so it
+/// costs one compression where hashing 64 bytes costs two.
+pub fn compress(state: &Hash, block: &[u8; 64]) -> Hash {
+    let mut words = [0u32; 8];
+    for (word, bytes) in words.iter_mut().zip(state.as_chunks::<4>().0) {
+        *word = u32::from_be_bytes(*bytes);
+    }
+    compress_words(&mut words, block);
+    let mut out = [0u8; 32];
+    for (bytes, word) in out.as_chunks_mut::<4>().0.iter_mut().zip(words) {
+        *bytes = word.to_be_bytes();
+    }
+    out
+}
+
+#[cfg(any(target_arch = "riscv32", target_arch = "riscv64"))]
+fn compress_words(words: &mut [u32; 8], block: &[u8; 64]) {
+    #[repr(C, align(8))]
+    struct Aligned<T>(T);
+    let mut state = Aligned(*words);
+    let input = Aligned(*block);
+    // SAFETY: both pointers are 8-byte aligned, valid for 32 and 64 bytes,
+    // and do not overlap, as the instruction requires.
+    unsafe {
+        core::arch::asm!(
+            ".insn r {opcode}, {funct3}, {funct7}, x0, {rs1}, {rs2}",
+            opcode = const jolt_inlines_sha2::INLINE_OPCODE,
+            funct3 = const jolt_inlines_sha2::SHA256_FUNCT3,
+            funct7 = const jolt_inlines_sha2::SHA256_FUNCT7,
+            rs1 = in(reg) state.0.as_mut_ptr(),
+            rs2 = in(reg) input.0.as_ptr(),
+            options(nostack)
+        );
+    }
+    *words = state.0;
+}
+
+#[cfg(not(any(target_arch = "riscv32", target_arch = "riscv64")))]
+fn compress_words(words: &mut [u32; 8], block: &[u8; 64]) {
+    sha2::compress256(words, &[(*block).into()]);
+}
+
 #[cfg(test)]
 mod tests {
     use super::sha256;

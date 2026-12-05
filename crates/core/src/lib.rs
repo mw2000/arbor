@@ -9,8 +9,8 @@ pub mod proof;
 pub mod receipt;
 
 pub use append::{
-    apply_append, AppendError, AppendProof, AppendStatement, AppendWitness, CommittedEntry,
-    EntriesNew, LeafMode, PolicyStatement, PolicyWitness, APPEND_BATCH_LEAVES_MAX,
+    apply_append, apply_append_committed, AppendError, AppendProof, AppendStatement, AppendWitness,
+    CommittedEntry, EntriesNew, LeafMode, PolicyStatement, PolicyWitness, APPEND_BATCH_LEAVES_MAX,
     APPEND_STATEMENT_VERSION,
 };
 pub use compact_merkle::CompactRange;

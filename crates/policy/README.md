@@ -38,10 +38,13 @@ violation rejects the batch (the guest panics, so no valid proof exists):
     (`rules::secp256k1::normalize_s`). It is the cheapest scheme in the guest.
   - Allowlists can mix schemes. Key IDs are domain-separated per scheme, so the same 64 bytes
     under P-256 and secp256k1 are two different keys.
-- **Manifest** (optional, needs a signer rule). An allowlisted signer signs one manifest leaf
-  (`"arbor/m1"`) over `(policy_id, signer, seq, time, count, digest)` instead of signing each
-  entry. The next `count` leaves are its entries; `digest` chains them in order
-  (`link_i = SHA-256(link_{i-1} || entry_i)`). The rules:
+- **Manifest** (optional, needs a signer rule and a committed log). An allowlisted signer
+  signs one manifest leaf (`"arbor/m2"`) over `(policy_id, signer, seq, time, count, digest)`
+  instead of signing each entry. The next `count` leaves are its entries; `digest` chains
+  their leaf commitments `c_i = commit_entry(nonce_i, entry_i)` in order, one SHA-256
+  compression each (`link_i = compress(link_{i-1}, c_i || 0^32)`). The commitment binds the
+  entry and its nonce, so the signer must compute each `c_i` from an entry it approves. The
+  guest chains the very commitments it appends to the tree. The rules:
   - `seq` is exactly the signer's previous sequence number plus 1, tracked in the committed
     state, so replayed, reordered, or withheld manifests fail.
   - Coverage is positional, so no entry is covered twice and a manifest cannot vouch for part
@@ -130,20 +133,22 @@ even y) so the guest needs no square root.
 ### Signed manifests
 
 The same bank transfers under the full policy with a P-256 signer, signed per entry or in
-manifests, cut into guest batches as the prover would (`tests/manifests.rs`):
+manifests, committed as the production guest commits them and cut into guest batches as the
+prover would (`tests/manifests.rs`):
 
 | Signing | Cycles per entry | Entries per 2^24 proof | Gain |
 | --- | ---: | ---: | ---: |
-| One P-256 signature per entry | 478,674 | 35 | 1.0x |
-| Manifest of 10 | 84,049 | 199 | 5.7x |
-| Manifest of 100 | 41,100 | 408 | 11.6x |
-| Manifest of 1,000 | 36,802 | 455 | 13.0x |
+| One P-256 signature per entry | 483,905 | 34 | 1.0x |
+| Manifest of 10 | 85,156 | 197 | 5.7x |
+| Manifest of 100 | 41,856 | 400 | 11.6x |
+| Manifest of 1,000 | 37,520 | 447 | 12.9x |
 
-At 1,000 entries per manifest the signature costs 454 cycles per entry. What remains is the
-append (14,531), the manifest digest link (8,587, one SHA-256 over the entry), ledger (2,597),
-envelope parse (2,478), and schema (440). The gain levels off near 13x, not 20x, because the
-append and the digest link both hash every entry. Against a secp256k1 signer per entry
-(211,707), manifests of 1,000 are 5.8x cheaper.
+At 1,000 entries per manifest the signature costs 453 cycles per entry. What remains is the
+leaf commitment (9,542), the tree append (8,309), the manifest link (2,831, one SHA-256
+compression over the commitment), ledger (2,599), envelope parse (2,500), and schema (442).
+The first manifest format chained the raw entry (8,587 per entry, about 4 compressions);
+chaining the commitment the guest already computes saves 5,756 cycles per entry, from about
+387 to 447 entries per proof (+15.5%).
 
 Reproduce the measurements (needs the `jolt` CLI):
 

@@ -2,6 +2,7 @@
 //!
 //! Each test names the wrong implementation it is built to catch.
 
+use arbor_core::{commit_entry, CommittedEntry};
 use arbor_policy::rules::ledger::{encode_postings, Posting, Side};
 use arbor_policy::rules::p256 as p256_rule;
 use arbor_policy::{
@@ -49,9 +50,32 @@ fn manifest(
     time: u64,
     entries: &[Vec<u8>],
 ) -> Vec<u8> {
-    build_manifest(&policy.id(), &id(signer), seq, time, entries, |message| {
-        signer.sign(message).to_bytes()
-    })
+    build_manifest(
+        &policy.id(),
+        &id(signer),
+        seq,
+        time,
+        &commitments(entries),
+        |message| signer.sign(message).to_bytes(),
+    )
+}
+
+/// Every leaf is opened with the same nonce; tests that change it say so.
+const NONCE: [u8; 32] = [7; 32];
+
+/// The log leaves a signer chains: `commit_entry(NONCE, entry)`.
+fn commitments(entries: &[Vec<u8>]) -> Vec<[u8; 32]> {
+    entries.iter().map(|e| commit_entry(&NONCE, e)).collect()
+}
+
+fn committed(leaves: &[Vec<u8>]) -> Vec<CommittedEntry> {
+    leaves
+        .iter()
+        .map(|entry| CommittedEntry {
+            nonce: NONCE,
+            entry: entry.clone(),
+        })
+        .collect()
 }
 
 /// A manifest followed by the entries it covers.
@@ -79,7 +103,8 @@ fn run_from(
     window: Window,
     leaves: &[Vec<u8>],
 ) -> Result<State, (u32, Violation)> {
-    match check_batch(&policy.encode(), state, &[1; 32], &[2; 32], window, leaves) {
+    let leaves = committed(leaves);
+    match check_batch(&policy.encode(), state, &[1; 32], &[2; 32], window, &leaves) {
         Ok((_, state)) => Ok(state),
         Err(Rejection::Entry { index, violation }) => Err((index, violation)),
         Err(other) => panic!("unexpected batch rejection {other:?}"),
@@ -344,7 +369,7 @@ fn manifest_signature_is_verified_against_the_allowlist() {
         &id(&alice),
         1,
         100,
-        &body,
+        &commitments(&body),
         |m| mallory.sign(m).to_bytes(),
     )];
     forged.extend(body.clone());
@@ -437,8 +462,15 @@ fn an_open_manifest_carries_across_batches_and_is_public() {
     let mut state = State::default();
     let mut pending = vec![];
     for chunk in leaves.chunks(2) {
-        let (statement, after) =
-            check_batch(&bytes, state, &[0; 32], &[0; 32], Window::ANY, chunk).unwrap();
+        let (statement, after) = check_batch(
+            &bytes,
+            state,
+            &[0; 32],
+            &[0; 32],
+            Window::ANY,
+            &committed(chunk),
+        )
+        .unwrap();
         pending.push(statement.entries_pending);
         state = after;
     }
@@ -490,9 +522,60 @@ fn p256_signers_can_sign_manifests() {
         &public.id(),
         1,
         9,
-        &body,
+        &commitments(&body),
         sign,
     )];
     leaves.extend(body);
     assert!(run(&policy, &leaves).is_ok());
+}
+
+#[test]
+fn the_manifest_binds_each_entry_through_its_commitment() {
+    // Catches: chaining something the log does not store, or trusting a caller's
+    // commitment. The signer chained commitments under one nonce; the same entry
+    // bytes appended under another nonce are different leaves and must not pass.
+    let alice = key(1);
+    let policy = policy(&[&alice]);
+    let body = entries(&alice, 2);
+    let leaves = group(&policy, &alice, 1, 100, &body);
+    let mut opened = committed(&leaves);
+    opened[2].nonce[0] ^= 1;
+    let result = check_batch(
+        &policy.encode(),
+        State::default(),
+        &[0; 32],
+        &[0; 32],
+        Window::ANY,
+        &opened,
+    );
+    assert_eq!(
+        result.unwrap_err(),
+        Rejection::Entry {
+            index: 2,
+            violation: Violation::ManifestDigest
+        }
+    );
+}
+
+#[test]
+fn manifests_need_committed_leaves() {
+    // Plain bytes carry no commitment, so a manifest cannot cover them.
+    let alice = key(1);
+    let policy = policy(&[&alice]);
+    let leaves = group(&policy, &alice, 1, 100, &entries(&alice, 1));
+    let result = check_batch(
+        &policy.encode(),
+        State::default(),
+        &[0; 32],
+        &[0; 32],
+        Window::ANY,
+        &leaves,
+    );
+    assert_eq!(
+        result.unwrap_err(),
+        Rejection::Entry {
+            index: 1,
+            violation: Violation::ManifestNeedsCommitment
+        }
+    );
 }

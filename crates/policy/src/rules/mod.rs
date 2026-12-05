@@ -67,6 +67,8 @@ pub enum Violation {
     ManifestEntryLate,
     /// The covered entries do not hash to the manifest's digest.
     ManifestDigest,
+    /// An entry under a manifest came without its leaf commitment (a plain log).
+    ManifestNeedsCommitment,
     /// The state would exceed `STATE_SIGNERS_MAX` manifest signers.
     SignersTooMany,
 }

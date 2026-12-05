@@ -249,6 +249,7 @@ fn input(policy: &Policy, entries: Vec<Vec<u8>>) -> PolicyAppendInput {
         frontier: compact.frontier().to_vec(),
         tree_size: compact.size(),
         entries,
+        nonces: vec![],
         policy: policy.encode(),
         state: State::default().encode(),
         salt_before: [1; 32],

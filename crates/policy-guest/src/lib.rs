@@ -14,7 +14,7 @@ pub mod signatures;
 
 use alloc::vec::Vec;
 use arbor_core::{CompactRange, Hash};
-use arbor_policy::{check_batch_metered, Meter, Salt, State, Statement, Window};
+use arbor_policy::{check_batch_metered, CommittedLeaf, Meter, Salt, State, Statement, Window};
 use serde::{Deserialize, Serialize};
 
 /// Private input: the tree frontier, the entries, the policy, and the state.
@@ -23,6 +23,10 @@ pub struct PolicyAppendInput {
     pub frontier: Vec<Hash>,
     pub tree_size: u64,
     pub entries: Vec<Vec<u8>>,
+    /// One nonce per entry for a committed log, whose leaves are
+    /// `commit_entry(nonce, entry)` as in the production guest; empty for a
+    /// plain log, whose leaves are the entries.
+    pub nonces: Vec<[u8; 32]>,
     pub policy: Vec<u8>,
     pub state: Vec<u8>,
     pub salt_before: Salt,
@@ -64,8 +68,24 @@ fn append_with_policy(input: PolicyAppendInput) -> PolicyAppendOutput {
     let mut compact = CompactRange::from_parts(input.frontier, input.tree_size);
     let old_root = compact.root();
     let old_size = compact.size();
-    for entry in &input.entries {
-        compact.append(entry);
+    let committed = !input.nonces.is_empty();
+    assert!(!committed || input.nonces.len() == input.entries.len());
+    jolt::start_cycle_tracking("commit");
+    let leaves: Vec<Hash> = input
+        .nonces
+        .iter()
+        .zip(&input.entries)
+        .map(|(nonce, entry)| arbor_core::commit_entry(nonce, entry))
+        .collect();
+    jolt::end_cycle_tracking("commit");
+    if committed {
+        for leaf in &leaves {
+            compact.append(leaf);
+        }
+    } else {
+        for entry in &input.entries {
+            compact.append(entry);
+        }
     }
     let new_root = compact.root();
     jolt::end_cycle_tracking("append");
@@ -74,16 +94,38 @@ fn append_with_policy(input: PolicyAppendInput) -> PolicyAppendOutput {
     let state = State::decode(&input.state).expect("state must be canonical");
     jolt::end_cycle_tracking("state_decode");
 
-    let (policy, _) = check_batch_metered(
-        &input.policy,
-        state,
-        &input.salt_before,
-        &input.salt_after,
-        input.window,
-        &input.entries,
-        &mut CycleMeter,
-    )
-    .expect("every entry must satisfy the policy");
+    let opened: Vec<CommittedLeaf<'_>> = input
+        .entries
+        .iter()
+        .zip(&leaves)
+        .map(|(entry, leaf)| CommittedLeaf {
+            entry,
+            commitment: *leaf,
+        })
+        .collect();
+    let (salt_before, salt_after) = (&input.salt_before, &input.salt_after);
+    let checked = if committed {
+        check_batch_metered(
+            &input.policy,
+            state,
+            salt_before,
+            salt_after,
+            input.window,
+            &opened,
+            &mut CycleMeter,
+        )
+    } else {
+        check_batch_metered(
+            &input.policy,
+            state,
+            salt_before,
+            salt_after,
+            input.window,
+            &input.entries,
+            &mut CycleMeter,
+        )
+    };
+    let (policy, _) = checked.expect("every entry must satisfy the policy");
 
     PolicyAppendOutput {
         old_root,

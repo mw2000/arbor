@@ -9,7 +9,9 @@
 //! strict time, ledger), signed by a P-256 key either per entry (32 entries)
 //! or in manifests of 10, 100, or 1,000 entries (1,000 entries). Leaves are cut into
 //! guest batches of at most `CHUNK_LEAVES`, carrying the state between them as
-//! the prover does, so a 1,000-entry manifest spans several batches. Every
+//! the prover does, so a 1,000-entry manifest spans several batches. Leaves
+//! are committed (`commit_entry(nonce, entry)`), as in the production guest,
+//! and manifests chain those commitments. Every
 //! batch's guest statement must equal the native one.
 
 extern crate jolt_inlines_p256;
@@ -21,7 +23,10 @@ use std::collections::BTreeMap;
 mod common;
 use common::{marker_totals, Captured};
 
-use arbor_core::CompactRange;
+use arbor_core::{commit_entry, CommittedEntry, CompactRange};
+
+/// Every entry is committed with the same nonce; the cost does not depend on it.
+const NONCE: [u8; 32] = [3; 32];
 use arbor_policy::rules::ledger::{encode_postings, Posting, Side};
 use arbor_policy::rules::p256 as p256_rule;
 use arbor_policy::{
@@ -123,12 +128,13 @@ fn leaves(
             .map(|i| transfer(i).build(&key.id(), |_| [0; 64]))
             .collect();
         let time = 1_700_000_000 + start + group - 1;
+        let commitments: Vec<[u8; 32]> = body.iter().map(|e| commit_entry(&NONCE, e)).collect();
         leaves.push(build_manifest(
             &policy.id(),
             &key.id(),
             seq as u64 + 1,
             time,
-            &body,
+            &commitments,
             sign,
         ));
         leaves.extend(body);
@@ -170,10 +176,18 @@ fn manifest_cycles_per_entry() {
         let mut state = State::default();
         let (mut cycles, mut totals) = (0u64, BTreeMap::<String, u64>::new());
         for chunk in leaves.chunks(chunk_leaves) {
+            let opened: Vec<CommittedEntry> = chunk
+                .iter()
+                .map(|entry| CommittedEntry {
+                    nonce: NONCE,
+                    entry: entry.clone(),
+                })
+                .collect();
             let input = PolicyAppendInput {
                 frontier: compact.frontier().to_vec(),
                 tree_size: compact.size(),
                 entries: chunk.to_vec(),
+                nonces: vec![NONCE; chunk.len()],
                 policy: bytes.clone(),
                 state: state.encode(),
                 salt_before: [1; 32],
@@ -186,7 +200,7 @@ fn manifest_cycles_per_entry() {
                 &input.salt_before,
                 &input.salt_after,
                 input.window,
-                chunk,
+                &opened,
             )
             .expect("native check accepts the batch");
             log.0.lock().unwrap().clear();
@@ -200,8 +214,8 @@ fn manifest_cycles_per_entry() {
             for (label, total) in marker_totals(&text) {
                 *totals.entry(label).or_insert(0) += total;
             }
-            for leaf in chunk {
-                compact.append(leaf);
+            for leaf in &opened {
+                compact.append(&leaf.leaf());
             }
             state = after;
         }

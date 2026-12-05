@@ -19,12 +19,27 @@
 //! or leave the window, and ledger transactions that sometimes do not balance
 //! or overdraw, so every rule both accepts and rejects.
 
+use arbor_core::{commit_entry, CommittedEntry};
 use arbor_policy::rules::ledger::{encode_postings, Posting, Side};
 use arbor_policy::{
     build_manifest, check_batch, Checker, EntryBuilder, LedgerRule, ManifestRule, Policy,
     Rejection, SignerKey, SignerRule, State, TimeRule, Violation, Window,
 };
 use ed25519_dalek::{Signer, SigningKey};
+
+/// Every leaf is opened with the same nonce.
+const NONCE: [u8; 32] = [5; 32];
+
+fn opened(entry: &[u8]) -> CommittedEntry {
+    CommittedEntry {
+        nonce: NONCE,
+        entry: entry.to_vec(),
+    }
+}
+
+fn committed(leaves: &[Vec<u8>]) -> Vec<CommittedEntry> {
+    leaves.iter().map(|e| opened(e)).collect()
+}
 
 const TAG_POSTINGS: u16 = 2;
 const ISSUER: u64 = 0;
@@ -151,7 +166,10 @@ fn sequence(world: &World, rng: &mut Rng) -> Vec<Vec<u8>> {
                 &id(key),
                 seq,
                 manifest_time,
-                &body,
+                &body
+                    .iter()
+                    .map(|e| commit_entry(&NONCE, e))
+                    .collect::<Vec<_>>(),
                 |m| key.sign(m).to_bytes(),
             );
             if rng.one_in(40) {
@@ -177,7 +195,14 @@ fn sequence(world: &World, rng: &mut Rng) -> Vec<Vec<u8>> {
 type Verdict = Result<State, (usize, Violation)>;
 
 fn batch(world: &World, state: State, leaves: &[Vec<u8>]) -> Verdict {
-    match check_batch(&world.bytes, state, &[3; 32], &[4; 32], WINDOW, leaves) {
+    match check_batch(
+        &world.bytes,
+        state,
+        &[3; 32],
+        &[4; 32],
+        WINDOW,
+        &committed(leaves),
+    ) {
         Ok((statement, state)) => {
             assert_eq!(statement.entries_pending, state.entries_pending());
             Ok(state)
@@ -254,7 +279,7 @@ fn incremental_apply_matches_check_batch_and_rolls_back() {
         let mut incremental: Verdict = Ok(State::default());
         for (index, leaf) in leaves.iter().enumerate() {
             let before = state.clone();
-            if let Err(violation) = checker.apply(&mut state, leaf) {
+            if let Err(violation) = checker.apply(&mut state, &opened(leaf)) {
                 assert_eq!(state, before, "seed {seed}: rejected leaf changed state");
                 incremental = Err((index, violation));
                 break;
@@ -264,7 +289,7 @@ fn incremental_apply_matches_check_batch_and_rolls_back() {
         assert_eq!(incremental, whole, "seed {seed}");
 
         let mut all = State::default();
-        match checker.apply_all(&mut all, &leaves) {
+        match checker.apply_all(&mut all, &committed(&leaves)) {
             Ok(()) => assert_eq!(Ok(all), whole, "seed {seed}"),
             Err(error) => {
                 assert_eq!(whole.as_ref().err(), Some(&error), "seed {seed}");
@@ -289,7 +314,7 @@ fn admitted_leaves_always_prove() {
         let mut state = State::default();
         let admitted: Vec<Vec<u8>> = leaves
             .iter()
-            .filter(|leaf| checker.apply(&mut state, leaf).is_ok())
+            .filter(|leaf| checker.apply(&mut state, &opened(leaf)).is_ok())
             .cloned()
             .collect();
         assert_eq!(
@@ -307,7 +332,10 @@ fn admitted_leaves_always_prove() {
         while !rest.is_empty() {
             let size = (1 + rng.below(6) as usize).min(rest.len());
             let (submission, tail) = rest.split_at(size);
-            if checker.apply_all(&mut state, submission).is_ok() {
+            if checker
+                .apply_all(&mut state, &committed(submission))
+                .is_ok()
+            {
                 admitted.extend_from_slice(submission);
             }
             rest = tail;

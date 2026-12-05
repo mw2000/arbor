@@ -4,7 +4,7 @@
 //! covers. Layout, all integers little-endian:
 //!
 //! ```text
-//! magic      8 bytes   "arbor/m1"
+//! magic      8 bytes   "arbor/m2"
 //! policy_id  32 bytes  the policy the signer vouches the entries satisfy
 //! signer     32 bytes  key ID, as in an entry envelope
 //! seq        u64       the signer's manifest sequence number: exactly previous + 1, from 1
@@ -14,12 +14,27 @@
 //! signature  64 bytes  over every byte before it, magic included
 //! ```
 //!
-//! The digest chains the covered entries in order:
-//! `link_0 = SHA-256("arbor/manifest/v1")` and
-//! `link_i = SHA-256(link_{i-1} || entry_i)`, where `entry_i` is the whole
-//! envelope. Each link is 32 bytes, so the split between link and entry is
-//! unambiguous. A chain, unlike one hash over the list, is resumable from 32
-//! bytes of state, so a manifest's entries may span proof batches.
+//! The digest chains the log leaves of the covered entries in order. In a
+//! committed log each leaf is `c_i = commit_entry(nonce_i, entry_i)`, the
+//! 32-byte commitment the guest already computes to append the entry:
+//!
+//! ```text
+//! link_0 = SHA-256("arbor/manifest/v2")
+//! link_i = SHA-256-compress(state = link_{i-1}, block = c_i || 0^32)
+//! ```
+//!
+//! One raw compression per entry, with no padding block: the count is signed,
+//! so the chain has a fixed length and needs no length strengthening, and it
+//! is collision resistant whenever the SHA-256 compression function is. The
+//! chain resumes from 32 bytes of state, so a manifest may span proof batches.
+//!
+//! The commitment binds the entry and its nonce, so a signer that signs the
+//! chain over `c_1..c_n` vouches for exactly the entries behind them. A signer
+//! must compute each `c_i` itself from an entry it approves (the nonce may come
+//! from the operator), never sign commitments it cannot open. Callers of
+//! [`crate::Checker`] must pass the true leaf commitment with every entry (see
+//! [`crate::CommittedLeaf`]); the guest passes the very value it appends.
+//! Manifests are therefore available only in committed logs.
 //!
 //! Soundness: the next `count` leaves after a manifest are its entries, so
 //! coverage is a contiguous partition of the log. No entry is covered twice
@@ -34,10 +49,10 @@ use crate::hash::{sha256, Hash};
 use crate::policy::PolicyId;
 
 /// First bytes of every manifest, and its signature domain separator.
-pub const MANIFEST_MAGIC: [u8; 8] = *b"arbor/m1";
+pub const MANIFEST_MAGIC: [u8; 8] = *b"arbor/m2";
 /// Bytes of a manifest, signature included.
 pub const MANIFEST_BYTES: usize = 8 + 32 + SIGNER_BYTES + 8 + 8 + 2 + 32 + SIGNATURE_BYTES;
-const MANIFEST_LINK_DOMAIN: &[u8] = b"arbor/manifest/v1";
+const MANIFEST_LINK_DOMAIN: &[u8] = b"arbor/manifest/v2";
 
 /// A parsed manifest.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -94,30 +109,32 @@ pub fn link_start() -> Hash {
     sha256(&[MANIFEST_LINK_DOMAIN])
 }
 
-/// Extends the digest chain by one entry envelope.
-pub fn link_next(link: &Hash, entry: &[u8]) -> Hash {
-    sha256(&[link, entry])
+/// Extends the digest chain by one entry's leaf commitment.
+pub fn link_next(link: &Hash, commitment: &Hash) -> Hash {
+    let mut block = [0u8; 64];
+    block[..32].copy_from_slice(commitment);
+    crate::hash::compress(link, &block)
 }
 
-/// The digest a manifest over `entries` must carry.
-pub fn digest<E: AsRef<[u8]>>(entries: &[E]) -> Hash {
-    entries
-        .iter()
-        .fold(link_start(), |link, entry| link_next(&link, entry.as_ref()))
+/// The digest a manifest over entries with leaf commitments `commitments` must carry.
+pub fn digest(commitments: &[Hash]) -> Hash {
+    commitments.iter().fold(link_start(), |link, commitment| {
+        link_next(&link, commitment)
+    })
 }
 
-/// Builds a signed manifest over `entries`. Used by signers and tests, not
-/// the guest. Covered entries carry an all-zero signature of their own; build
-/// them with `EntryBuilder::build(signer, |_| [0; 64])`.
-pub fn build_manifest<E: AsRef<[u8]>>(
+/// Builds a signed manifest over entries with leaf commitments `commitments`.
+/// Used by signers and tests, not the guest. Covered entries carry an all-zero
+/// signature of their own; build them with `EntryBuilder::build(signer, |_| [0; 64])`.
+pub fn build_manifest(
     policy_id: &PolicyId,
     signer: &[u8; SIGNER_BYTES],
     seq: u64,
     time: u64,
-    entries: &[E],
+    commitments: &[Hash],
     sign: impl FnOnce(&[u8]) -> [u8; SIGNATURE_BYTES],
 ) -> Vec<u8> {
-    let count = u16::try_from(entries.len()).expect("manifest count fits u16");
+    let count = u16::try_from(commitments.len()).expect("manifest count fits u16");
     let mut out = Vec::with_capacity(MANIFEST_BYTES);
     out.extend_from_slice(&MANIFEST_MAGIC);
     out.extend_from_slice(&policy_id.0);
@@ -125,7 +142,7 @@ pub fn build_manifest<E: AsRef<[u8]>>(
     put_u64(&mut out, seq);
     put_u64(&mut out, time);
     put_u16(&mut out, count);
-    out.extend_from_slice(&digest(entries));
+    out.extend_from_slice(&digest(commitments));
     let signature = sign(&out);
     out.extend_from_slice(&signature);
     assert_eq!(out.len(), MANIFEST_BYTES);
@@ -138,7 +155,7 @@ mod tests {
 
     #[test]
     fn round_trips_and_rejects_wrong_lengths() {
-        let entries = [b"one".to_vec(), b"two".to_vec()];
+        let entries = [[1u8; 32], [2u8; 32]];
         let bytes = build_manifest(&PolicyId([7; 32]), &[9; 32], 3, 50, &entries, |_| [1; 64]);
         let manifest = Manifest::parse(&bytes).unwrap();
         assert_eq!(manifest.policy_id, PolicyId([7; 32]));
@@ -154,13 +171,34 @@ mod tests {
     }
 
     #[test]
-    fn digest_binds_order_and_boundaries() {
-        // Catches: an order-independent digest (XOR or sum of hashes), and
-        // hashing the concatenation, where moving bytes across entries is free.
-        let ab = digest(&[b"a".to_vec(), b"bc".to_vec()]);
-        assert_ne!(ab, digest(&[b"bc".to_vec(), b"a".to_vec()]));
-        assert_ne!(ab, digest(&[b"ab".to_vec(), b"c".to_vec()]));
-        assert_ne!(ab, digest(&[b"abc".to_vec()]));
-        assert_ne!(digest::<&[u8]>(&[]), digest(&[b"".to_vec()]));
+    fn digest_binds_order_count_and_every_byte() {
+        // Catches: an order-independent digest (XOR or sum), dropping or
+        // repeating a link, and ignoring part of a commitment.
+        let (a, b) = ([1u8; 32], [2u8; 32]);
+        let ab = digest(&[a, b]);
+        assert_ne!(ab, digest(&[b, a]));
+        assert_ne!(ab, digest(&[a]));
+        assert_ne!(ab, digest(&[a, b, b]));
+        assert_ne!(digest(&[]), digest(&[[0; 32]]));
+        for byte in 0..32 {
+            let mut c = b;
+            c[byte] ^= 0x80;
+            assert_ne!(ab, digest(&[a, c]), "byte {byte}");
+        }
+    }
+
+    #[test]
+    fn compression_matches_the_sha256_definition() {
+        // SHA-256("abc") is one compression from the IV over the padded block.
+        let iv: Hash = [
+            0x6a, 0x09, 0xe6, 0x67, 0xbb, 0x67, 0xae, 0x85, 0x3c, 0x6e, 0xf3, 0x72, 0xa5, 0x4f,
+            0xf5, 0x3a, 0x51, 0x0e, 0x52, 0x7f, 0x9b, 0x05, 0x68, 0x8c, 0x1f, 0x83, 0xd9, 0xab,
+            0x5b, 0xe0, 0xcd, 0x19,
+        ];
+        let mut block = [0u8; 64];
+        block[..3].copy_from_slice(b"abc");
+        block[3] = 0x80;
+        block[63] = 24;
+        assert_eq!(crate::hash::compress(&iv, &block), sha256(&[b"abc"]));
     }
 }

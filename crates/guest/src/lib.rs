@@ -21,6 +21,7 @@
 //! witness the statement's `policy` is `None`.
 
 extern crate alloc;
+use alloc::vec::Vec;
 // Registers the P-256 and secp256k1 inlines on hosts; see Cargo.toml.
 #[cfg(not(any(target_arch = "riscv32", target_arch = "riscv64")))]
 extern crate jolt_inlines_p256;
@@ -49,7 +50,17 @@ pub enum GuestError {
 /// The guest's whole computation, also callable natively: append the leaves,
 /// then, when the witness has a policy, check the same leaves against it.
 pub fn append_checked(witness: &AppendWitness) -> Result<AppendStatement, GuestError> {
-    let mut statement = apply_append(witness).map_err(GuestError::Append)?;
+    // Committed leaves are hashed once: the tree appends them and signed
+    // manifests chain them, so both see the same commitments.
+    let leaves: Vec<arbor_core::Hash> = match &witness.entries_new {
+        EntriesNew::Committed(entries) => entries.iter().map(CommittedEntry::leaf).collect(),
+        EntriesNew::Plain(_) => Vec::new(),
+    };
+    let mut statement = match &witness.entries_new {
+        EntriesNew::Committed(_) => arbor_core::apply_append_committed(witness, &leaves),
+        EntriesNew::Plain(_) => apply_append(witness),
+    }
+    .map_err(GuestError::Append)?;
     let Some(policy) = &witness.policy else {
         assert!(statement.policy.is_none());
         return Ok(statement);
@@ -64,7 +75,15 @@ pub fn append_checked(witness: &AppendWitness) -> Result<AppendStatement, GuestE
     let bytes = &policy.policy_bytes;
     let (checked, _state_after) = match &witness.entries_new {
         EntriesNew::Committed(entries) => {
-            arbor_policy::check_batch(bytes, state, salt_before, salt_after, window, entries)
+            let opened: Vec<arbor_policy::CommittedLeaf<'_>> = entries
+                .iter()
+                .zip(&leaves)
+                .map(|(entry, leaf)| arbor_policy::CommittedLeaf {
+                    entry: &entry.entry,
+                    commitment: *leaf,
+                })
+                .collect();
+            arbor_policy::check_batch(bytes, state, salt_before, salt_after, window, &opened)
         }
         EntriesNew::Plain(leaves) => {
             arbor_policy::check_batch(bytes, state, salt_before, salt_after, window, leaves)

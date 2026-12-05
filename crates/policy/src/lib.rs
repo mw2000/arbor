@@ -40,7 +40,8 @@ pub mod rules;
 mod state;
 
 pub use batch::{
-    check_batch, check_batch_metered, Checker, Meter, NoMeter, Rejection, Statement, Window,
+    check_batch, check_batch_metered, Checker, CommittedLeaf, Leaf, Meter, NoMeter, Rejection,
+    Statement, Window,
 };
 pub use codec::DecodeError;
 pub use entry::{Entry, EntryBuilder, Field};

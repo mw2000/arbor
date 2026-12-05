@@ -9,10 +9,11 @@ default = ["std"]
 std = []
 
 [dependencies]
+arbor-core = { path = "../core", default-features = false }
 ed25519-dalek = { version = "2.1", default-features = false }
 jolt-inlines-sha2 = { workspace = true }
 serde = { version = "1", default-features = false, features = ["derive", "alloc"] }
-sha2 = { version = "0.10", default-features = false }
+sha2 = { version = "0.10", default-features = false, features = ["compress"] }
 
 # ECDSA P-256: Jolt's inline inside the guest, RustCrypto natively.
 [target.'cfg(any(target_arch = "riscv32", target_arch = "riscv64"))'.dependencies]

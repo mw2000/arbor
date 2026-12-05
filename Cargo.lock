@@ -517,6 +517,7 @@ dependencies = [
 name = "arbor-policy"
 version = "0.1.0"
 dependencies = [
+ "arbor-core",
  "ed25519-dalek",
  "jolt-inlines-p256",
  "jolt-inlines-secp256k1",

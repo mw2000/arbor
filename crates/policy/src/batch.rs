@@ -3,9 +3,11 @@
 use serde::{Deserialize, Serialize};
 
 use alloc::vec::Vec;
+use arbor_core::CommittedEntry;
 
 use crate::codec::DecodeError;
 use crate::entry::{Entry, SIGNATURE_BYTES};
+use crate::hash::Hash;
 use crate::manifest::{self, Manifest};
 use crate::policy::{Policy, PolicyId};
 use crate::rules::{self, ledger, signer::SignerKeys, Violation};
@@ -60,6 +62,78 @@ pub enum Rejection {
     Entry { index: u32, violation: Violation },
 }
 
+/// A log leaf as the policy sees it: the entry (or manifest) bytes, and, in a
+/// committed log, the 32-byte leaf commitment `commit_entry(nonce, entry)`
+/// the log stores for it.
+///
+/// Signed manifests chain the commitments of the entries they cover, so an
+/// entry covered by a manifest must come with its commitment. Plain bytes
+/// have none: they work for every rule except manifest coverage.
+/// [`CommittedEntry`] computes its commitment from its nonce, so it is always
+/// the true leaf; the guest, which already computed the leaves to append
+/// them, passes [`CommittedLeaf`] to avoid hashing each entry twice.
+pub trait Leaf {
+    fn entry(&self) -> &[u8];
+    fn commitment(&self) -> Option<Hash>;
+}
+
+impl Leaf for [u8] {
+    fn entry(&self) -> &[u8] {
+        self
+    }
+    fn commitment(&self) -> Option<Hash> {
+        None
+    }
+}
+
+impl Leaf for Vec<u8> {
+    fn entry(&self) -> &[u8] {
+        self
+    }
+    fn commitment(&self) -> Option<Hash> {
+        None
+    }
+}
+
+impl<T: Leaf + ?Sized> Leaf for &T {
+    fn entry(&self) -> &[u8] {
+        (**self).entry()
+    }
+    fn commitment(&self) -> Option<Hash> {
+        (**self).commitment()
+    }
+}
+
+impl Leaf for CommittedEntry {
+    fn entry(&self) -> &[u8] {
+        &self.entry
+    }
+    fn commitment(&self) -> Option<Hash> {
+        Some(self.leaf())
+    }
+}
+
+/// An entry with its leaf commitment.
+///
+/// `commitment` must be the leaf the log stores for `entry`, that is
+/// `arbor_core::commit_entry(nonce, entry)`: a manifest vouches for the
+/// commitment, and only the commitment binds it to these bytes. The guest
+/// passes the value it appends to the tree, so it cannot differ there.
+#[derive(Clone, Copy, Debug)]
+pub struct CommittedLeaf<'a> {
+    pub entry: &'a [u8],
+    pub commitment: Hash,
+}
+
+impl Leaf for CommittedLeaf<'_> {
+    fn entry(&self) -> &[u8] {
+        self.entry
+    }
+    fn commitment(&self) -> Option<Hash> {
+        Some(self.commitment)
+    }
+}
+
 /// Receives start and end marks around each step so the guest can count
 /// cycles per rule. Labels are static and pair up exactly.
 pub trait Meter {
@@ -86,7 +160,7 @@ impl Meter for NoMeter {
 /// so batches compose: checking A and then B from the carried state accepts
 /// or rejects exactly as checking A ++ B does, and ends in the same state,
 /// for every split point, including one inside an open manifest.
-pub fn check_batch<E: AsRef<[u8]>>(
+pub fn check_batch<E: Leaf>(
     policy_bytes: &[u8],
     state: State,
     salt_before: &Salt,
@@ -107,7 +181,7 @@ pub fn check_batch<E: AsRef<[u8]>>(
 
 /// [`check_batch`] with cycle marks around policy decoding, each rule, and
 /// state commitments.
-pub fn check_batch_metered<E: AsRef<[u8]>>(
+pub fn check_batch_metered<E: Leaf>(
     policy_bytes: &[u8],
     mut state: State,
     salt_before: &Salt,
@@ -131,7 +205,7 @@ pub fn check_batch_metered<E: AsRef<[u8]>>(
     for (index, leaf) in entries.iter().enumerate() {
         let index = u32::try_from(index).expect("bounded by BATCH_ENTRIES_MAX");
         checker
-            .apply_metered(&mut state, leaf.as_ref(), meter)
+            .apply_metered(&mut state, leaf, meter)
             .map_err(|violation| Rejection::Entry { index, violation })?;
     }
 
@@ -219,15 +293,19 @@ impl Checker {
 
     /// Checks one leaf against the policy and, if it passes, applies it to
     /// `state`. On error `state` is unchanged.
-    pub fn apply(&mut self, state: &mut State, leaf: &[u8]) -> Result<(), Violation> {
+    pub fn apply<L: Leaf + ?Sized>(
+        &mut self,
+        state: &mut State,
+        leaf: &L,
+    ) -> Result<(), Violation> {
         self.apply_metered(state, leaf, &mut NoMeter)
     }
 
     /// [`Checker::apply`] with cycle marks around each rule.
-    pub fn apply_metered(
+    pub fn apply_metered<L: Leaf + ?Sized>(
         &mut self,
         state: &mut State,
-        leaf: &[u8],
+        leaf: &L,
         meter: &mut impl Meter,
     ) -> Result<(), Violation> {
         let step = self.plan(state, leaf, meter)?;
@@ -237,14 +315,14 @@ impl Checker {
 
     /// Applies every leaf, or none: on error `state` is unchanged and the
     /// error names the first failing leaf's index.
-    pub fn apply_all<E: AsRef<[u8]>>(
+    pub fn apply_all<E: Leaf>(
         &mut self,
         state: &mut State,
         leaves: &[E],
     ) -> Result<(), (usize, Violation)> {
         let mut undos: Vec<Undo> = Vec::with_capacity(leaves.len());
         for (index, leaf) in leaves.iter().enumerate() {
-            match self.plan(state, leaf.as_ref(), &mut NoMeter) {
+            match self.plan(state, leaf, &mut NoMeter) {
                 Ok(step) => undos.push(commit(state, step)),
                 Err(violation) => {
                     // Undo in reverse: each undo restores the state its leaf saw.
@@ -260,12 +338,14 @@ impl Checker {
     }
 
     /// Every check for one leaf, with no change to `state`.
-    fn plan(
+    fn plan<L: Leaf + ?Sized>(
         &mut self,
         state: &State,
-        leaf: &[u8],
+        leaf: &L,
         meter: &mut impl Meter,
     ) -> Result<Step, Violation> {
+        let commitment = leaf.commitment();
+        let leaf = leaf.entry();
         if state.open.is_none() && self.policy.manifest.is_some() && Manifest::is_manifest(leaf) {
             return self.plan_manifest(state, leaf, meter);
         }
@@ -276,7 +356,7 @@ impl Checker {
         let entry = entry?;
 
         let open = match state.open {
-            Some(open) => self.plan_covered(open, &entry, meter)?,
+            Some(open) => self.plan_covered(open, &entry, commitment.as_ref(), meter)?,
             None => {
                 if let Some(keys) = self.signer_keys.as_mut() {
                     meter.start("rule_signer");
@@ -375,6 +455,7 @@ impl Checker {
         &self,
         mut open: OpenManifest,
         entry: &Entry<'_>,
+        commitment: Option<&Hash>,
         meter: &mut impl Meter,
     ) -> Result<Option<OpenManifest>, Violation> {
         assert!(open.covered < open.count);
@@ -392,8 +473,10 @@ impl Checker {
         if entry.timestamp > open.time {
             return Err(Violation::ManifestEntryLate);
         }
+        // Manifests chain leaf commitments, so they need a committed log.
+        let commitment = commitment.ok_or(Violation::ManifestNeedsCommitment)?;
         meter.start("manifest_link");
-        open.link = manifest::link_next(&open.link, entry.bytes());
+        open.link = manifest::link_next(&open.link, commitment);
         meter.end("manifest_link");
         open.covered += 1;
         if open.covered < open.count {
