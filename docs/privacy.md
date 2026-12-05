@@ -145,8 +145,8 @@ guest's `#[jolt::provable]` attributes and `--features guest`. The repo pins all
 | --- | --- |
 | `APPEND_GUEST_ELF_SHA256` | `64ce5aa0bf64f11a0fd8a93cfa32e7ccb9b0235b73bc5b0f0265253f26355268` |
 | `APPEND_VERIFIER_KEY_ID` | `6e02ab77cee07167111887acf974230a202d69a75a1df2a46c16f82afb43a0e6` |
-| `DISCLOSURE_GUEST_ELF_SHA256` | `ea219320eb502edeb192fb495abc75d66040a1f802c7e2b864a58409569ec9c2` |
-| `DISCLOSURE_VERIFIER_KEY_ID` | `158c4fddcb7ad0c30a5e9535dd06411ff1c0cfaf1ebfddf17b816c02b2055399` |
+| `DISCLOSURE_GUEST_ELF_SHA256` | `d1466ad634ba8c566fd0485a3eb7a5b87a8ec143ad6e449710af4118e56737bc` |
+| `DISCLOSURE_VERIFIER_KEY_ID` | `2237bed57fb808ea07ca036af3e2769fb194bd7534bb7ca51b35ffe6fafc92db` |
 
 The CI job "Verifier keys reproduce from public data" deletes the Dory cache,
 rebuilds both guests in an empty directory, and compares all four.
@@ -250,14 +250,15 @@ the JSON bundle).
 
 ### Disclosure query policy
 
-A `QueryPolicy` (`arbor_disclosure::query`, 29 canonical bytes, magic
-`arbor/q1`) is the operator's guardrail against answers that single out
+A `QueryPolicy` (`arbor_disclosure::query`, 45 canonical bytes, magic
+`arbor/q2`) is the operator's guardrail against answers that single out
 individuals. It has two layers:
 
 | Rule | Where it is enforced | What an auditor can rely on |
 | --- | --- | --- |
 | Which claims are allowed: exact balances, `AtLeast` balances, range counts, range amounts, filters on one account, filters on one signer | **In the guest.** The guest decodes the policy and panics on a forbidden claim. | Proven for every disclosure carrying the policy's ID. |
 | Minimum group size: a range that discloses amounts must match 0 or at least `amounts_matched_min` entries | **In the guest.** | Proven. Counts alone (membership, event counts) are allowed below the minimum. |
+| Range alignment: range endpoints on epoch checkpoints (tree sizes that are multiples of `range_epoch_leaves`), time filters on whole `time_bucket`s; 0 turns either off | **In the guest.** | Proven. Two allowed ranges differ by whole epochs and buckets, never by one hand-picked entry, so differencing aggregates yields at most bucket-level resolution. |
 | Per-requester budget (`requester_queries_max` per `requester_window_ms`) and per-requester-per-account budget (`account_queries_max`) | **By the operator**, in `QueryGuard`, before proving. They need history across proofs, which one proof cannot see. | Declared, not proven: the values are part of the bytes the ID hashes, and the guard's log is the evidence. |
 
 Every disclosure statement (version 2) carries
@@ -293,8 +294,11 @@ manifests still supports absence claims.
   reveals that entry's amount, and so does the difference of two overlapping
   ranges. Repeated `AtLeast` queries with different thresholds binary-search
   an exact balance. The disclosure query policy below limits this; it cannot
-  remove it (two allowed ranges that differ by one entry still reveal it, so
-  budgets and the query log matter as much as the group minimum).
+  remove it. Without range alignment, two allowed ranges that differ by one
+  entry reveal it; with alignment, the difference is a whole epoch or time
+  bucket, which still reveals an epoch that holds a single matching entry.
+  Choose epochs and buckets large enough that they hold many entries, and
+  keep the budgets and query log.
 - **Timestamps are the signer's.** Window filters compare entry timestamps.
   They mean wall-clock time only as far as the policy's time rule and window
   enforce it.

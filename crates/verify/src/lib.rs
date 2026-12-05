@@ -48,13 +48,13 @@ pub const APPEND_VERIFIER_KEY_ID: &str =
     "6e02ab77cee07167111887acf974230a202d69a75a1df2a46c16f82afb43a0e6";
 /// SHA-256 of the disclosure guest's verifier key.
 pub const DISCLOSURE_VERIFIER_KEY_ID: &str =
-    "158c4fddcb7ad0c30a5e9535dd06411ff1c0cfaf1ebfddf17b816c02b2055399";
+    "2237bed57fb808ea07ca036af3e2769fb194bd7534bb7ca51b35ffe6fafc92db";
 /// SHA-256 of the append guest ELF (`arbor-guest`, function `prove_append`).
 pub const APPEND_GUEST_ELF_SHA256: &str =
     "64ce5aa0bf64f11a0fd8a93cfa32e7ccb9b0235b73bc5b0f0265253f26355268";
 /// SHA-256 of the disclosure guest ELF (`arbor-disclosure`, `prove_disclosure`).
 pub const DISCLOSURE_GUEST_ELF_SHA256: &str =
-    "ea219320eb502edeb192fb495abc75d66040a1f802c7e2b864a58409569ec9c2";
+    "d1466ad634ba8c566fd0485a3eb7a5b87a8ec143ad6e449710af4118e56737bc";
 
 /// Largest serialized Jolt proof the verifier will decode. ZK append proofs
 /// are a few hundred KiB; this bounds allocation on untrusted input.

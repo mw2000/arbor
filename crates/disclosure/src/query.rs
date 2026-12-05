@@ -16,16 +16,25 @@
 //!   encoding the ID hashes) but cannot show they were respected. The
 //!   operator's query log is the evidence for those.
 //!
-//! Layout, all integers little-endian, 29 bytes:
+//! - **Range alignment, in the guest**: with `range_epoch_leaves = E`, a
+//!   range claim must start and end at tree sizes that are multiples of E;
+//!   with `time_bucket = B`, its time filter must cover whole buckets
+//!   `[kB, mB - 1]`. Two allowed ranges then differ by whole epochs and
+//!   buckets, never by one hand-picked entry, which bounds what differencing
+//!   aggregates reveals.
+//!
+//! Layout, all integers little-endian, 45 bytes:
 //!
 //! ```text
-//! magic                  8 bytes  "arbor/q1"
+//! magic                  8 bytes  "arbor/q2" ("arbor/q1", 29 bytes, had no alignment)
 //! claims                 u8       bit 0 balance exact, 1 balance at-least, 2 range counts,
 //!                                 3 range amounts, 4 account filter, 5 signer filter
 //! amounts_matched_min    u32      >= 1
 //! requester_queries_max  u32      >= 1
 //! requester_window_ms    u64      >= 1
 //! account_queries_max    u32      >= 1
+//! range_epoch_leaves     u64      0 = any tree size
+//! time_bucket            u64      0 = any time window
 //! ```
 
 use alloc::vec::Vec;
@@ -36,9 +45,9 @@ use arbor_policy::{sha256, Hash};
 use crate::statement::{BalanceBound, Claim, RangeClaim};
 
 /// First bytes of every query policy encoding.
-pub const QUERY_POLICY_MAGIC: [u8; 8] = *b"arbor/q1";
+pub const QUERY_POLICY_MAGIC: [u8; 8] = *b"arbor/q2";
 /// Bytes of a query policy encoding.
-pub const QUERY_POLICY_BYTES: usize = 8 + 1 + 4 + 4 + 8 + 4;
+pub const QUERY_POLICY_BYTES: usize = 8 + 1 + 4 + 4 + 8 + 4 + 8 + 8;
 const QUERY_POLICY_ID_DOMAIN: &[u8] = b"arbor/query-policy/v1";
 
 const CLAIM_BALANCE_EXACT: u8 = 1 << 0;
@@ -75,6 +84,12 @@ pub struct QueryPolicy {
     /// Queries one requester may make about one account per window.
     /// Enforced by the operator.
     pub account_queries_max: u32,
+    /// Range claims must start and end at tree sizes that are multiples of
+    /// this many leaves (epoch checkpoints). 0: any tree size. Proven.
+    pub range_epoch_leaves: u64,
+    /// Range time filters must start at a multiple of this and end just
+    /// before one (or at `u64::MAX`). 0: any window. Proven.
+    pub time_bucket: u64,
 }
 
 /// Why a query policy encoding is rejected.
@@ -97,6 +112,10 @@ pub enum ClaimRefusal {
     FilterSignerNotAllowed,
     /// Amounts over fewer than `amounts_matched_min` entries (but not zero).
     GroupTooSmall,
+    /// A range endpoint is not a multiple of `range_epoch_leaves`.
+    RangeNotAligned,
+    /// The time filter does not cover whole `time_bucket`s.
+    TimeNotAligned,
 }
 
 impl QueryPolicy {
@@ -113,6 +132,8 @@ impl QueryPolicy {
         requester_queries_max: u32::MAX,
         requester_window_ms: 1,
         account_queries_max: u32::MAX,
+        range_epoch_leaves: 0,
+        time_bucket: 0,
     };
 
     pub fn encode(&self) -> Vec<u8> {
@@ -124,6 +145,8 @@ impl QueryPolicy {
         out.extend_from_slice(&self.requester_queries_max.to_le_bytes());
         out.extend_from_slice(&self.requester_window_ms.to_le_bytes());
         out.extend_from_slice(&self.account_queries_max.to_le_bytes());
+        out.extend_from_slice(&self.range_epoch_leaves.to_le_bytes());
+        out.extend_from_slice(&self.time_bucket.to_le_bytes());
         assert_eq!(out.len(), QUERY_POLICY_BYTES);
         out
     }
@@ -141,6 +164,7 @@ impl QueryPolicy {
             return Err(QueryPolicyError::NotCanonical);
         }
         let u32_at = |at: usize| u32::from_le_bytes(bytes[at..at + 4].try_into().expect("4 bytes"));
+        let u64_at = |at: usize| u64::from_le_bytes(bytes[at..at + 8].try_into().expect("8 bytes"));
         let policy = QueryPolicy {
             balance_exact: bits & CLAIM_BALANCE_EXACT != 0,
             balance_at_least: bits & CLAIM_BALANCE_AT_LEAST != 0,
@@ -150,8 +174,10 @@ impl QueryPolicy {
             filter_signer: bits & FILTER_SIGNER != 0,
             amounts_matched_min: u32_at(9),
             requester_queries_max: u32_at(13),
-            requester_window_ms: u64::from_le_bytes(bytes[17..25].try_into().expect("8 bytes")),
+            requester_window_ms: u64_at(17),
             account_queries_max: u32_at(25),
+            range_epoch_leaves: u64_at(29),
+            time_bucket: u64_at(37),
         };
         if !policy.is_valid() {
             return Err(QueryPolicyError::NotCanonical);
@@ -206,11 +232,37 @@ impl QueryPolicy {
         if range.filter.signer.is_some() && !self.filter_signer {
             return Err(ClaimRefusal::FilterSignerNotAllowed);
         }
+        if !self.range_aligned(range) {
+            return Err(ClaimRefusal::RangeNotAligned);
+        }
+        if !self.time_aligned(range) {
+            return Err(ClaimRefusal::TimeNotAligned);
+        }
         let matched = range.totals.entries_matched;
         if ledger.is_some() && matched != 0 && matched < u64::from(self.amounts_matched_min) {
             return Err(ClaimRefusal::GroupTooSmall);
         }
         Ok(())
+    }
+
+    fn range_aligned(&self, range: &RangeClaim) -> bool {
+        let epoch = self.range_epoch_leaves;
+        epoch == 0
+            || (range.tree_size_old.is_multiple_of(epoch)
+                && range.tree_size_new.is_multiple_of(epoch))
+    }
+
+    /// `[time_not_before, time_not_after]` is a union of whole buckets; an
+    /// open end (`u64::MAX`) counts as a bucket boundary.
+    fn time_aligned(&self, range: &RangeClaim) -> bool {
+        let bucket = self.time_bucket;
+        if bucket == 0 {
+            return true;
+        }
+        let start = range.filter.time_not_before.is_multiple_of(bucket);
+        let end = range.filter.time_not_after == u64::MAX
+            || (range.filter.time_not_after + 1).is_multiple_of(bucket);
+        start && end
     }
 
     fn claim_bits(&self) -> u8 {
@@ -249,6 +301,8 @@ mod tests {
             requester_queries_max: 10,
             requester_window_ms: 86_400_000,
             account_queries_max: 2,
+            range_epoch_leaves: 0,
+            time_bucket: 0,
         }
     }
 
@@ -294,7 +348,7 @@ mod tests {
             Err(QueryPolicyError::NotCanonical)
         );
         assert_eq!(
-            QueryPolicy::decode(&bytes[..28]),
+            QueryPolicy::decode(&bytes[..QUERY_POLICY_BYTES - 1]),
             Err(QueryPolicyError::Length)
         );
     }
@@ -345,5 +399,68 @@ mod tests {
         assert_eq!(policy.check_claim(&range(all, 0)), Ok(()));
         // A count of one is membership, which the group minimum allows.
         assert_eq!(policy.check_claim(&range(None, 1)), Ok(()));
+    }
+}
+
+#[cfg(test)]
+mod alignment_tests {
+    use super::*;
+    use crate::statement::{Filter, Totals};
+    use arbor_core::LeafMode;
+
+    fn range(sizes: (u64, u64), time: (u64, u64)) -> Claim {
+        Claim::Range(RangeClaim {
+            root_old: [0; 32],
+            root_new: [1; 32],
+            tree_size_old: sizes.0,
+            tree_size_new: sizes.1,
+            leaf_mode: LeafMode::Committed,
+            filter: Filter {
+                time_not_before: time.0,
+                time_not_after: time.1,
+                ..Filter::ANY
+            },
+            totals: Totals::default(),
+        })
+    }
+
+    #[test]
+    fn ranges_must_end_on_epochs_and_whole_time_buckets() {
+        let policy = QueryPolicy {
+            range_epoch_leaves: 100,
+            time_bucket: 3_600,
+            ..QueryPolicy::UNRESTRICTED
+        };
+        assert_eq!(QueryPolicy::decode(&policy.encode()), Ok(policy));
+        assert_ne!(policy.id(), QueryPolicy::UNRESTRICTED.id());
+        let open = (0, u64::MAX);
+        assert_eq!(policy.check_claim(&range((100, 300), open)), Ok(()));
+        // One leaf past an epoch on either side: the differencing attack.
+        assert_eq!(
+            policy.check_claim(&range((100, 301), open)),
+            Err(ClaimRefusal::RangeNotAligned)
+        );
+        assert_eq!(
+            policy.check_claim(&range((99, 300), open)),
+            Err(ClaimRefusal::RangeNotAligned)
+        );
+        assert_eq!(policy.check_claim(&range((0, 0), (7_200, 10_799))), Ok(()));
+        assert_eq!(
+            policy.check_claim(&range((0, 0), (7_200, 10_800))),
+            Err(ClaimRefusal::TimeNotAligned)
+        );
+        assert_eq!(
+            policy.check_claim(&range((0, 0), (7_201, 10_799))),
+            Err(ClaimRefusal::TimeNotAligned)
+        );
+        assert_eq!(
+            policy.check_claim(&range((0, 0), (3_600, u64::MAX))),
+            Ok(())
+        );
+        // Unrestricted accepts any endpoints.
+        assert_eq!(
+            QueryPolicy::UNRESTRICTED.check_claim(&range((99, 301), (1, 2))),
+            Ok(())
+        );
     }
 }
