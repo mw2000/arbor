@@ -26,8 +26,9 @@ pub const AUDIT_FILES_MAX: usize = 1 << 20;
 const DIRECTORY_ENTRIES_MAX: usize = AUDIT_FILES_MAX;
 
 pub const REPORT_FORMAT: &str = "arbor-audit-report";
-/// 2: `batches[].leaves` and `leaves_total` replace `entries` and
-/// `entries_total`; they count manifest leaves too.
+/// 2: `batches[].leaves`, `entries`, and `manifests`, and the chain's
+/// `leaves_total`, `entries_total`, and `manifests_total`. Leaves are
+/// entries plus signed manifest leaves (statement v5's `manifest_count`).
 pub const REPORT_VERSION: u32 = 2;
 
 #[derive(Clone, Debug, Serialize)]
@@ -42,6 +43,8 @@ pub struct AuditReport {
     pub batches: Vec<BatchReport>,
     /// Leaves appended across the chain: entries plus manifest leaves.
     pub leaves_total: u64,
+    pub entries_total: u64,
+    pub manifests_total: u64,
     pub head: Option<HeadReport>,
     pub live_log: Option<LiveReport>,
     /// What each `--witness-url` showed.
@@ -76,6 +79,9 @@ pub struct BatchReport {
     pub tree_size_new: u64,
     /// Leaves this batch appended: entries plus manifest leaves.
     pub leaves: u64,
+    /// Entries this batch appended, and manifest leaves; they sum to `leaves`.
+    pub entries: u64,
+    pub manifests: u64,
     pub root_new: String,
     pub window: Option<[u64; 2]>,
     pub state_after: Option<String>,
@@ -197,6 +203,8 @@ pub fn audit_chain(
         },
         batches: Vec::new(),
         leaves_total: 0,
+        entries_total: 0,
+        manifests_total: 0,
         head: None,
         live_log: None,
         witnesses: Vec::new(),
@@ -241,6 +249,8 @@ pub fn audit_chain(
         assert_eq!(head_new.root, file.statement.root_new);
         head = head_new;
         report.leaves_total += batch.leaves;
+        report.entries_total += batch.entries;
+        report.manifests_total += batch.manifests;
         report.batches.push(batch);
     }
     assert!(!report.batches.is_empty());
@@ -311,12 +321,18 @@ fn check_batch(
         tree_size_new = statement.tree_size_new,
         "batch verified"
     );
+    // The guest proves `manifest_count <= entry_count`; the chain check
+    // tied `entry_count` to the leaves appended.
+    let manifests = statement.policy.map_or(0, |p| u64::from(p.manifest_count));
+    assert!(manifests <= statement.leaves_appended_count());
     let batch = BatchReport {
         file: path.display().to_string(),
         statement: *statement,
         tree_size_old: statement.tree_size_old,
         tree_size_new: statement.tree_size_new,
         leaves: statement.leaves_appended_count(),
+        entries: statement.leaves_appended_count() - manifests,
+        manifests,
         root_new: hex(&statement.root_new),
         window: statement
             .policy
@@ -562,8 +578,8 @@ pub fn render(report: &AuditReport) -> String {
     line(String::new());
     line(match report.verdict {
         "pass" => format!(
-            "PASS: {} leaves in {} batch{} were appended under the policy, from the trusted start to the head.",
-            report.leaves_total,
+            "PASS: {} in {} batch{} were appended under the policy, from the trusted start to the head.",
+            counts(report.entries_total, report.manifests_total),
             report.batches.len(),
             if report.batches.len() == 1 { "" } else { "es" }
         ),
@@ -579,16 +595,26 @@ pub fn render(report: &AuditReport) -> String {
     out
 }
 
+/// "3 entries + 1 manifest", or "3 entries" when there are no manifests.
+pub fn counts(entries: u64, manifests: u64) -> String {
+    let entries_text = format!("{entries} entr{}", if entries == 1 { "y" } else { "ies" });
+    match manifests {
+        0 => entries_text,
+        1 => format!("{entries_text} + 1 manifest"),
+        _ => format!("{entries_text} + {manifests} manifests"),
+    }
+}
+
 fn render_batch(line: &mut impl FnMut(String), index: usize, batch: &BatchReport) {
     let window = batch.window.map_or("no policy".to_string(), |[a, b]| {
         format!("window [{a}, {b}]")
     });
     line(format!(
-        "  #{:<3} {} -> {} (+{} leaves), {window}, zk proof ok",
+        "  #{:<3} {} -> {} (+{}), {window}, zk proof ok",
         index + 1,
         batch.tree_size_old,
         batch.tree_size_new,
-        batch.leaves
+        counts(batch.entries, batch.manifests)
     ));
     line(format!("        file {}", batch.file));
     line(format!("        root_new {}", short(&batch.root_new)));

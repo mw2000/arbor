@@ -692,10 +692,10 @@ pub fn render(report: &DisclosureReport) -> String {
         .as_ref()
         .map_or("(none)".to_string(), |h| format!("size {}", h.size));
     line(format!(
-        "Audited chain  {} ({} batches, {} leaves, head {head})",
+        "Audited chain  {} ({} batches, {}, head {head})",
         chain.verdict.to_uppercase(),
         chain.batches.len(),
-        chain.leaves_total
+        audit::counts(chain.entries_total, chain.manifests_total)
     ));
     if chain.verdict != "pass" {
         line(String::new());

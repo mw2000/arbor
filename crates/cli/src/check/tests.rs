@@ -194,7 +194,36 @@ fn honest_chain_passes_in_any_file_order() {
     let head = report.head.as_ref().unwrap();
     assert_eq!(head.anchored_by, vec!["anchor"]);
     assert_eq!(head.size, 6);
-    assert!(crate::audit::render(&report).contains("PASS: 6 leaves in 3 batches"));
+    assert!(crate::audit::render(&report).contains("PASS: 6 entries in 3 batches"));
+}
+
+#[test]
+fn manifest_leaves_are_reported_apart_from_entries() {
+    let mut chain = chain(&[3, 2]);
+    // Statement v5 says how many of a batch's leaves are manifests; the fake
+    // checker accepts the proof, so only the counts change.
+    chain.files[0]
+        .statement
+        .policy
+        .as_mut()
+        .unwrap()
+        .manifest_count = 1;
+    let report = run_audit(&chain.files, &config(&chain.log, 0));
+    assert_eq!(report.verdict, "pass", "{:?}", report.failure);
+    assert_eq!(report.leaves_total, 5);
+    assert_eq!(report.entries_total, 4);
+    assert_eq!(report.manifests_total, 1);
+    assert_eq!(
+        (report.batches[0].entries, report.batches[0].manifests),
+        (2, 1)
+    );
+    let text = crate::audit::render(&report);
+    assert!(text.contains("0 -> 3 (+2 entries + 1 manifest)"), "{text}");
+    assert!(text.contains("3 -> 5 (+2 entries)"), "{text}");
+    assert!(
+        text.contains("PASS: 4 entries + 1 manifest in 2 batches"),
+        "{text}"
+    );
 }
 
 #[test]
