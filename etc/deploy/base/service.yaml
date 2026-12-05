@@ -4,6 +4,8 @@
 # Secrets the operator creates (see etc/deploy/README.md):
 #   arbor-service-tls   kubernetes.io/tls: tls.crt, tls.key (gRPC server certificate)
 #   arbor-service-auth  auth.toml (principals and token hashes, docs/security.md)
+#   arbor-service-prover-tls  tls.crt, tls.key (client certificate, DNS name arbor-service),
+#                       ca.crt (the CA of the workers' certificates), for --prover-tls-*
 apiVersion: v1
 kind: Service
 metadata:
@@ -77,7 +79,8 @@ spec:
               containerPort: 50051
             - name: http
               containerPort: 9090
-          # Jolt preprocessing runs before the HTTP listener opens: allow it 10 minutes.
+          # The HTTP listener opens first; /healthz stays 503 through the log connect and Jolt
+          # preprocessing, so readiness (not this probe) waits for them.
           startupProbe:
             tcpSocket:
               port: http
@@ -121,7 +124,16 @@ spec:
             - name: auth
               mountPath: /etc/arbor/auth
               readOnly: true
+            # For --prover-worker=arbor-prover-N.arbor-prover.arbor.svc:7400 with --prover-tls-ca,
+            # --prover-tls-cert, and --prover-tls-key under /etc/arbor/prover-tls.
+            - name: prover-tls
+              mountPath: /etc/arbor/prover-tls
+              readOnly: true
       volumes:
+        - name: prover-tls
+          secret:
+            secretName: arbor-service-prover-tls
+            defaultMode: 0400
         - name: tmp
           emptyDir: {}
         - name: cache

@@ -5,7 +5,7 @@
 #   docker build -f etc/docker/tessera.Dockerfile -t arbor-tessera:local etc/docker
 #   etc/deploy/kind/up.sh            # from the repository root
 #
-# Needs docker, kind, kubectl, and openssl. Secrets go to $SECRETS_DIR (default
+# Needs docker, kind, kubectl, and openssl. CNI=calico enforces the NetworkPolicy. Secrets go to $SECRETS_DIR (default
 # /tmp/arbor-kind-secrets), never into the repository.
 set -euo pipefail
 
@@ -14,8 +14,20 @@ here="$(cd "$(dirname "$0")" && pwd)"
 secrets="${SECRETS_DIR:-/tmp/arbor-kind-secrets}"
 kubectl=(kubectl --context "kind-$cluster" -n arbor)
 
+# CNI=calico runs Calico instead of kindnet, which ignores NetworkPolicy.
+cni="${CNI:-kindnet}"
+calico_version=v3.29.3
 if ! kind get clusters | grep -qx "$cluster"; then
-  kind create cluster --name "$cluster"
+  if [ "$cni" = calico ]; then
+    printf '%s\n' 'kind: Cluster' 'apiVersion: kind.x-k8s.io/v1alpha4' 'networking:' \
+      '  disableDefaultCNI: true' '  podSubnet: 192.168.0.0/16' \
+      | kind create cluster --name "$cluster" --config -
+    kubectl --context "kind-$cluster" apply -f \
+      "https://raw.githubusercontent.com/projectcalico/calico/$calico_version/manifests/calico.yaml"
+    kubectl --context "kind-$cluster" -n kube-system rollout status daemonset/calico-node --timeout=5m
+  else
+    kind create cluster --name "$cluster"
+  fi
 fi
 kind load docker-image --name "$cluster" arbor:local arbor-tessera:local
 
@@ -33,6 +45,21 @@ if [ ! -f ca.crt ]; then
   openssl x509 -req -in tls.csr -CA ca.crt -CAkey ca.key -CAcreateserial -days 30 \
     -extfile san.ext -out tls.crt 2>/dev/null
 fi
+
+# The prover protocol's mTLS: workers present a wildcard for their StatefulSet names; the
+# service presents a client certificate for arbor-service. Both from the same demo CA.
+issue() { # name subject-alt-names extended-key-usage
+  if [ ! -f "$1.crt" ]; then
+    openssl req -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -subj "/CN=$1" \
+      -keyout "$1.key" -out "$1.csr" 2>/dev/null
+    printf 'subjectAltName=%s\nextendedKeyUsage=%s\n' "$2" "$3" > "$1.ext"
+    openssl x509 -req -in "$1.csr" -CA ca.crt -CAkey ca.key -CAcreateserial -days 30 \
+      -extfile "$1.ext" -out "$1.crt" 2>/dev/null
+  fi
+}
+# Fully qualified: TLS clients refuse a wildcard over a two-label name (*.arbor-prover).
+issue prover 'DNS:*.arbor-prover.arbor.svc' serverAuth
+issue prover-client 'DNS:arbor-service' clientAuth
 
 # Bearer tokens: the explorer reads and audits (no receipts: it does not relay them), a
 # client submits. auth.toml holds only their hashes.
@@ -69,6 +96,10 @@ apply_secret generic arbor-service-auth --from-file=auth.toml
 apply_secret generic arbor-service-ca --from-file=ca.crt
 apply_secret generic arbor-explorer-token --from-file=token=explorer.token
 apply_secret generic arbor-witness-key --from-file=witness.key
+apply_secret generic arbor-prover-tls --from-file=tls.crt=prover.crt \
+  --from-file=tls.key=prover.key --from-file=ca.crt
+apply_secret generic arbor-service-prover-tls --from-file=tls.crt=prover-client.crt \
+  --from-file=tls.key=prover-client.key --from-file=ca.crt
 
 kubectl --context "kind-$cluster" kustomize --load-restrictor LoadRestrictionsNone "$here" \
   | kubectl --context "kind-$cluster" apply -f -

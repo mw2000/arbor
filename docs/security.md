@@ -55,11 +55,15 @@ entry it handled. Integrity holds:
 ### Prover workers
 
 A worker receives the full private witness, so it is trusted for confidentiality exactly
-like the service. The worker protocol is plain HTTP: run workers on a private network (in
-Kubernetes, restrict port 7400 to the service with a NetworkPolicy). A compromised worker
-cannot forge: `RemoteProver` accepts only a proof whose statement equals the one the
-service computes natively, and with a proof check, only a proof that verifies. Auditors
-verify every proof again.
+like the service. The witness never crosses the network in plaintext: workers serve mTLS
+(`--tls-cert`, `--tls-key`, `--tls-client-ca`) and, with `--tls-client-name`, accept only
+the service's client certificate even from a shared CA; the service checks each worker's
+certificate against its address. In Kubernetes, a NetworkPolicy also admits only the
+service's pods to port 7400. A compromised worker cannot forge: `RemoteProver` accepts only
+a proof whose statement equals the one the service computes natively, and with a proof
+check, only a proof that verifies. Auditors verify every proof again. A stolen service
+client certificate lets its holder send witnesses to workers (using their CPU), but not
+read anyone else's.
 
 ### A witness's cosigning key
 

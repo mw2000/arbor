@@ -9,6 +9,7 @@ name = "arbor-prover"
 path = "src/main.rs"
 
 [dependencies]
+arbor-auth = { path = "../../crates/auth" }
 arbor-prover = { path = "../../crates/prover" }
 arbor-server = { path = "../../crates/server" }
 arbor-verify = { path = "../../crates/verify" }

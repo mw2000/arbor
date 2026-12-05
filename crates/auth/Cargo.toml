@@ -17,6 +17,8 @@ toml = "0.8"
 tonic = { version = "0.12", features = ["tls"] }
 tower = "0.4"
 tracing = "0.1"
+# Checks a prover client certificate's DNS names (the version rustls already uses).
+webpki = { package = "rustls-webpki", version = "0.103", default-features = false, features = ["alloc"] }
 
 [dev-dependencies]
 rcgen = "0.13"

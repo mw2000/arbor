@@ -133,8 +133,8 @@ development; in production the private keys should never be on the host.
 - Cloud KMS: the pod's service account (Workload Identity) needs
   `roles/cloudkms.signerVerifier` on both key versions; tokens come from the
   metadata server.
-- AWS KMS also signs Ed25519 (`ECC_NIST_EDWARDS25519`, `ED25519_SHA_512` with
-  `MessageType: RAW`), but Arbor has no AWS KMS signer yet; use AWS CloudHSM
+- Future work: an AWS KMS signer. AWS KMS signs Ed25519 (`ECC_NIST_EDWARDS25519`,
+  `ED25519_SHA_512` with `MessageType: RAW`), but Arbor has none yet; until then use AWS CloudHSM
   through `pkcs11`.
 - ML-DSA-44 cosigning is off with an HSM or KMS: few offer it. The witness then
   publishes two vkeys (Ed25519 cosigner, attestation).

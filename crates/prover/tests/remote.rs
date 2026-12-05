@@ -59,7 +59,7 @@ fn spawn(
         counted.fetch_add(1, Ordering::SeqCst);
         prove(w)
     });
-    std::thread::spawn(move || worker::serve(listener, prove));
+    std::thread::spawn(move || worker::serve(listener, prove, None));
     (address, calls)
 }
 
@@ -83,7 +83,7 @@ fn config() -> RemoteProverConfig {
 #[test]
 fn returns_the_honest_proof() {
     let (good, calls) = spawn(honest);
-    let prover = RemoteProver::new(&[good], config(), None).unwrap();
+    let prover = RemoteProver::new(&[good], config(), None, None).unwrap();
     let w = witness(&[100, 150]);
     let proof = prover.prove(&w).unwrap();
     assert_eq!(proof.statement, guest::append_checked(&w).unwrap());
@@ -94,7 +94,7 @@ fn returns_the_honest_proof() {
 fn a_dead_worker_is_skipped() {
     // Catches: failing the job on the first connection error.
     let (good, calls) = spawn(honest);
-    let prover = RemoteProver::new(&[dead(), good], config(), None).unwrap();
+    let prover = RemoteProver::new(&[dead(), good], config(), None, None).unwrap();
     for _ in 0..3 {
         assert!(prover.prove(&witness(&[100])).is_ok());
     }
@@ -109,7 +109,7 @@ fn a_hung_worker_loses_its_lease_at_the_deadline() {
         honest(w)
     });
     let (good, good_calls) = spawn(honest);
-    let prover = RemoteProver::new(&[slow, good], config(), None).unwrap();
+    let prover = RemoteProver::new(&[slow, good], config(), None, None).unwrap();
     let started = Instant::now();
     // Two calls, so one of them lands on the slow worker first whichever it starts at.
     assert!(prover.prove(&witness(&[100])).is_ok());
@@ -132,12 +132,12 @@ fn a_proof_of_another_statement_is_never_returned() {
         proof.statement.policy.as_mut().unwrap().state_after[0] ^= 1;
         Ok(proof)
     });
-    let prover = RemoteProver::new(std::slice::from_ref(&lying), config(), None).unwrap();
+    let prover = RemoteProver::new(std::slice::from_ref(&lying), config(), None, None).unwrap();
     let error = prover.prove(&witness(&[100])).unwrap_err();
     assert!(error.contains("different statement"), "{error}");
 
     let (good, _) = spawn(honest);
-    let prover = RemoteProver::new(&[lying, good], config(), None).unwrap();
+    let prover = RemoteProver::new(&[lying, good], config(), None, None).unwrap();
     let w = witness(&[100]);
     assert_eq!(
         prover.prove(&w).unwrap().statement,
@@ -159,7 +159,7 @@ fn the_proof_check_runs_and_failures_re_lease() {
             .then_some(())
             .ok_or("bad proof bytes".to_string())
     });
-    let prover = RemoteProver::new(&[bad_bytes, good], config(), Some(check)).unwrap();
+    let prover = RemoteProver::new(&[bad_bytes, good], config(), Some(check), None).unwrap();
     for _ in 0..3 {
         assert_eq!(prover.prove(&witness(&[100])).unwrap().proof_bytes, [0xAB]);
     }
@@ -169,7 +169,7 @@ fn the_proof_check_runs_and_failures_re_lease() {
 fn a_rejected_witness_fails_without_proving_anywhere() {
     // Catches: retrying a deterministic rejection on every worker (each a two-minute proof).
     let (good, calls) = spawn(honest);
-    let prover = RemoteProver::new(&[good], config(), None).unwrap();
+    let prover = RemoteProver::new(&[good], config(), None, None).unwrap();
     // 99 is outside the window [100, 200].
     let error = prover.prove(&witness(&[99])).unwrap_err();
     assert!(error.contains("witness"), "{error}");
@@ -180,7 +180,7 @@ fn a_rejected_witness_fails_without_proving_anywhere() {
 fn erroring_workers_exhaust_a_bounded_number_of_leases() {
     // Catches: retrying forever.
     let (failing, calls) = spawn(|_| Err("out of memory".to_string()));
-    let prover = RemoteProver::new(&[failing], config(), None).unwrap();
+    let prover = RemoteProver::new(&[failing], config(), None, None).unwrap();
     let error = prover.prove(&witness(&[100])).unwrap_err();
     assert!(error.contains("no proof after 4 leases"), "{error}");
     assert_eq!(calls.load(Ordering::SeqCst), 4);
@@ -200,7 +200,7 @@ fn concurrent_calls_each_prove_exactly_once() {
         workers.push(address);
         counters.push(calls);
     }
-    let prover = Arc::new(RemoteProver::new(&workers, config(), None).unwrap());
+    let prover = Arc::new(RemoteProver::new(&workers, config(), None, None).unwrap());
     let threads: Vec<_> = (0..6)
         .map(|_| {
             let prover = Arc::clone(&prover);
@@ -217,5 +217,5 @@ fn concurrent_calls_each_prove_exactly_once() {
 
 #[test]
 fn pool_size_is_bounded() {
-    assert!(RemoteProver::new(&[], config(), None).is_err());
+    assert!(RemoteProver::new(&[], config(), None, None).is_err());
 }

@@ -5,12 +5,15 @@ edition = "2021"
 description = "Distributed proving: stateless prover workers and a RemoteProver that leases jobs to them."
 
 [dependencies]
+arbor-auth = { path = "../auth" }
 arbor-core = { path = "../core" }
 arbor-server = { path = "../server" }
 guest = { package = "arbor-guest", path = "../guest" }
 postcard = { version = "1", default-features = false, features = ["alloc"] }
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std"] }
 tracing = "0.1"
 
 [dev-dependencies]
+rcgen = "0.13"
 arbor-policy = { path = "../policy" }
 jolt-inlines-sha2 = { workspace = true, features = ["host"] }

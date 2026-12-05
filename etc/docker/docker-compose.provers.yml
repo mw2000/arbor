@@ -15,5 +15,8 @@ services:
     command:
       - --listen=0.0.0.0:7400
       - --precompiled-elf=/opt/arbor/guest-elf
+      # Local demo only: witnesses cross the compose network in plaintext. Production
+      # workers serve mTLS (--tls-cert, --tls-key, --tls-client-ca; see etc/deploy).
+      - --allow-plaintext
     expose:
       - "7400"

@@ -15,6 +15,7 @@ resources:
   - namespace.yaml
   - service.yaml
   - provers.yaml
+  - network-policy.yaml
   - witness.yaml
   - explorer.yaml
   - prometheus.yaml

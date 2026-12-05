@@ -1,6 +1,6 @@
 //! `RemoteProver`: leases each witness to one worker of a pool, with a deadline and retries.
 
-use std::io::Read;
+use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
@@ -42,6 +42,9 @@ impl Default for RemoteProverConfig {
 
 struct Worker {
     address: SocketAddr,
+    /// The TLS server name: the host part of the address as given, so a worker certificate
+    /// is checked against `arbor-prover-0.arbor-prover`, not the IP it resolved to.
+    server_name: rustls::pki_types::ServerName<'static>,
     /// Held by one `prove` call while it waits on this worker.
     leased: AtomicBool,
 }
@@ -63,14 +66,18 @@ pub struct RemoteProver {
     next: AtomicUsize,
     config: RemoteProverConfig,
     check: Option<Arc<ProofCheck>>,
+    tls: Option<Arc<rustls::ClientConfig>>,
 }
 
 impl RemoteProver {
-    /// `workers` are `host:port` addresses, resolved once here.
+    /// `workers` are `host:port` addresses, resolved once here. `tls` (from
+    /// `arbor_auth::tls::prover_client_config`) sends each witness over mTLS; `None` sends it
+    /// in plaintext, which exposes entries and nonces to the network.
     pub fn new(
         workers: &[String],
         config: RemoteProverConfig,
         check: Option<Arc<ProofCheck>>,
+        tls: Option<Arc<rustls::ClientConfig>>,
     ) -> Result<Self, String> {
         if workers.is_empty() || workers.len() > WORKERS_MAX {
             return Err(format!(
@@ -87,8 +94,13 @@ impl RemoteProver {
                 .map_err(|e| format!("worker {worker}: {e}"))?
                 .next()
                 .ok_or_else(|| format!("worker {worker} has no address"))?;
+            let host =
+                host_of(worker).ok_or_else(|| format!("worker {worker} is not host:port"))?;
+            let server_name = rustls::pki_types::ServerName::try_from(host.to_string())
+                .map_err(|e| format!("worker {worker}: {e}"))?;
             pool.push(Worker {
                 address,
+                server_name,
                 leased: AtomicBool::new(false),
             });
         }
@@ -97,6 +109,7 @@ impl RemoteProver {
             next: AtomicUsize::new(0),
             config,
             check,
+            tls,
         })
     }
 
@@ -127,15 +140,31 @@ impl RemoteProver {
         let worker = &self.workers[index];
         let deadline = Instant::now() + Duration::from_millis(self.config.lease_ms);
         let connect = Duration::from_millis(self.config.connect_timeout_ms);
-        let mut stream = TcpStream::connect_timeout(&worker.address, connect)
+        let stream = TcpStream::connect_timeout(&worker.address, connect)
             .map_err(|e| Attempt::Retry(format!("connect: {e}")))?;
+        let lease = Some(Duration::from_millis(self.config.lease_ms));
+        // Bound the handshake and the send by the lease; reads are bounded by the deadline.
         stream
-            .set_write_timeout(Some(Duration::from_millis(self.config.lease_ms)))
+            .set_write_timeout(lease)
+            .and_then(|()| stream.set_read_timeout(lease))
             .map_err(|e| Attempt::Retry(e.to_string()))?;
-        wire::write_request(&mut stream, "POST", "/prove", body)
-            .map_err(|e| Attempt::Retry(format!("send: {e}")))?;
-        let response = wire::read_message(&mut Deadline { stream, deadline })
-            .map_err(|e| Attempt::Retry(format!("receive: {e}")))?;
+        let socket = stream
+            .try_clone()
+            .map_err(|e| Attempt::Retry(e.to_string()))?;
+        let response = match &self.tls {
+            None => exchange(stream, socket, deadline, body),
+            Some(tls) => {
+                let connection =
+                    rustls::ClientConnection::new(Arc::clone(tls), worker.server_name.clone())
+                        .map_err(|e| Attempt::Retry(format!("TLS: {e}")))?;
+                exchange(
+                    rustls::StreamOwned::new(connection, stream),
+                    socket,
+                    deadline,
+                    body,
+                )
+            }
+        }?;
         let status = wire::status_of(&response).map_err(Attempt::Retry)?;
         let text = || String::from_utf8_lossy(&response.body).into_owned();
         match status {
@@ -154,13 +183,43 @@ enum Attempt {
     Retry(String),
 }
 
+/// Sends one request over `stream` and reads the response before `deadline`. `socket` is
+/// the stream's TCP socket, for read timeouts.
+fn exchange(
+    mut stream: impl Read + Write,
+    socket: TcpStream,
+    deadline: Instant,
+    body: &[u8],
+) -> Result<wire::Message, Attempt> {
+    wire::write_request(&mut stream, "POST", "/prove", body)
+        .map_err(|e| Attempt::Retry(format!("send: {e}")))?;
+    wire::read_message(&mut Deadline {
+        stream,
+        socket,
+        deadline,
+    })
+    .map_err(|e| Attempt::Retry(format!("receive: {e}")))
+}
+
+/// Takes `host` from `host:port` or `[v6]:port`.
+fn host_of(address: &str) -> Option<&str> {
+    let (host, port) = address.rsplit_once(':')?;
+    port.parse::<u16>().ok()?;
+    let host = host
+        .strip_prefix('[')
+        .and_then(|h| h.strip_suffix(']'))
+        .unwrap_or(host);
+    (!host.is_empty()).then_some(host)
+}
+
 /// A stream whose reads fail once `deadline` passes.
-struct Deadline {
-    stream: TcpStream,
+struct Deadline<S> {
+    stream: S,
+    socket: TcpStream,
     deadline: Instant,
 }
 
-impl Read for Deadline {
+impl<S: Read> Read for Deadline<S> {
     fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
         let remaining = self.deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
@@ -169,7 +228,7 @@ impl Read for Deadline {
                 "lease deadline passed",
             ));
         }
-        self.stream.set_read_timeout(Some(remaining))?;
+        self.socket.set_read_timeout(Some(remaining))?;
         self.stream.read(buffer)
     }
 }

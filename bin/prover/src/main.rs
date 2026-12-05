@@ -1,8 +1,13 @@
 //! `arbor-prover`: a stateless worker that proves append witnesses for a `RemoteProver`.
 //!
 //! ```sh
-//! arbor-prover --listen 0.0.0.0:7400 --precompiled-elf /opt/arbor/guest
+//! arbor-prover --listen 0.0.0.0:7400 --precompiled-elf /opt/arbor/guest \\
+//!   --tls-cert worker.pem --tls-key worker.key --tls-client-ca ca.pem --tls-client-name arbor-service
 //! ```
+//!
+//! A witness holds entries and their nonces, so the worker serves mTLS: only a client whose
+//! certificate chains to `--tls-client-ca` (and names one `--tls-client-name`, if any are
+//! given) can send one. Plaintext needs `--allow-plaintext`.
 //!
 //! It holds no state between requests. Run as many as you have machines; the node's
 //! `--prover-worker` list names them.
@@ -31,6 +36,23 @@ struct Args {
     precompiled_elf: Option<PathBuf>,
     #[arg(long, default_value = "/tmp/arbor-guest-targets")]
     guest_target_dir: String,
+    /// The worker's certificate (PEM), checked by clients against its address's host name.
+    #[arg(long, requires_all = ["tls_key", "tls_client_ca"])]
+    tls_cert: Option<PathBuf>,
+    #[arg(long, requires = "tls_cert")]
+    tls_key: Option<PathBuf>,
+    /// The CA (PEM) that signs the service's client certificate. Clients without one fail
+    /// the handshake.
+    #[arg(long, requires = "tls_cert")]
+    tls_client_ca: Option<PathBuf>,
+    /// A DNS name the client certificate must carry (repeatable). Without any, every
+    /// certificate --tls-client-ca signed is accepted.
+    #[arg(long = "tls-client-name", requires = "tls_cert")]
+    tls_client_names: Vec<String>,
+    /// Serve witnesses without TLS. They hold entries and nonces: only on a private,
+    /// trusted network, such as a local test.
+    #[arg(long, default_value_t = false, conflicts_with = "tls_cert")]
+    allow_plaintext: bool,
 }
 
 struct PrecompiledGuest {
@@ -83,6 +105,28 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         )
         .init();
     let args = Args::parse();
+    if args.tls_client_names.len() > arbor_auth::tls::CLIENT_NAMES_MAX {
+        return Err(format!(
+            "more than {} --tls-client-name",
+            arbor_auth::tls::CLIENT_NAMES_MAX
+        )
+        .into());
+    }
+    // Before the minutes of preprocessing, so a missing or bad certificate fails at once.
+    let tls = match (&args.tls_cert, &args.tls_key, &args.tls_client_ca) {
+        (Some(cert), Some(key), Some(ca)) => Some(Arc::new(worker::WorkerTls {
+            config: arbor_auth::tls::prover_server_config(cert, key, ca)?,
+            client_names: args.tls_client_names.clone(),
+        })),
+        _ if args.allow_plaintext => None,
+        _ => {
+            return Err(
+                "witnesses hold entries and nonces: give --tls-cert, --tls-key, and \
+                        --tls-client-ca, or --allow-plaintext on a private test network"
+                    .into(),
+            )
+        }
+    };
     let prover = match &args.precompiled_elf {
         Some(dir) => {
             let advice = dir.join("guest-advice.elf");
@@ -97,6 +141,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         None => build(guest::compile_prove_append(&args.guest_target_dir))?,
     };
     let listener = TcpListener::bind(&args.listen)?;
-    worker::serve(listener, Arc::new(move |witness| prover.prove(witness)));
+    info!(tls = tls.is_some(), "serving");
+    worker::serve(
+        listener,
+        Arc::new(move |witness| prover.prove(witness)),
+        tls,
+    );
     Ok(())
 }

@@ -388,6 +388,7 @@ dependencies = [
  "http-body-util",
  "rcgen",
  "rustls",
+ "rustls-webpki",
  "serde",
  "sha2",
  "tokio",
@@ -641,12 +642,15 @@ dependencies = [
 name = "arbor-prover"
 version = "0.1.0"
 dependencies = [
+ "arbor-auth",
  "arbor-core",
  "arbor-guest",
  "arbor-policy",
  "arbor-server",
  "jolt-inlines-sha2",
  "postcard",
+ "rcgen",
+ "rustls",
  "tracing",
 ]
 
@@ -654,6 +658,7 @@ dependencies = [
 name = "arbor-prover-worker"
 version = "0.1.0"
 dependencies = [
+ "arbor-auth",
  "arbor-guest",
  "arbor-prover",
  "arbor-server",

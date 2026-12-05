@@ -2,7 +2,11 @@
 //! bearer tokens never travel in plaintext.
 
 use std::path::Path;
+use std::sync::Arc;
 
+use rustls::pki_types::pem::PemObject;
+use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName};
+use rustls::RootCertStore;
 use tonic::transport::{Certificate, Identity, ServerTlsConfig};
 
 use crate::Policy;
@@ -70,4 +74,105 @@ pub fn check_transport(policy: &Policy, tls: bool, allow_plaintext: bool) -> Res
         );
     }
     Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// mTLS for the prover worker protocol (synchronous rustls over raw TCP)
+// ---------------------------------------------------------------------------
+
+/// Most certificates read from one PEM file (a chain or a CA bundle).
+pub const PEM_CERTS_MAX: usize = 16;
+/// Most `--tls-client-name` entries a worker accepts.
+pub const CLIENT_NAMES_MAX: usize = 16;
+
+fn pem_certs(path: &Path) -> Result<Vec<CertificateDer<'static>>, String> {
+    let pem = read_pem(path)?;
+    let mut certs = Vec::new();
+    for cert in CertificateDer::pem_slice_iter(&pem) {
+        if certs.len() == PEM_CERTS_MAX {
+            return Err(format!(
+                "{}: more than {PEM_CERTS_MAX} certificates",
+                path.display()
+            ));
+        }
+        certs.push(cert.map_err(|e| format!("{}: {e}", path.display()))?);
+    }
+    if certs.is_empty() {
+        return Err(format!("{}: no certificate", path.display()));
+    }
+    Ok(certs)
+}
+
+fn pem_key(path: &Path) -> Result<PrivateKeyDer<'static>, String> {
+    PrivateKeyDer::from_pem_slice(&read_pem(path)?).map_err(|e| format!("{}: {e}", path.display()))
+}
+
+fn pem_roots(path: &Path) -> Result<Arc<RootCertStore>, String> {
+    let mut roots = RootCertStore::empty();
+    for cert in pem_certs(path)? {
+        roots
+            .add(cert)
+            .map_err(|e| format!("{}: {e}", path.display()))?;
+    }
+    assert!(!roots.is_empty());
+    Ok(Arc::new(roots))
+}
+
+/// The service's side of the prover protocol: trust workers whose certificates chain to
+/// `ca` (checked against each worker address's host name), and present `cert` and `key`.
+pub fn prover_client_config(
+    ca: &Path,
+    cert: &Path,
+    key: &Path,
+) -> Result<Arc<rustls::ClientConfig>, String> {
+    install_crypto_provider();
+    let config = rustls::ClientConfig::builder()
+        .with_root_certificates(pem_roots(ca)?)
+        .with_client_auth_cert(pem_certs(cert)?, pem_key(key)?)
+        .map_err(|e| format!("client certificate: {e}"))?;
+    Ok(Arc::new(config))
+}
+
+/// A worker's side of the prover protocol: present `cert` and `key`, and require a client
+/// certificate that chains to `client_ca`. With `client_names`, the certificate must also
+/// carry one of them as a DNS name (see [`check_client_name`]).
+pub fn prover_server_config(
+    cert: &Path,
+    key: &Path,
+    client_ca: &Path,
+) -> Result<Arc<rustls::ServerConfig>, String> {
+    install_crypto_provider();
+    let verifier = rustls::server::WebPkiClientVerifier::builder(pem_roots(client_ca)?)
+        .build()
+        .map_err(|e| format!("client CA: {e}"))?;
+    let config = rustls::ServerConfig::builder()
+        .with_client_cert_verifier(verifier)
+        .with_single_cert(pem_certs(cert)?, pem_key(key)?)
+        .map_err(|e| format!("server certificate: {e}"))?;
+    Ok(Arc::new(config))
+}
+
+/// After a handshake under [`prover_server_config`]: accept the client only if `names` is
+/// empty or its end-entity certificate is valid for one of them (a DNS subject alt name).
+pub fn check_client_name(
+    connection: &rustls::ServerConnection,
+    names: &[String],
+) -> Result<(), String> {
+    assert!(names.len() <= CLIENT_NAMES_MAX);
+    if names.is_empty() {
+        return Ok(());
+    }
+    let chain = connection
+        .peer_certificates()
+        .ok_or("no client certificate")?;
+    let leaf = chain.first().ok_or("empty client certificate chain")?;
+    let leaf =
+        webpki::EndEntityCert::try_from(leaf).map_err(|e| format!("client certificate: {e}"))?;
+    for name in names {
+        let name = ServerName::try_from(name.as_str()).map_err(|e| format!("{name}: {e}"))?;
+        if leaf.verify_is_valid_for_subject_name(&name).is_ok() {
+            return Ok(());
+        }
+    }
+    Err(format!("client certificate names none of {names:?}"))
 }

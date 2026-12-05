@@ -140,3 +140,24 @@ jobs:
           promtool test rules alerts_test.yml
       - name: The committed dashboard matches its generator
         run: python3 etc/observability/grafana/dashboard.py && git diff --exit-code etc/observability
+
+  deploy:
+    name: Kubernetes manifests (kubeconform)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install kubeconform
+        run: |
+          curl -sSfL https://github.com/yannh/kubeconform/releases/download/v0.6.7/kubeconform-linux-amd64.tar.gz \
+            | tar xz -C /usr/local/bin kubeconform
+      # Every overlay renders, and every resource matches the Kubernetes schema (strict:
+      # unknown fields such as a misspelled probe fail). up.sh writes witness.env from the
+      # generated key; a placeholder stands in for it here.
+      - name: Render and validate etc/deploy
+        run: |
+          echo 'WITNESS_COSIGN_VKEY=example.com/witness+00000000+placeholder' > etc/deploy/kind/witness.env
+          for overlay in base kind; do
+            kubectl kustomize --load-restrictor LoadRestrictionsNone "etc/deploy/$overlay" \
+              | kubeconform -strict -summary -kubernetes-version 1.33.0 -
+          done

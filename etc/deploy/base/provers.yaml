@@ -1,7 +1,16 @@
 # Stateless prover workers (arbor-prover). A StatefulSet behind a headless Service gives each
-# worker a stable name (arbor-prover-0.arbor-prover:7400, ...), which a RemoteProver list
+# worker a stable name (arbor-prover-0.arbor-prover.arbor.svc:7400, ...), which a RemoteProver list
 # needs: it resolves each address once at startup. One worker per machine is the useful
 # unit; scale with `kubectl scale statefulset/arbor-prover --replicas=N`.
+#
+# A witness holds entries and nonces, so workers serve mTLS and accept only the service's
+# client certificate (DNS name arbor-service, signed by the prover CA). network-policy.yaml
+# also lets only the service's pods reach port 7400.
+#
+# Secret the operator creates (see etc/deploy/README.md):
+#   arbor-prover-tls   tls.crt, tls.key (DNS name *.arbor-prover.<namespace>.svc: clients
+#                      refuse a wildcard over two labels), ca.crt (the CA that
+#                      signs the service's prover client certificate)
 apiVersion: v1
 kind: Service
 metadata:
@@ -34,6 +43,8 @@ spec:
         runAsNonRoot: true
         runAsUser: 999
         runAsGroup: 999
+        # Secret files are readable by this group only.
+        fsGroup: 999
         seccompProfile:
           type: RuntimeDefault
       # Copy the image's baked Dory setups into the writable cache (the root filesystem is
@@ -59,6 +70,10 @@ spec:
           args:
             - --listen=0.0.0.0:7400
             - --precompiled-elf=/opt/arbor/guest-elf
+            - --tls-cert=/etc/arbor/tls/tls.crt
+            - --tls-key=/etc/arbor/tls/tls.key
+            - --tls-client-ca=/etc/arbor/tls/ca.crt
+            - --tls-client-name=arbor-service
           ports:
             - name: prove
               containerPort: 7400
@@ -67,10 +82,11 @@ spec:
               port: prove
             periodSeconds: 10
             failureThreshold: 60
-          # /health answers on its own thread, also while a proof runs.
+          # /health needs a client certificate under mTLS, which the kubelet does not have;
+          # a TCP accept shows the worker is serving (connections run on their own threads,
+          # also while a proof runs).
           livenessProbe:
-            httpGet:
-              path: /health
+            tcpSocket:
               port: prove
             periodSeconds: 20
             failureThreshold: 3
@@ -90,7 +106,14 @@ spec:
               mountPath: /tmp
             - name: cache
               mountPath: /home/arbor/.cache/dory
+            - name: tls
+              mountPath: /etc/arbor/tls
+              readOnly: true
       volumes:
+        - name: tls
+          secret:
+            secretName: arbor-prover-tls
+            defaultMode: 0400
         - name: tmp
           emptyDir: {}
         - name: cache

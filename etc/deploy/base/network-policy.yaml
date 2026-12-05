@@ -1,0 +1,20 @@
+# Only the service's pods may reach the prover workers: a witness holds entries and nonces.
+# mTLS already refuses other clients; this keeps them from connecting at all. Needs a CNI
+# that enforces NetworkPolicy (Calico, Cilium; kind's default kindnet does not).
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: arbor-prover-ingress
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: arbor-prover
+  policyTypes: [Ingress]
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: arbor-service
+      ports:
+        - port: 7400
+          protocol: TCP
