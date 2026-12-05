@@ -414,6 +414,323 @@
     },
     {
       "id": 11,
+      "title": "Prover workers configured",
+      "type": "stat",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "gridPos": {
+        "x": 0,
+        "y": 28,
+        "w": 6,
+        "h": 4
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "green",
+                "value": null
+              },
+              {
+                "color": "red",
+                "value": 1
+              }
+            ]
+          }
+        },
+        "overrides": []
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "expr": "sum(arbor_prover_remote_workers) or vector(0)",
+          "legendFormat": "workers"
+        }
+      ]
+    },
+    {
+      "id": 12,
+      "title": "Prover workers failing (15m)",
+      "type": "stat",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "gridPos": {
+        "x": 6,
+        "y": 28,
+        "w": 6,
+        "h": 4
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "green",
+                "value": null
+              },
+              {
+                "color": "red",
+                "value": 1
+              }
+            ]
+          }
+        },
+        "overrides": []
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "expr": "sum(count by (instance) ((sum by (instance, worker) (increase(arbor_prover_remote_leases_total{outcome=~\"refused|timeout|failed|invalid\"}[15m])) > 0) unless on (instance, worker) (sum by (instance, worker) (increase(arbor_prover_remote_leases_total{outcome=\"proved\"}[15m])) > 0))) or vector(0)",
+          "legendFormat": "failing"
+        }
+      ]
+    },
+    {
+      "id": 13,
+      "title": "Prover workers ready",
+      "type": "stat",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "gridPos": {
+        "x": 12,
+        "y": 28,
+        "w": 6,
+        "h": 4
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "red",
+                "value": null
+              },
+              {
+                "color": "green",
+                "value": 1
+              }
+            ]
+          }
+        },
+        "overrides": []
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "expr": "sum(arbor_prover_worker_ready) or vector(0)",
+          "legendFormat": "ready"
+        }
+      ]
+    },
+    {
+      "id": 14,
+      "title": "Prover workers proving",
+      "type": "stat",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "gridPos": {
+        "x": 18,
+        "y": 28,
+        "w": 6,
+        "h": 4
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "green",
+                "value": null
+              },
+              {
+                "color": "red",
+                "value": 1
+              }
+            ]
+          }
+        },
+        "overrides": []
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "expr": "sum(arbor_prover_worker_busy) or vector(0)",
+          "legendFormat": "busy"
+        }
+      ]
+    },
+    {
+      "id": 15,
+      "title": "Prover leases by worker and outcome",
+      "type": "timeseries",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "gridPos": {
+        "x": 0,
+        "y": 32,
+        "w": 12,
+        "h": 8
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "ops"
+        },
+        "overrides": []
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "expr": "sum by (worker, outcome) (rate(arbor_prover_remote_leases_total[5m])) > 0",
+          "legendFormat": "{{worker}} {{outcome}}"
+        }
+      ]
+    },
+    {
+      "id": 16,
+      "title": "Prover worker idle fraction",
+      "type": "timeseries",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "gridPos": {
+        "x": 12,
+        "y": 32,
+        "w": 12,
+        "h": 8
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "percentunit"
+        },
+        "overrides": []
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "expr": "1 - sum by (worker) (rate(arbor_prover_remote_leased_seconds_total[5m]))",
+          "legendFormat": "{{worker}}"
+        }
+      ]
+    },
+    {
+      "id": 17,
+      "title": "Remote proof time by worker",
+      "type": "timeseries",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "gridPos": {
+        "x": 0,
+        "y": 40,
+        "w": 12,
+        "h": 8
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "s"
+        },
+        "overrides": []
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "expr": "histogram_quantile(0.5, sum by (worker, le) (rate(arbor_prover_remote_proof_seconds_bucket[15m])))",
+          "legendFormat": "p50 {{worker}}"
+        },
+        {
+          "refId": "B",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "expr": "histogram_quantile(0.95, sum by (worker, le) (rate(arbor_prover_remote_proof_seconds_bucket[15m])))",
+          "legendFormat": "p95 {{worker}}"
+        }
+      ]
+    },
+    {
+      "id": 18,
+      "title": "Worker requests by outcome",
+      "type": "timeseries",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "gridPos": {
+        "x": 12,
+        "y": 40,
+        "w": 12,
+        "h": 8
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "ops"
+        },
+        "overrides": []
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "expr": "sum by (instance, outcome) (rate(arbor_prover_worker_requests_total[5m])) > 0",
+          "legendFormat": "{{instance}} {{outcome}}"
+        }
+      ]
+    },
+    {
+      "id": 19,
       "title": "Signed manifest: entries pending",
       "type": "timeseries",
       "datasource": {
@@ -422,7 +739,7 @@
       },
       "gridPos": {
         "x": 0,
-        "y": 28,
+        "y": 48,
         "w": 12,
         "h": 8
       },
@@ -445,7 +762,7 @@
       ]
     },
     {
-      "id": 12,
+      "id": 20,
       "title": "Signed manifest: oldest pending age",
       "type": "timeseries",
       "datasource": {
@@ -454,7 +771,7 @@
       },
       "gridPos": {
         "x": 12,
-        "y": 28,
+        "y": 48,
         "w": 12,
         "h": 8
       },
@@ -477,7 +794,7 @@
       ]
     },
     {
-      "id": 13,
+      "id": 21,
       "title": "Log call p95 by operation",
       "type": "timeseries",
       "datasource": {
@@ -486,7 +803,7 @@
       },
       "gridPos": {
         "x": 0,
-        "y": 36,
+        "y": 56,
         "w": 12,
         "h": 8
       },
@@ -509,7 +826,7 @@
       ]
     },
     {
-      "id": 14,
+      "id": 22,
       "title": "Store operation p95",
       "type": "timeseries",
       "datasource": {
@@ -518,7 +835,7 @@
       },
       "gridPos": {
         "x": 12,
-        "y": 36,
+        "y": 56,
         "w": 12,
         "h": 8
       },
@@ -541,7 +858,7 @@
       ]
     },
     {
-      "id": 15,
+      "id": 23,
       "title": "RPC p95 by method",
       "type": "timeseries",
       "datasource": {
@@ -550,7 +867,7 @@
       },
       "gridPos": {
         "x": 0,
-        "y": 44,
+        "y": 64,
         "w": 12,
         "h": 8
       },
@@ -573,7 +890,7 @@
       ]
     },
     {
-      "id": 16,
+      "id": 24,
       "title": "Errors",
       "type": "timeseries",
       "datasource": {
@@ -582,7 +899,7 @@
       },
       "gridPos": {
         "x": 12,
-        "y": 44,
+        "y": 64,
         "w": 12,
         "h": 8
       },
@@ -632,7 +949,7 @@
       ]
     },
     {
-      "id": 17,
+      "id": 25,
       "title": "Auth denials by reason",
       "type": "timeseries",
       "datasource": {
@@ -641,7 +958,7 @@
       },
       "gridPos": {
         "x": 0,
-        "y": 52,
+        "y": 72,
         "w": 24,
         "h": 8
       },
@@ -664,7 +981,7 @@
       ]
     },
     {
-      "id": 18,
+      "id": 26,
       "title": "Witness follow steps",
       "type": "timeseries",
       "datasource": {
@@ -673,7 +990,7 @@
       },
       "gridPos": {
         "x": 0,
-        "y": 60,
+        "y": 80,
         "w": 12,
         "h": 8
       },
@@ -696,7 +1013,7 @@
       ]
     },
     {
-      "id": 19,
+      "id": 27,
       "title": "Witness requests",
       "type": "timeseries",
       "datasource": {
@@ -705,7 +1022,7 @@
       },
       "gridPos": {
         "x": 12,
-        "y": 60,
+        "y": 80,
         "w": 12,
         "h": 8
       },

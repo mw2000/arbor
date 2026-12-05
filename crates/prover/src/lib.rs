@@ -23,6 +23,7 @@
 //! The wire format is HTTP/1.1 with `Connection: close` and postcard bodies, implemented in
 //! [`wire`] with no HTTP dependency so that every length is bounded before allocation.
 
+pub mod metrics;
 pub mod remote;
 pub mod wire;
 pub mod worker;

@@ -8,6 +8,10 @@
 //!   witness (deterministic, so retrying elsewhere is pointless); 400 for a malformed request;
 //!   500 when the prover failed.
 //! - `GET /health`: 200 `ok`.
+//!
+//! The monitoring port ([`crate::worker::serve_monitoring`]), plaintext and without witnesses:
+//! `GET /healthz` 200 while the process runs; `GET /readyz` 200 once the proving key is loaded
+//! and checked, 503 before; `GET /metrics` the Prometheus text format.
 
 use std::io::{Read, Write};
 
@@ -19,6 +23,7 @@ pub const STATUS_NOT_FOUND: u16 = 404;
 pub const STATUS_BUSY: u16 = 409;
 pub const STATUS_REJECTED: u16 = 422;
 pub const STATUS_FAILED: u16 = 500;
+pub const STATUS_UNAVAILABLE: u16 = 503;
 
 /// A parsed request or response: the first line and the body.
 #[derive(Debug)]
@@ -88,9 +93,20 @@ pub fn write_request(
 
 /// Writes a response with a body.
 pub fn write_response(stream: &mut impl Write, status: u16, body: &[u8]) -> std::io::Result<()> {
+    write_response_typed(stream, status, None, body)
+}
+
+/// Writes a response with a body and, if given, its `Content-Type`.
+pub fn write_response_typed(
+    stream: &mut impl Write,
+    status: u16,
+    content_type: Option<&str>,
+    body: &[u8],
+) -> std::io::Result<()> {
     assert!(body.len() <= BODY_BYTES_MAX);
+    let content_type = content_type.map_or(String::new(), |t| format!("Content-Type: {t}\r\n"));
     let head = format!(
-        "HTTP/1.1 {status} {}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        "HTTP/1.1 {status} {}\r\n{content_type}Content-Length: {}\r\nConnection: close\r\n\r\n",
         reason(status),
         body.len()
     );
@@ -118,6 +134,7 @@ fn reason(status: u16) -> &'static str {
         STATUS_NOT_FOUND => "Not Found",
         STATUS_BUSY => "Conflict",
         STATUS_REJECTED => "Unprocessable Entity",
+        STATUS_UNAVAILABLE => "Service Unavailable",
         _ => "Internal Server Error",
     }
 }

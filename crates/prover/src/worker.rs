@@ -18,6 +18,7 @@ use std::time::Duration;
 use arbor_core::{AppendProof, AppendWitness};
 use tracing::{info, warn};
 
+use crate::metrics;
 use crate::wire::{self, Message};
 
 /// Proves one witness. `Err` is a prover failure (500), not a rejected witness.
@@ -25,6 +26,8 @@ pub type ProveFn = dyn Fn(&AppendWitness) -> Result<AppendProof, String> + Send 
 
 /// Longest wait for a request to arrive once a connection is open.
 pub const REQUEST_READ_TIMEOUT_MS: u64 = 30_000;
+/// Longest wait for a monitoring request (a probe or a scrape) once a connection is open.
+pub const MONITORING_READ_TIMEOUT_MS: u64 = 5_000;
 
 /// The worker's TLS: its server config (from `arbor_auth::tls::prover_server_config`, which
 /// requires a client certificate) and the DNS names a client certificate may carry. Empty
@@ -99,6 +102,7 @@ fn exchange(
     let request = match wire::read_message(stream) {
         Ok(request) => request,
         Err(error) => {
+            count(wire::STATUS_MALFORMED);
             reply(stream, wire::STATUS_MALFORMED, error.as_bytes())?;
             return Err(error);
         }
@@ -117,11 +121,15 @@ pub fn route(request: &Message, prove: &ProveFn, busy: &AtomicBool) -> (u16, Vec
         ["GET", "/health"] => (wire::STATUS_OK, b"ok".to_vec()),
         ["POST", "/prove"] => {
             if busy.swap(true, Ordering::AcqRel) {
+                count(wire::STATUS_BUSY);
                 return (wire::STATUS_BUSY, b"already proving".to_vec());
             }
+            metrics::WORKER_BUSY.set(1);
             let response = prove_request(&request.body, prove);
+            metrics::WORKER_BUSY.set(0);
             let was_busy = busy.swap(false, Ordering::AcqRel);
             assert!(was_busy);
+            count(response.0);
             response
         }
         _ => (wire::STATUS_NOT_FOUND, Vec::new()),
@@ -145,12 +153,76 @@ fn prove_request(body: &[u8], prove: &ProveFn) -> (u16, Vec<u8>) {
     let started = std::time::Instant::now();
     match prove(&witness) {
         Ok(proof) => {
-            info!(seconds = started.elapsed().as_secs_f64(), "proved");
+            let seconds = started.elapsed().as_secs_f64();
+            metrics::WORKER_PROOF_SECONDS.observe(seconds);
+            info!(seconds, "proved");
             match postcard::to_allocvec(&proof) {
                 Ok(bytes) => (wire::STATUS_OK, bytes),
                 Err(error) => (wire::STATUS_FAILED, format!("encode: {error}").into_bytes()),
             }
         }
         Err(error) => (wire::STATUS_FAILED, error.into_bytes()),
+    }
+}
+
+/// Counts one `POST /prove` answer by its status.
+fn count(status: u16) {
+    let outcome = match status {
+        wire::STATUS_OK => "proved",
+        wire::STATUS_BUSY => "busy",
+        wire::STATUS_REJECTED => "rejected",
+        wire::STATUS_MALFORMED => "malformed",
+        _ => "failed",
+    };
+    metrics::WORKER_REQUESTS.with_label_values(&[outcome]).inc();
+}
+
+/// Serves the monitoring port forever, one connection at a time: `/healthz`, `/readyz`
+/// (200 once `ready` is set), and `/metrics`. Plaintext: it carries no witness or entry data,
+/// so the kubelet and Prometheus can reach it without the prove port's client certificate.
+pub fn serve_monitoring(listener: TcpListener, ready: Arc<AtomicBool>) {
+    info!(address = ?listener.local_addr().ok(), "monitoring listening");
+    for stream in listener.incoming() {
+        let result = stream
+            .map_err(|e| format!("accept: {e}"))
+            .and_then(|stream| monitoring_exchange(stream, &ready));
+        if let Err(error) = result {
+            warn!(%error, "monitoring request failed");
+        }
+    }
+}
+
+fn monitoring_exchange(mut stream: TcpStream, ready: &AtomicBool) -> Result<(), String> {
+    stream
+        .set_read_timeout(Some(Duration::from_millis(MONITORING_READ_TIMEOUT_MS)))
+        .map_err(|e| e.to_string())?;
+    let request = wire::read_message(&mut stream)?;
+    let (status, content_type, body) = monitoring_route(&request, ready);
+    wire::write_response_typed(&mut stream, status, content_type, &body)
+        .map_err(|e| format!("write response: {e}"))
+}
+
+/// Decides the response for one monitoring request.
+pub fn monitoring_route(
+    request: &Message,
+    ready: &AtomicBool,
+) -> (u16, Option<&'static str>, Vec<u8>) {
+    const TEXT: Option<&str> = Some("text/plain; charset=utf-8");
+    match request.first_line.split(' ').take(2).collect::<Vec<_>>()[..] {
+        ["GET", "/healthz"] => (wire::STATUS_OK, TEXT, b"ok".to_vec()),
+        ["GET", "/readyz"] if ready.load(Ordering::Acquire) => {
+            (wire::STATUS_OK, TEXT, b"ready".to_vec())
+        }
+        ["GET", "/readyz"] => (
+            wire::STATUS_UNAVAILABLE,
+            TEXT,
+            b"loading the proving key".to_vec(),
+        ),
+        ["GET", "/metrics"] => (
+            wire::STATUS_OK,
+            Some("text/plain; version=0.0.4; charset=utf-8"),
+            arbor_metrics::encode().into_bytes(),
+        ),
+        _ => (wire::STATUS_NOT_FOUND, None, Vec::new()),
     }
 }

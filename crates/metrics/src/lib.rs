@@ -10,15 +10,17 @@
 //! - Names are `snake_case`, prefixed with the component (`witness_`, `sync_`, ...), and end in
 //!   the unit: `_total` for counters, `_seconds` or `_bytes` for histograms. The registry adds
 //!   the `arbor_` namespace.
-//! - Labels have small fixed value sets (an outcome, an operation), never IDs or sizes.
+//! - Labels have small fixed value sets (an outcome, an operation), never IDs or sizes. One
+//!   exception: `worker` on `prover_remote_*`, the operator's `--prover-worker` addresses,
+//!   which are configured and bounded by `arbor_prover::WORKERS_MAX`.
 //! - Every failure mode gets a counter.
 
 use std::sync::LazyLock;
 
 pub use prometheus;
 use prometheus::{
-    Encoder, Histogram, HistogramOpts, HistogramVec, IntCounter, IntCounterVec, IntGauge, Opts,
-    Registry, TextEncoder,
+    CounterVec, Encoder, Histogram, HistogramOpts, HistogramVec, IntCounter, IntCounterVec,
+    IntGauge, IntGaugeVec, Opts, Registry, TextEncoder,
 };
 
 /// Namespace prefixed to every metric name.
@@ -41,6 +43,15 @@ pub fn counter(name: &str, help: &str) -> IntCounter {
 
 pub fn counter_vec(name: &str, help: &str, labels: &[&str]) -> IntCounterVec {
     register(IntCounterVec::new(Opts::new(name, help), labels).expect("valid counter"))
+}
+
+/// A counter of a fractional quantity, such as `_seconds_total` of busy time.
+pub fn float_counter_vec(name: &str, help: &str, labels: &[&str]) -> CounterVec {
+    register(CounterVec::new(Opts::new(name, help), labels).expect("valid counter"))
+}
+
+pub fn gauge_vec(name: &str, help: &str, labels: &[&str]) -> IntGaugeVec {
+    register(IntGaugeVec::new(Opts::new(name, help), labels).expect("valid gauge"))
 }
 
 pub fn gauge(name: &str, help: &str) -> IntGauge {

@@ -43,6 +43,21 @@ next_row()
 panel("Proof jobs by outcome", [('sum by (outcome) (rate(arbor_proof_jobs_total[5m]))', "{{outcome}}")], unit="ops")
 panel("Client jobs settled by outcome", [('sum by (outcome) (rate(arbor_jobs_settled_total[5m]))', "{{outcome}}"), ('sum(arbor_jobs_open)', "open")], unit="ops")
 next_row()
+# Prover fleet (--prover-worker): service-side lease metrics by worker, and the workers' own.
+FAILING = 'count by (instance) ((sum by (instance, worker) (increase(arbor_prover_remote_leases_total{outcome=~"refused|timeout|failed|invalid"}[15m])) > 0) unless on (instance, worker) (sum by (instance, worker) (increase(arbor_prover_remote_leases_total{outcome="proved"}[15m])) > 0))'
+panel("Prover workers configured", ['sum(arbor_prover_remote_workers) or vector(0)'], "stat", w=6, h=4, legend="workers")
+panel("Prover workers failing (15m)", ['sum(' + FAILING + ') or vector(0)'], "stat", w=6, h=4, legend="failing")
+panel("Prover workers ready", ['sum(arbor_prover_worker_ready) or vector(0)'], "stat", w=6, h=4, legend="ready", bad_below=True)
+panel("Prover workers proving", ['sum(arbor_prover_worker_busy) or vector(0)'], "stat", w=6, h=4, legend="busy")
+next_row(4)
+panel("Prover leases by worker and outcome", [('sum by (worker, outcome) (rate(arbor_prover_remote_leases_total[5m])) > 0', "{{worker}} {{outcome}}")], unit="ops")
+panel("Prover worker idle fraction", [('1 - sum by (worker) (rate(arbor_prover_remote_leased_seconds_total[5m]))', "{{worker}}")], unit="percentunit")
+next_row()
+panel("Remote proof time by worker", [
+    ('histogram_quantile(0.5, sum by (worker, le) (rate(arbor_prover_remote_proof_seconds_bucket[15m])))', "p50 {{worker}}"),
+    ('histogram_quantile(0.95, sum by (worker, le) (rate(arbor_prover_remote_proof_seconds_bucket[15m])))', "p95 {{worker}}")], unit="s")
+panel("Worker requests by outcome", [('sum by (instance, outcome) (rate(arbor_prover_worker_requests_total[5m])) > 0', "{{instance}} {{outcome}}")], unit="ops")
+next_row()
 panel("Signed manifest: entries pending", ["arbor_policy_entries_pending"])
 panel("Signed manifest: oldest pending age", ["arbor_policy_pending_oldest_seconds"], unit="s")
 next_row()

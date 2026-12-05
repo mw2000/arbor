@@ -18,3 +18,11 @@ spec:
       ports:
         - port: 7400
           protocol: TCP
+    # Prometheus scrapes /metrics on the monitoring port, which carries no witness data.
+    - from:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: prometheus
+      ports:
+        - port: 9090
+          protocol: TCP

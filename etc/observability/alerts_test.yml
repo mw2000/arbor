@@ -52,3 +52,43 @@ tests:
           - exp_labels: {severity: warn, instance: a}
             exp_annotations:
               summary: "Signed manifest open 1h 8m 0s on a"
+
+  # Prover fleets of two workers: a has both failing; b has one failing and one proving;
+  # c has both failing now but w2 proved within the window.
+  - interval: 1m
+    input_series:
+      - series: 'arbor_prover_remote_workers{instance="a"}'
+        values: "2x20"
+      - series: 'arbor_prover_remote_workers{instance="b"}'
+        values: "2x20"
+      - series: 'arbor_prover_remote_workers{instance="c"}'
+        values: "2x20"
+      - series: 'arbor_prover_remote_leases_total{instance="a",worker="w1",outcome="refused"}'
+        values: "0+3x20"
+      - series: 'arbor_prover_remote_leases_total{instance="a",worker="w2",outcome="timeout"}'
+        values: "0+1x20"
+      - series: 'arbor_prover_remote_leases_total{instance="a",worker="w1",outcome="proved"}'
+        values: "0x20"
+      - series: 'arbor_prover_remote_leases_total{instance="b",worker="w1",outcome="refused"}'
+        values: "0+3x20"
+      - series: 'arbor_prover_remote_leases_total{instance="b",worker="w2",outcome="proved"}'
+        values: "0+1x20"
+      - series: 'arbor_prover_remote_leases_total{instance="b",worker="w2",outcome="busy"}'
+        values: "0+1x20"
+      - series: 'arbor_prover_remote_leases_total{instance="c",worker="w1",outcome="failed"}'
+        values: "0+1x20"
+      - series: 'arbor_prover_remote_leases_total{instance="c",worker="w2",outcome="failed"}'
+        values: "0+1x20"
+      - series: 'arbor_prover_remote_leases_total{instance="c",worker="w2",outcome="proved"}'
+        values: "0 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1"
+    alert_rule_test:
+      - eval_time: 3m
+        alertname: ArborProverWorkersAllFailing
+        exp_alerts: []
+      - eval_time: 10m
+        alertname: ArborProverWorkersAllFailing
+        exp_alerts:
+          - exp_labels: {severity: page, instance: a}
+            exp_annotations:
+              summary: "Every prover worker of a is failing"
+              description: "No worker returned a proof in 15m. Check worker /readyz, certificates, and the service's 'lease failed' logs."

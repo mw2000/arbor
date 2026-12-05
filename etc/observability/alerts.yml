@@ -87,6 +87,25 @@ groups:
         annotations:
           summary: "Signed manifest open {{ $value | humanizeDuration }} on {{ $labels.instance }}"
 
+      # Every configured prover worker failed its leases (refused, timed out, errored, or
+      # returned a bad proof) and none returned a proof: proving has stopped, and each job that
+      # runs out of leases fails for good. Busy answers are a working worker, not a failure.
+      # Every worker is counted from zero, so one that was never leased keeps this quiet.
+      - alert: ArborProverWorkersAllFailing
+        expr: |
+          count by (instance) (
+            (sum by (instance, worker) (increase(arbor_prover_remote_leases_total{outcome=~"refused|timeout|failed|invalid"}[15m])) > 0)
+            unless on (instance, worker)
+            (sum by (instance, worker) (increase(arbor_prover_remote_leases_total{outcome="proved"}[15m])) > 0)
+          )
+          >= on (instance) max by (instance) (arbor_prover_remote_workers)
+        for: 5m
+        labels:
+          severity: page
+        annotations:
+          summary: "Every prover worker of {{ $labels.instance }} is failing"
+          description: "No worker returned a proof in 15m. Check worker /readyz, certificates, and the service's 'lease failed' logs."
+
   - name: arbor-auth
     rules:
       # Bad or missing credentials at a sustained rate: a misconfigured client, or probing.

@@ -9,6 +9,11 @@
 //! certificate chains to `--tls-client-ca` (and names one `--tls-client-name`, if any are
 //! given) can send one. Plaintext needs `--allow-plaintext`.
 //!
+//! `--http-listen` serves `/healthz`, `/readyz`, and `/metrics` in plaintext (no witness data),
+//! from before the minutes of key loading: `/readyz` answers 503 until the key is loaded and
+//! checked and the prove port is listening, so Kubernetes can probe without a client
+//! certificate.
+//!
 //! It holds no state between requests. Run as many as you have machines; the node's
 //! `--prover-worker` list names them.
 
@@ -17,9 +22,10 @@ extern crate jolt_inlines_sha2;
 
 use std::net::TcpListener;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
-use arbor_prover::worker;
+use arbor_prover::{metrics, worker};
 use arbor_server::node::Prover;
 use arbor_server::JoltProver;
 use clap::Parser;
@@ -30,6 +36,9 @@ struct Args {
     /// Address to serve `POST /prove` and `GET /health` on.
     #[arg(long, default_value = "0.0.0.0:7400")]
     listen: String,
+    /// Address to serve `/healthz`, `/readyz`, and `/metrics` on, in plaintext.
+    #[arg(long, default_value = "0.0.0.0:9090")]
+    http_listen: String,
     /// Directory with `guest.elf` (and optionally `guest-advice.elf`). Without it the guest is
     /// compiled with the `jolt` CLI into `--guest-target-dir`.
     #[arg(long)]
@@ -127,6 +136,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             )
         }
     };
+    metrics::init_worker();
+    let ready = Arc::new(AtomicBool::new(false));
+    let monitoring = TcpListener::bind(&args.http_listen)?;
+    let monitoring_ready = Arc::clone(&ready);
+    std::thread::spawn(move || worker::serve_monitoring(monitoring, monitoring_ready));
     let prover = match &args.precompiled_elf {
         Some(dir) => {
             let advice = dir.join("guest-advice.elf");
@@ -141,6 +155,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         None => build(guest::compile_prove_append(&args.guest_target_dir))?,
     };
     let listener = TcpListener::bind(&args.listen)?;
+    ready.store(true, Ordering::Release);
+    metrics::WORKER_READY.set(1);
     info!(tls = tls.is_some(), "serving");
     worker::serve(
         listener,

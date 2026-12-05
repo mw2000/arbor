@@ -65,6 +65,11 @@ check, only a proof that verifies. Auditors verify every proof again. A stolen s
 client certificate lets its holder send witnesses to workers (using their CPU), but not
 read anyone else's.
 
+Each worker also serves `/healthz`, `/readyz`, and `/metrics` in plaintext on its monitoring
+port (`--http-listen`, 9090), so the kubelet and Prometheus need no client certificate. That
+port never receives a witness, and its metrics hold only counts and timings (no entry,
+nonce, or statement data); the NetworkPolicy admits only Prometheus to it.
+
 ### A witness's cosigning key
 
 The attacker can cosign any checkpoint as that witness, including one branch of a split

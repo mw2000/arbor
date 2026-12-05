@@ -647,6 +647,7 @@ dependencies = [
  "arbor-auth",
  "arbor-core",
  "arbor-guest",
+ "arbor-metrics",
  "arbor-policy",
  "arbor-server",
  "jolt-inlines-sha2",

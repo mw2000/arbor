@@ -1,11 +1,11 @@
 # Stateless prover workers (arbor-prover). A StatefulSet behind a headless Service gives each
 # worker a stable name (arbor-prover-0.arbor-prover.arbor.svc:7400, ...), which a RemoteProver list
-# needs: it resolves each address once at startup. One worker per machine is the useful
+# names (it resolves them on every lease). One worker per machine is the useful
 # unit; scale with `kubectl scale statefulset/arbor-prover --replicas=N`.
 #
 # A witness holds entries and nonces, so workers serve mTLS and accept only the service's
 # client certificate (DNS name arbor-service, signed by the prover CA). network-policy.yaml
-# also lets only the service's pods reach port 7400.
+# also lets only the service's pods reach port 7400, and Prometheus port 9090 (/metrics).
 #
 # Secret the operator creates (see etc/deploy/README.md):
 #   arbor-prover-tls   tls.crt, tls.key (DNS name *.arbor-prover.<namespace>.svc: clients
@@ -22,6 +22,8 @@ spec:
   ports:
     - name: prove
       port: 7400
+    - name: http
+      port: 9090
 ---
 apiVersion: apps/v1
 kind: StatefulSet
@@ -77,17 +79,28 @@ spec:
           ports:
             - name: prove
               containerPort: 7400
+            - name: http
+              containerPort: 9090
+          # The prove port needs a client certificate under mTLS, which the kubelet does not
+          # have, so probes use the plaintext monitoring port (--http-listen, no witness data).
+          # /readyz is 503 until the proving key is loaded and checked: the headless Service
+          # publishes a worker in DNS only once it is ready, and the service leases by name.
           startupProbe:
-            tcpSocket:
-              port: prove
+            httpGet:
+              path: /readyz
+              port: http
             periodSeconds: 10
             failureThreshold: 60
-          # /health needs a client certificate under mTLS, which the kubelet does not have;
-          # a TCP accept shows the worker is serving (connections run on their own threads,
-          # also while a proof runs).
+          readinessProbe:
+            httpGet:
+              path: /readyz
+              port: http
+            periodSeconds: 10
+          # Answered on its own thread, also while a proof runs.
           livenessProbe:
-            tcpSocket:
-              port: prove
+            httpGet:
+              path: /healthz
+              port: http
             periodSeconds: 20
             failureThreshold: 3
           resources:

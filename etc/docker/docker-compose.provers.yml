@@ -29,7 +29,19 @@ x-prover: &prover
   cpus: ${PROVER_CPUS:-2}
   expose:
     - "7400"
+    - "9090"
   restart: on-failure
+  # /readyz on the plaintext monitoring port: 200 once the proving key is loaded and checked.
+  healthcheck:
+    test:
+      - CMD
+      - bash
+      - -c
+      - exec 3<>/dev/tcp/localhost/9090 && printf 'GET /readyz HTTP/1.0\r\n\r\n' >&3 && head -1 <&3 | grep -q ' 200 '
+    interval: 5s
+    timeout: 5s
+    retries: 60
+    start_period: 30s
 
 services:
   prover-1: *prover

@@ -6,7 +6,7 @@ Sunlight, Rekor v2):
 | Component | Kind | Storage | Probes |
 |---|---|---|---|
 | `arbor-service`: syncs and verifies the log, submits with `/add`, proves appends; gRPC over TLS with auth | StatefulSet, 1 replica | 10 Gi PVC at `/data` (SQLite store) | startup and liveness on TCP :9090, readiness on `/healthz` |
-| `arbor-prover`: stateless prover workers | StatefulSet behind a headless Service, 2 replicas; mTLS, NetworkPolicy | none | TCP (`/health` needs a client certificate) |
+| `arbor-prover`: stateless prover workers | StatefulSet behind a headless Service, 2 replicas; mTLS, NetworkPolicy | none | HTTP `/readyz` and `/healthz` on the plaintext monitoring port 9090 (the prove port needs a client certificate) |
 | `arbor-witness`: tlog-witness following the log in pull mode | StatefulSet, 1 replica | 1 Gi PVC (witness state) | `/metrics` |
 | `arbor-explorer`: Arbor Explorer | StatefulSet, 1 replica | 1 Gi PVC (checkpoint history) | `/api/config` |
 | Prometheus, with `etc/observability/alerts.yml` | StatefulSet | 10 Gi PVC | `/-/ready` |

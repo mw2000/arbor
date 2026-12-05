@@ -7,6 +7,7 @@ description = "Distributed proving: stateless prover workers and a RemoteProver 
 [dependencies]
 arbor-auth = { path = "../auth" }
 arbor-core = { path = "../core" }
+arbor-metrics = { path = "../metrics" }
 arbor-server = { path = "../server" }
 guest = { package = "arbor-guest", path = "../guest" }
 postcard = { version = "1", default-features = false, features = ["alloc"] }
@@ -14,6 +15,7 @@ rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", 
 tracing = "0.1"
 
 [dev-dependencies]
+arbor-metrics = { path = "../metrics" }
 rcgen = "0.13"
 arbor-policy = { path = "../policy" }
 jolt-inlines-sha2 = { workspace = true, features = ["host"] }

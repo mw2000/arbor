@@ -248,3 +248,132 @@ fn concurrent_calls_each_prove_exactly_once() {
 fn pool_size_is_bounded() {
     assert!(RemoteProver::new(&[], config(), None, None).is_err());
 }
+
+/// The lease count of `worker` that ended in `outcome`.
+fn leases(worker: &str, outcome: &str) -> u64 {
+    arbor_prover::metrics::REMOTE_LEASES
+        .with_label_values(&[worker, outcome])
+        .get()
+}
+
+#[test]
+fn leases_are_counted_by_worker_and_outcome() {
+    // Catches: misclassifying failures (a dead worker counted as a timeout, a lying worker as
+    // a transport failure), counting a lease twice, or leaving a worker marked leased. Each
+    // worker gets its own prover so the counts are exact; the registry is shared by every
+    // test in this process, but each worker's address is unique.
+    use arbor_prover::metrics::{REMOTE_LEASED, REMOTE_LEASED_SECONDS, REMOTE_PROOF_SECONDS};
+    let w = witness(&[100]);
+    let one = |worker: &String| {
+        RemoteProver::new(std::slice::from_ref(worker), config(), None, None).unwrap()
+    };
+
+    let dead = dead();
+    let (good, _) = spawn(honest);
+    let (hung, _) = spawn(|w| {
+        std::thread::sleep(Duration::from_secs(2));
+        honest(w)
+    });
+    let (lying, _) = spawn(|w| {
+        let mut proof = honest(w)?;
+        proof.statement.policy.as_mut().unwrap().state_after[0] ^= 1;
+        Ok(proof)
+    });
+    let (erroring, _) = spawn(|_| Err("out of memory".to_string()));
+    // Every worker shows at zero before its first lease.
+    let _pool = RemoteProver::new(&[dead.clone(), good.clone()], config(), None, None).unwrap();
+    assert!(arbor_metrics::encode().contains(&format!(
+        "prover_remote_leases_total{{outcome=\"timeout\",worker=\"{dead}\"}} 0"
+    )));
+
+    assert!(one(&dead).prove(&w).is_err());
+    assert!(one(&good).prove(&w).is_ok());
+    assert!(one(&hung).prove(&w).is_err());
+    assert!(one(&lying).prove(&w).is_err());
+    assert!(one(&erroring).prove(&w).is_err());
+
+    let attempts = u64::from(config().attempts_max);
+    for (worker, outcome, count) in [
+        (&dead, "refused", attempts),
+        (&good, "proved", 1),
+        (&lying, "invalid", attempts),
+        (&erroring, "failed", attempts),
+    ] {
+        for other in arbor_prover::metrics::LEASE_OUTCOMES {
+            let expected = if other == outcome { count } else { 0 };
+            assert_eq!(leases(worker, other), expected, "{worker} {other}");
+        }
+        assert_eq!(REMOTE_LEASED.with_label_values(&[worker]).get(), 0);
+    }
+    // The hung worker times out its first lease, then answers 409 while it still proves it.
+    let (timeouts, busy) = (leases(&hung, "timeout"), leases(&hung, "busy"));
+    assert!(timeouts >= 1, "{timeouts}");
+    assert_eq!(timeouts + busy, attempts);
+    assert_eq!(leases(&hung, "failed") + leases(&hung, "refused"), 0);
+    // Proof time counts only the proved lease; leased time counts every lease.
+    assert_eq!(
+        REMOTE_PROOF_SECONDS
+            .with_label_values(&[&good])
+            .get_sample_count(),
+        1
+    );
+    assert_eq!(
+        REMOTE_PROOF_SECONDS
+            .with_label_values(&[&hung])
+            .get_sample_count(),
+        0
+    );
+    let hung_seconds = REMOTE_LEASED_SECONDS.with_label_values(&[&hung]).get();
+    let lease_seconds = config().lease_ms as f64 / 1000.0;
+    assert!(
+        hung_seconds >= lease_seconds * timeouts as f64,
+        "{hung_seconds}"
+    );
+}
+
+/// One GET to the monitoring port: status, head, body.
+fn get(address: &str, path: &str) -> (u16, String, String) {
+    use std::io::{Read, Write};
+    let mut stream = std::net::TcpStream::connect(address).unwrap();
+    write!(
+        stream,
+        "GET {path} HTTP/1.1\r\nHost: x\r\nContent-Length: 0\r\n\r\n"
+    )
+    .unwrap();
+    let mut response = String::new();
+    stream.read_to_string(&mut response).unwrap();
+    let (head, body) = response.split_once("\r\n\r\n").unwrap();
+    let status = head.split(' ').nth(1).unwrap().parse().unwrap();
+    (status, head.to_string(), body.to_string())
+}
+
+#[test]
+fn readyz_answers_503_until_the_key_is_loaded() {
+    // Catches: a readiness probe that passes while the worker still loads its key (Kubernetes
+    // would publish it in DNS and the service would lease it), and a /metrics without the
+    // Content-Type Prometheus 3 requires.
+    use std::sync::atomic::AtomicBool;
+    arbor_prover::metrics::init_worker();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap().to_string();
+    let ready = Arc::new(AtomicBool::new(false));
+    let serving = Arc::clone(&ready);
+    std::thread::spawn(move || worker::serve_monitoring(listener, serving));
+
+    assert_eq!(get(&address, "/healthz").0, 200);
+    assert_eq!(get(&address, "/readyz").0, 503);
+    ready.store(true, Ordering::Release);
+    assert_eq!(get(&address, "/readyz").0, 200);
+    let (status, head, body) = get(&address, "/metrics");
+    assert_eq!(status, 200);
+    assert!(
+        head.contains("Content-Type: text/plain; version=0.0.4"),
+        "{head}"
+    );
+    assert!(body.contains("arbor_prover_worker_ready"), "{body}");
+    assert!(
+        body.contains("arbor_prover_worker_requests_total{outcome=\"busy\"}"),
+        "{body}"
+    );
+    assert_eq!(get(&address, "/prove").0, 404);
+}

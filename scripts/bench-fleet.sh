@@ -56,7 +56,7 @@ trap cleanup EXIT
 start_worker() { # index
   local first=$(( ($1 - 1) * cores_per_worker ))
   (cd "$repo" && exec taskset -c "$first-$((first + cores_per_worker - 1))" "$bin/arbor-prover" \
-    --listen "[::1]:$((7400 + $1))" --tls-cert "$secrets/prover.crt" \
+    --listen "[::1]:$((7400 + $1))" --http-listen "[::1]:$((9100 + $1))" --tls-cert "$secrets/prover.crt" \
     --tls-key "$secrets/prover.key" --tls-client-ca "$secrets/ca.crt" \
     --tls-client-name arbor-service) >> "$run/worker-$1.log" 2>&1 &
   pids+=($!)
@@ -110,6 +110,9 @@ completed=$(metric 'arbor_proof_jobs_total{outcome="completed"}')
 failed=$(metric 'arbor_proof_jobs_total{outcome="failed"}')
 settled=$(curl -s 'http://[::1]:9090/metrics' | grep '^arbor_jobs_settled_total' | tr '\n' ' ')
 service_cpu=$(ps -o cputime= -p "$service_pid")
+# The fleet's metrics, from the service and each worker, for inspection.
+curl -s 'http://[::1]:9090/metrics' > service-metrics.txt
+for w in $(seq 1 "$workers"); do curl -s "http://[::1]:$((9100 + w))/metrics" > "worker-$w-metrics.txt"; done
 seconds=$(echo "$t1 - $t0" | bc)
 printf '{"workers":%s,"entries":%s,"leaves_per_job":%s,"seconds":%.1f,"entries_per_second":%.3f,"proof_jobs_completed":%s,"proof_jobs_failed":%s,"service_cpu":"%s","job":"%s","settled":"%s","run":"%s"}\n' \
   "$workers" "$entries" "$leaves" "$seconds" "$(echo "$entries / $seconds" | bc -l)" \

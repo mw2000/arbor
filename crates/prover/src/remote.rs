@@ -10,8 +10,7 @@ use arbor_core::{AppendProof, AppendWitness};
 use arbor_server::node::Prover;
 use tracing::{info, warn};
 
-use crate::wire;
-use crate::WORKERS_MAX;
+use crate::{metrics, wire, WORKERS_MAX};
 
 /// Checks a returned proof beyond its statement, typically `Verifier::verify_append`.
 pub type ProofCheck = dyn Fn(&AppendProof) -> Result<(), String> + Send + Sync;
@@ -104,6 +103,7 @@ impl RemoteProver {
                 leased: AtomicBool::new(false),
             });
         }
+        metrics::init_remote(workers);
         Ok(Self {
             workers: pool,
             next: AtomicUsize::new(0),
@@ -128,10 +128,18 @@ impl RemoteProver {
                     .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
                     .is_ok()
             })
+            .inspect(|&index| {
+                let worker = &self.workers[index].address;
+                metrics::REMOTE_LEASED.with_label_values(&[worker]).set(1);
+            })
     }
 
     fn release(&self, index: usize) {
-        let was_leased = self.workers[index].leased.swap(false, Ordering::AcqRel);
+        let worker = &self.workers[index];
+        metrics::REMOTE_LEASED
+            .with_label_values(&[&worker.address])
+            .set(0);
+        let was_leased = worker.leased.swap(false, Ordering::AcqRel);
         assert!(was_leased);
     }
 
@@ -140,24 +148,24 @@ impl RemoteProver {
         let worker = &self.workers[index];
         let deadline = Instant::now() + Duration::from_millis(self.config.lease_ms);
         let connect = Duration::from_millis(self.config.connect_timeout_ms);
-        let address = resolve(&worker.address).map_err(Attempt::Retry)?;
+        let address = resolve(&worker.address).map_err(|e| Attempt::Retry("refused", e))?;
         let stream = TcpStream::connect_timeout(&address, connect)
-            .map_err(|e| Attempt::Retry(format!("connect: {e}")))?;
+            .map_err(|e| Attempt::Retry("refused", format!("connect: {e}")))?;
         let lease = Some(Duration::from_millis(self.config.lease_ms));
         // Bound the handshake and the send by the lease; reads are bounded by the deadline.
         stream
             .set_write_timeout(lease)
             .and_then(|()| stream.set_read_timeout(lease))
-            .map_err(|e| Attempt::Retry(e.to_string()))?;
+            .map_err(|e| Attempt::Retry("failed", e.to_string()))?;
         let socket = stream
             .try_clone()
-            .map_err(|e| Attempt::Retry(e.to_string()))?;
+            .map_err(|e| Attempt::Retry("failed", e.to_string()))?;
         let response = match &self.tls {
             None => exchange(stream, socket, deadline, body),
             Some(tls) => {
                 let connection =
                     rustls::ClientConnection::new(Arc::clone(tls), worker.server_name.clone())
-                        .map_err(|e| Attempt::Retry(format!("TLS: {e}")))?;
+                        .map_err(|e| Attempt::Retry("failed", format!("TLS: {e}")))?;
                 exchange(
                     rustls::StreamOwned::new(connection, stream),
                     socket,
@@ -166,13 +174,17 @@ impl RemoteProver {
                 )
             }
         }?;
-        let status = wire::status_of(&response).map_err(Attempt::Retry)?;
+        let status = wire::status_of(&response).map_err(|e| Attempt::Retry("failed", e))?;
         let text = || String::from_utf8_lossy(&response.body).into_owned();
         match status {
             wire::STATUS_OK => postcard::from_bytes(&response.body)
-                .map_err(|e| Attempt::Retry(format!("proof does not decode: {e}"))),
+                .map_err(|e| Attempt::Retry("invalid", format!("proof does not decode: {e}"))),
             wire::STATUS_REJECTED => Err(Attempt::Rejected(text())),
-            other => Err(Attempt::Retry(format!("status {other}: {}", text()))),
+            wire::STATUS_BUSY => Err(Attempt::Retry("busy", format!("status 409: {}", text()))),
+            other => Err(Attempt::Retry(
+                "failed",
+                format!("status {other}: {}", text()),
+            )),
         }
     }
 }
@@ -180,8 +192,9 @@ impl RemoteProver {
 enum Attempt {
     /// The guest rejects the witness: deterministic, do not retry.
     Rejected(String),
-    /// This worker failed; another may succeed.
-    Retry(String),
+    /// This worker failed; another may succeed. The first field is the lease outcome
+    /// (one of [`crate::metrics::LEASE_OUTCOMES`]).
+    Retry(&'static str, String),
 }
 
 /// Sends one request over `stream` and reads the response before `deadline`. `socket` is
@@ -192,14 +205,32 @@ fn exchange(
     deadline: Instant,
     body: &[u8],
 ) -> Result<wire::Message, Attempt> {
+    // A send that times out is a TLS handshake or a worker that stopped reading.
     wire::write_request(&mut stream, "POST", "/prove", body)
-        .map_err(|e| Attempt::Retry(format!("send: {e}")))?;
+        .map_err(|e| Attempt::Retry(timed_out(deadline), format!("send: {e}")))?;
     wire::read_message(&mut Deadline {
         stream,
         socket,
         deadline,
     })
-    .map_err(|e| Attempt::Retry(format!("receive: {e}")))
+    .map_err(|e| Attempt::Retry(timed_out(deadline), format!("receive: {e}")))
+}
+
+/// `timeout` once the lease deadline passed, else `failed` (a dropped connection).
+fn timed_out(deadline: Instant) -> &'static str {
+    if Instant::now() >= deadline {
+        "timeout"
+    } else {
+        "failed"
+    }
+}
+
+/// Counts one lease of `worker` that ended in `outcome`.
+fn record(worker: &str, outcome: &'static str) {
+    debug_assert!(metrics::LEASE_OUTCOMES.contains(&outcome));
+    metrics::REMOTE_LEASES
+        .with_label_values(&[worker, outcome])
+        .inc();
 }
 
 /// The first address `host:port` resolves to now.
@@ -261,23 +292,33 @@ impl Prover for RemoteProver {
             let address = &self.workers[index].address;
             let started = Instant::now();
             let result = self.attempt(index, &body);
+            let seconds = started.elapsed().as_secs_f64();
             self.release(index);
-            let error = match result {
+            metrics::REMOTE_LEASED_SECONDS
+                .with_label_values(&[address])
+                .inc_by(seconds);
+            let (outcome, error) = match result {
                 Ok(proof) if proof.statement != expected => {
-                    "proof of a different statement".to_string()
+                    ("invalid", "proof of a different statement".to_string())
                 }
                 Ok(proof) => match self.check.as_ref().map_or(Ok(()), |check| check(&proof)) {
                     Ok(()) => {
-                        info!(%address, attempt, seconds = started.elapsed().as_secs_f64(), "remote proof");
+                        record(address, "proved");
+                        metrics::REMOTE_PROOF_SECONDS
+                            .with_label_values(&[address])
+                            .observe(seconds);
+                        info!(%address, attempt, seconds, "remote proof");
                         return Ok(proof);
                     }
-                    Err(error) => format!("proof check failed: {error}"),
+                    Err(error) => ("invalid", format!("proof check failed: {error}")),
                 },
                 Err(Attempt::Rejected(reason)) => {
-                    return Err(format!("worker {address} rejected the witness: {reason}"))
+                    record(address, "rejected");
+                    return Err(format!("worker {address} rejected the witness: {reason}"));
                 }
-                Err(Attempt::Retry(error)) => error,
+                Err(Attempt::Retry(outcome, error)) => (outcome, error),
             };
+            record(address, outcome);
             warn!(%address, attempt, %error, "lease failed; re-leasing");
             errors.push(format!("{address}: {error}"));
             // A refused connection fails in microseconds: without a pause, a restarting
