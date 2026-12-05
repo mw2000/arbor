@@ -1,0 +1,64 @@
+//! Policy proofs for Arbor: rules that every entry in a batch must satisfy.
+//!
+//! A plain Merkle log proves only that it grew. This crate adds the other half
+//! of an audit: the operator proves, inside the Jolt guest, that every entry it
+//! appended followed a declared policy, without revealing the entries.
+//!
+//! The pieces:
+//!
+//! - [`Entry`]: the signed envelope every policed leaf uses (timestamp, signer,
+//!   tagged fields, signature). The leaf bytes appended to the log are exactly
+//!   the envelope bytes, so the rules and the Merkle tree see the same data.
+//! - [`Policy`]: a small, fixed rule set (signer allowlist, schema, timestamps,
+//!   ledger balance) with one canonical byte encoding. Its [`PolicyId`] is a
+//!   hash of that encoding and goes in the public statement, so a verifier knows
+//!   exactly which rules were proven.
+//! - [`State`]: the private state that rules carry between batches (the last
+//!   timestamp and ledger balances). Proofs expose only salted commitments to
+//!   it, and verifiers chain them from batch to batch.
+//! - [`check_batch`]: evaluates a policy over a batch and returns the public
+//!   [`Statement`], or the first [`Violation`].
+//!
+//! The crate is `no_std` and allocation-light so it runs unchanged in the guest.
+//! Every input is bounded by the limits below; nothing loops on unbounded data.
+
+#![cfg_attr(not(feature = "std"), no_std)]
+
+extern crate alloc;
+
+mod batch;
+mod codec;
+mod entry;
+mod hash;
+mod policy;
+pub mod rules;
+mod state;
+
+pub use batch::{check_batch, check_batch_metered, Meter, NoMeter, Rejection, Statement, Window};
+pub use codec::DecodeError;
+pub use entry::{Entry, EntryBuilder, Field};
+pub use hash::{sha256, Hash};
+pub use policy::{
+    FieldKind, FieldRule, LedgerRule, Policy, PolicyId, SchemaRule, SignatureScheme, SignerRule,
+    TimeRule,
+};
+pub use rules::Violation;
+pub use state::{Salt, State, StateCommitment};
+
+/// Largest entry envelope, in bytes. Bounds guest memory per entry.
+pub const ENTRY_BYTES_MAX: u32 = 16 * 1024;
+/// Most tagged fields in one entry.
+pub const ENTRY_FIELDS_MAX: u32 = 32;
+/// Most entries in one batch. The guest trace length is the real limit; this
+/// keeps a malformed input from requesting unbounded work.
+pub const BATCH_ENTRIES_MAX: u32 = 4096;
+/// Most keys in a signer allowlist.
+pub const SIGNER_KEYS_MAX: u32 = 256;
+/// Most field rules in a schema.
+pub const SCHEMA_FIELDS_MAX: u32 = ENTRY_FIELDS_MAX;
+/// Most postings in one ledger transaction.
+pub const LEDGER_POSTINGS_MAX: u32 = 16;
+/// Most accounts allowed to hold a negative balance (issuers, external).
+pub const LEDGER_ISSUERS_MAX: u32 = 16;
+/// Most accounts with a non-zero balance in the committed state.
+pub const STATE_ACCOUNTS_MAX: u32 = 65_536;

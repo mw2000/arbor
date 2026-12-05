@@ -1,0 +1,48 @@
+//! The rules. Each module checks one rule against one entry.
+//!
+//! Rules are evaluated in a fixed order (signer, schema, time, ledger) by
+//! [`crate::check_batch`]. They are public so benchmarks can time each one.
+
+pub mod ledger;
+pub mod schema;
+pub mod signer;
+pub mod time;
+
+use crate::codec::DecodeError;
+
+/// Why an entry, or the batch, fails its policy.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Violation {
+    /// The entry envelope is malformed.
+    EntryMalformed(DecodeError),
+    /// The signer's key is not on the allowlist.
+    SignerNotAllowed,
+    /// An allowlisted key is not a valid public key.
+    SignerKeyInvalid,
+    /// The signature does not verify under the signer's key.
+    SignatureInvalid,
+    /// The envelope is larger than the schema allows.
+    EntryTooLarge,
+    /// A required field is absent.
+    FieldMissing { tag: u16 },
+    /// A field has no rule and the schema forbids unknown fields.
+    FieldUnknown { tag: u16 },
+    /// A field's length is outside its bounds.
+    FieldLength { tag: u16 },
+    /// A field's bytes do not match its kind.
+    FieldKind { tag: u16 },
+    /// A timestamp is outside the batch window.
+    TimestampOutsideWindow,
+    /// A timestamp went backwards (or repeated, under a strict rule).
+    TimestampNotMonotonic,
+    /// The ledger postings field is missing or malformed.
+    PostingsMalformed,
+    /// Debits and credits differ.
+    Unbalanced,
+    /// A non-issuer account would go negative.
+    Overdraft { account: u64 },
+    /// A balance would leave the `i64` range.
+    BalanceOverflow { account: u64 },
+    /// The state would exceed `STATE_ACCOUNTS_MAX` accounts.
+    AccountsTooMany,
+}

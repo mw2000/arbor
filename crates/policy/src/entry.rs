@@ -1,0 +1,268 @@
+//! The signed entry envelope that policed log leaves use.
+//!
+//! Layout, all integers little-endian:
+//!
+//! ```text
+//! magic        8 bytes   "arbor/e1"
+//! timestamp    u64       seconds (or any unit the policy's window uses)
+//! signer       32 bytes  public key of the signing scheme
+//! field_count  u8        at most ENTRY_FIELDS_MAX
+//! fields       field_count x { tag: u16, len: u16, value: [u8; len] }, tags strictly increasing
+//! signature    64 bytes  over every byte before it, magic included
+//! ```
+//!
+//! The magic doubles as the signature domain separator: a key's signatures for
+//! other protocols cannot be replayed as entries because the signed message
+//! always starts with it. Tags are strictly increasing so each entry has
+//! exactly one encoding and a field cannot appear twice.
+
+use alloc::vec::Vec;
+
+use crate::codec::{put_count_u8, put_u16, put_u64, strictly_increasing, DecodeError, Reader};
+use crate::{ENTRY_BYTES_MAX, ENTRY_FIELDS_MAX};
+
+/// First bytes of every entry envelope, and the signature domain separator.
+pub const ENTRY_MAGIC: [u8; 8] = *b"arbor/e1";
+/// Bytes of a signer public key (Ed25519).
+pub const SIGNER_BYTES: usize = 32;
+/// Bytes of a signature.
+pub const SIGNATURE_BYTES: usize = 64;
+
+/// One tagged field of an entry. The value borrows from the entry bytes.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Field<'a> {
+    pub tag: u16,
+    pub value: &'a [u8],
+}
+
+/// A parsed, borrowed view of an entry envelope.
+///
+/// Parsing checks structure only (bounds, ordering, exact length). Whether the
+/// signature is valid and the signer allowed is the signer rule's job.
+#[derive(Clone, Debug)]
+pub struct Entry<'a> {
+    bytes: &'a [u8],
+    pub timestamp: u64,
+    pub signer: [u8; SIGNER_BYTES],
+    pub signature: [u8; SIGNATURE_BYTES],
+    fields: [Field<'a>; ENTRY_FIELDS_MAX as usize],
+    field_count: u32,
+}
+
+impl<'a> Entry<'a> {
+    /// Parses an envelope, rejecting anything not in canonical form.
+    pub fn parse(bytes: &'a [u8]) -> Result<Self, DecodeError> {
+        if bytes.len() > ENTRY_BYTES_MAX as usize {
+            return Err(DecodeError::TooLarge);
+        }
+        let mut reader = Reader::new(bytes);
+        if reader.array::<8>()? != ENTRY_MAGIC {
+            return Err(DecodeError::BadHeader);
+        }
+        let timestamp = reader.u64()?;
+        let signer = reader.array::<SIGNER_BYTES>()?;
+        let field_count = reader.count_u8(ENTRY_FIELDS_MAX)?;
+
+        let mut fields = [Field::default(); ENTRY_FIELDS_MAX as usize];
+        for slot in fields.iter_mut().take(field_count as usize) {
+            let tag = reader.u16()?;
+            let len = reader.u16()?;
+            *slot = Field {
+                tag,
+                value: reader.take(usize::from(len))?,
+            };
+        }
+        let fields_parsed = &fields[..field_count as usize];
+        if !strictly_increasing(fields_parsed, |field| field.tag) {
+            return Err(DecodeError::NotCanonical);
+        }
+
+        let signature = reader.array::<SIGNATURE_BYTES>()?;
+        reader.finish()?;
+        Ok(Self {
+            bytes,
+            timestamp,
+            signer,
+            signature,
+            fields,
+            field_count,
+        })
+    }
+
+    /// The whole envelope: the exact leaf bytes appended to the log.
+    pub fn bytes(&self) -> &'a [u8] {
+        self.bytes
+    }
+
+    /// The bytes the signature covers: everything before the signature.
+    pub fn signed_message(&self) -> &'a [u8] {
+        assert!(self.bytes.len() >= SIGNATURE_BYTES);
+        &self.bytes[..self.bytes.len() - SIGNATURE_BYTES]
+    }
+
+    pub fn fields(&self) -> &[Field<'a>] {
+        &self.fields[..self.field_count as usize]
+    }
+
+    /// The field with `tag`, found by binary search over the sorted tags.
+    pub fn field(&self, tag: u16) -> Option<&'a [u8]> {
+        let fields = self.fields();
+        fields
+            .binary_search_by_key(&tag, |field| field.tag)
+            .ok()
+            .map(|index| fields[index].value)
+    }
+}
+
+/// Builds canonical entry envelopes. Used by operators and tests, not the guest.
+#[derive(Clone, Debug, Default)]
+pub struct EntryBuilder {
+    timestamp: u64,
+    fields: Vec<(u16, Vec<u8>)>,
+}
+
+impl EntryBuilder {
+    pub fn new(timestamp: u64) -> Self {
+        Self {
+            timestamp,
+            fields: Vec::new(),
+        }
+    }
+
+    /// Adds a field. Fields may be added in any order; a repeated tag replaces
+    /// the earlier value so the output stays canonical.
+    pub fn field(mut self, tag: u16, value: impl Into<Vec<u8>>) -> Self {
+        let value = value.into();
+        assert!(
+            value.len() <= usize::from(u16::MAX),
+            "field value exceeds u16 length"
+        );
+        match self.fields.binary_search_by_key(&tag, |(t, _)| *t) {
+            Ok(index) => self.fields[index].1 = value,
+            Err(index) => self.fields.insert(index, (tag, value)),
+        }
+        self
+    }
+
+    /// The bytes a signer must sign for `signer`: the envelope without its signature.
+    pub fn message(&self, signer: &[u8; SIGNER_BYTES]) -> Vec<u8> {
+        assert!(
+            self.fields.len() <= ENTRY_FIELDS_MAX as usize,
+            "too many fields"
+        );
+        let mut out = Vec::new();
+        out.extend_from_slice(&ENTRY_MAGIC);
+        put_u64(&mut out, self.timestamp);
+        out.extend_from_slice(signer);
+        put_count_u8(&mut out, self.fields.len());
+        for (tag, value) in &self.fields {
+            put_u16(&mut out, *tag);
+            put_u16(
+                &mut out,
+                u16::try_from(value.len()).expect("checked in field()"),
+            );
+            out.extend_from_slice(value);
+        }
+        out
+    }
+
+    /// Signs the envelope with `sign` and returns the leaf bytes.
+    pub fn build(
+        &self,
+        signer: &[u8; SIGNER_BYTES],
+        sign: impl FnOnce(&[u8]) -> [u8; SIGNATURE_BYTES],
+    ) -> Vec<u8> {
+        let mut out = self.message(signer);
+        let signature = sign(&out);
+        out.extend_from_slice(&signature);
+        out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample() -> Vec<u8> {
+        EntryBuilder::new(7)
+            .field(9, b"nine".to_vec())
+            .field(2, b"two".to_vec())
+            .build(&[0xAA; 32], |_| [0x55; 64])
+    }
+
+    #[test]
+    fn round_trips_and_sorts_fields() {
+        let bytes = sample();
+        let entry = Entry::parse(&bytes).unwrap();
+        assert_eq!(entry.timestamp, 7);
+        assert_eq!(entry.signer, [0xAA; 32]);
+        assert_eq!(entry.signature, [0x55; 64]);
+        assert_eq!(entry.fields().len(), 2);
+        assert_eq!(entry.fields()[0].tag, 2);
+        assert_eq!(entry.field(9), Some(&b"nine"[..]));
+        assert_eq!(entry.field(3), None);
+        assert_eq!(entry.signed_message().len(), bytes.len() - 64);
+    }
+
+    #[test]
+    fn rejects_every_truncation_and_any_trailing_byte() {
+        let bytes = sample();
+        for len in 0..bytes.len() {
+            assert!(
+                Entry::parse(&bytes[..len]).is_err(),
+                "prefix of {len} bytes parsed"
+            );
+        }
+        let mut longer = bytes.clone();
+        longer.push(0);
+        assert_eq!(
+            Entry::parse(&longer).unwrap_err(),
+            DecodeError::TrailingBytes
+        );
+    }
+
+    #[test]
+    fn rejects_duplicate_and_unsorted_tags() {
+        // Hand-encode two fields with tags (5, 5) and then (6, 5).
+        for tags in [[5u16, 5u16], [6, 5]] {
+            let mut bytes = Vec::new();
+            bytes.extend_from_slice(&ENTRY_MAGIC);
+            put_u64(&mut bytes, 1);
+            bytes.extend_from_slice(&[0; 32]);
+            bytes.push(2);
+            for tag in tags {
+                put_u16(&mut bytes, tag);
+                put_u16(&mut bytes, 1);
+                bytes.push(b'x');
+            }
+            bytes.extend_from_slice(&[0; 64]);
+            assert_eq!(Entry::parse(&bytes).unwrap_err(), DecodeError::NotCanonical);
+        }
+    }
+
+    #[test]
+    fn rejects_wrong_magic_and_too_many_fields() {
+        let mut bytes = sample();
+        bytes[0] ^= 1;
+        assert_eq!(Entry::parse(&bytes).unwrap_err(), DecodeError::BadHeader);
+
+        let mut bytes = sample();
+        bytes[8 + 8 + 32] = (ENTRY_FIELDS_MAX + 1) as u8;
+        assert_eq!(Entry::parse(&bytes).unwrap_err(), DecodeError::TooLarge);
+    }
+
+    #[test]
+    fn size_limit_is_inclusive() {
+        let fixed = 8 + 8 + 32 + 1 + 4 + 64;
+        let at_limit = EntryBuilder::new(0)
+            .field(1, alloc::vec![0u8; ENTRY_BYTES_MAX as usize - fixed])
+            .build(&[0; 32], |_| [0; 64]);
+        assert_eq!(at_limit.len(), ENTRY_BYTES_MAX as usize);
+        assert!(Entry::parse(&at_limit).is_ok());
+
+        let over = EntryBuilder::new(0)
+            .field(1, alloc::vec![0u8; ENTRY_BYTES_MAX as usize - fixed + 1])
+            .build(&[0; 32], |_| [0; 64]);
+        assert_eq!(Entry::parse(&over).unwrap_err(), DecodeError::TooLarge);
+    }
+}
