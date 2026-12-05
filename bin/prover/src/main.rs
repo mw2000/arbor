@@ -62,6 +62,14 @@ where
     );
     // Nodes compare this with their own key; a mismatch means a different guest build.
     info!(key_id = %verifier.key_id()?, "append proof verifier key");
+    // A key other than the pinned one means another guest build or Dory setup: its proofs
+    // would not verify for auditors, so refuse to start rather than feed the chain.
+    verifier.check_pinned().map_err(|error| {
+        format!(
+            "refusing to start: {error}. This binary's guest ELF or Dory setup differs from \
+             the pinned build; rebuild from this source tree with the pinned toolchain"
+        )
+    })?;
     Ok(JoltProver::new(Box::new(guest::build_prover_prove_append(
         program, prover_pp,
     ))))
