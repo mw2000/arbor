@@ -5,11 +5,12 @@
 //! The zero-knowledge step sits behind [`ProofCheck`] so tests can exercise
 //! every other check without the Jolt prover.
 
+use arbor_chain::{check_links, ChainErrorKind, ChainHead, ChainRules, PolicyRequirement};
 use arbor_core::{
     empty_tree_root, verify_consistency, verify_receipt, AppendProof, AppendStatement, Hash,
     LeafMode, APPEND_STATEMENT_VERSION,
 };
-use arbor_policy::{Policy, PolicyId, State};
+use arbor_policy::{Policy, PolicyId, State, Window};
 use arbor_proof_file::{hex, Anchor, FormatError, ProofFile, ReceiptFile};
 use arbor_tiles::{CheckpointError, CheckpointVerifier, Note};
 
@@ -262,37 +263,119 @@ impl CheckError {
     }
 }
 
-/// The cheap checks on one file: statement shape, policy, window. Run
-/// before the zero-knowledge proof, which is the slow one.
-pub fn check_statement(file: &ProofFile, expect: &Expect) -> Result<(), CheckError> {
-    check_statement_shape(&file.statement)?;
+/// The cheap checks on one file, run before the zero-knowledge proof (the
+/// slow one): whether the statement extends `head` under the auditor's
+/// rules, which `arbor_chain::check_links` decides, then the policy bytes
+/// the file carries. Returns the head after this batch.
+pub fn check_statement(
+    file: &ProofFile,
+    expect: &Expect,
+    head: &ChainHead,
+) -> Result<ChainHead, CheckError> {
     let statement = &file.statement;
-    if statement.leaf_mode == LeafMode::Plain && !expect.allow_plain_leaves {
-        return Err(CheckError::LeafModePlain);
+    let rules = chain_rules(statement, expect);
+    let head_new = check_links(head, &rules, std::slice::from_ref(statement)).map_err(|error| {
+        assert_eq!(error.index, 0);
+        chain_error(error.kind, head, &rules, statement)
+    })?;
+    assert_eq!(head_new.tree_size, statement.tree_size_new);
+    if statement.policy.is_some() {
+        check_policy_bytes(file)?;
     }
-    let Some(policy) = statement.policy else {
-        if expect.allow_no_policy && expect.policy_id.is_none() {
-            return Ok(());
-        }
-        return Err(CheckError::PolicyMissing);
+    Ok(head_new)
+}
+
+/// The rules one batch must meet. The auditor's `Expect` leaves some open:
+/// an unset policy accepts the batch's own (the audit then pins it for the
+/// rest of the chain), unset window bounds accept any window.
+fn chain_rules(statement: &AppendStatement, expect: &Expect) -> ChainRules {
+    let leaf_mode = if expect.allow_plain_leaves {
+        statement.leaf_mode
+    } else {
+        LeafMode::Committed
     };
-    check_policy_bytes(file)?;
-    if let Some(expected) = expect.policy_id {
-        if expected != policy.policy_id {
-            return Err(CheckError::PolicyUnexpected {
-                expected: hex(&expected),
-                found: hex(&policy.policy_id),
-            });
+    let unpoliced = statement.policy.is_none() && expect.allow_no_policy;
+    if unpoliced && expect.policy_id.is_none() {
+        return ChainRules {
+            leaf_mode,
+            policy: None,
+        };
+    }
+    let found = statement.policy.map(|p| p.policy_id);
+    let policy_id = expect.policy_id.or(found).unwrap_or([0; 32]);
+    let (not_before, not_after) = expect.window_bounds.unwrap_or((0, u64::MAX));
+    assert!(not_before <= not_after);
+    ChainRules {
+        leaf_mode,
+        policy: Some(PolicyRequirement {
+            policy_id: PolicyId(policy_id),
+            window: Window {
+                not_before,
+                not_after,
+            },
+        }),
+    }
+}
+
+/// The CLI's stable failure code and message for a broken link.
+fn chain_error(
+    kind: ChainErrorKind,
+    head: &ChainHead,
+    rules: &ChainRules,
+    statement: &AppendStatement,
+) -> CheckError {
+    let policy = statement.policy;
+    match kind {
+        ChainErrorKind::Length => unreachable!("one statement per call"),
+        ChainErrorKind::ProofInvalid => unreachable!("check_links verifies no proof"),
+        ChainErrorKind::UnsupportedVersion => CheckError::StatementVersion {
+            found: statement.version,
+        },
+        ChainErrorKind::LeafModeMismatch => {
+            assert_eq!(statement.leaf_mode, LeafMode::Plain);
+            CheckError::LeafModePlain
         }
+        ChainErrorKind::RootNotLinked => CheckError::RootOldUntrusted {
+            expected_size: head.tree_size,
+            expected_root: hex(&head.root),
+            found_size: statement.tree_size_old,
+            found_root: hex(&statement.root_old),
+        },
+        ChainErrorKind::Shrinks => CheckError::StatementShrinks {
+            old: statement.tree_size_old,
+            new: statement.tree_size_new,
+        },
+        ChainErrorKind::PolicyMissing => CheckError::PolicyMissing,
+        ChainErrorKind::PolicyMismatch => CheckError::PolicyUnexpected {
+            expected: hex(&rules.policy.expect("policy checked").policy_id.0),
+            found: hex(&policy.expect("policy checked").policy_id),
+        },
+        ChainErrorKind::StateNotLinked => CheckError::StateNotChained {
+            expected: hex(&head.policy_state.expect("state checked")),
+            found: hex(&policy.expect("policy checked").state_before),
+        },
+        ChainErrorKind::WindowOutside => {
+            let checked = policy.expect("policy checked");
+            let required = rules.policy.expect("policy checked").window;
+            let (not_before, not_after) = (checked.window_not_before, checked.window_not_after);
+            if not_before > not_after {
+                return CheckError::WindowInvalid {
+                    not_before,
+                    not_after,
+                };
+            }
+            CheckError::WindowOutsideBounds {
+                not_before,
+                not_after,
+                min: required.not_before,
+                max: required.not_after,
+            }
+        }
+        ChainErrorKind::EntryCount => CheckError::EntryCountMismatch {
+            entry_count: policy.expect("policy checked").entry_count,
+            appended: statement.leaves_appended_count(),
+        },
     }
-    let appended = statement.leaves_appended_count();
-    if u64::from(policy.entry_count) != appended {
-        return Err(CheckError::EntryCountMismatch {
-            entry_count: policy.entry_count,
-            appended,
-        });
-    }
-    check_window(policy.window_not_before, policy.window_not_after, expect)
 }
 
 /// The policy bytes the file carries are the ones its statement proves.
@@ -329,27 +412,6 @@ pub fn check_statement_shape(statement: &AppendStatement) -> Result<(), CheckErr
     Ok(())
 }
 
-fn check_window(not_before: u64, not_after: u64, expect: &Expect) -> Result<(), CheckError> {
-    if not_before > not_after {
-        return Err(CheckError::WindowInvalid {
-            not_before,
-            not_after,
-        });
-    }
-    if let Some((min, max)) = expect.window_bounds {
-        assert!(min <= max);
-        if not_before < min || not_after > max {
-            return Err(CheckError::WindowOutsideBounds {
-                not_before,
-                not_after,
-                min,
-                max,
-            });
-        }
-    }
-    Ok(())
-}
-
 /// The file names the verifier key it was proven for; a different key
 /// means a different guest program.
 pub fn check_key(file: &ProofFile, checker: &dyn ProofCheck) -> Result<(), CheckError> {
@@ -370,31 +432,6 @@ pub fn check_zk(file: &ProofFile, checker: &dyn ProofCheck) -> Result<(), CheckE
         Ok(false) => Err(CheckError::ProofInvalid),
         Err(reason) => Err(CheckError::ProofMalformed(reason)),
     }
-}
-
-/// The batch continues from the head (and policy state) the auditor trusts.
-pub fn check_link(
-    head: &TreeHead,
-    state: Option<&Hash>,
-    statement: &AppendStatement,
-) -> Result<(), CheckError> {
-    if statement.tree_size_old != head.size || statement.root_old != head.root {
-        return Err(CheckError::RootOldUntrusted {
-            expected_size: head.size,
-            expected_root: hex(&head.root),
-            found_size: statement.tree_size_old,
-            found_root: hex(&statement.root_old),
-        });
-    }
-    if let (Some(policy), Some(state)) = (statement.policy, state) {
-        if policy.state_before != *state {
-            return Err(CheckError::StateNotChained {
-                expected: hex(state),
-                found: hex(&policy.state_before),
-            });
-        }
-    }
-    Ok(())
 }
 
 /// A witness cosignature that verified on an anchor checkpoint.

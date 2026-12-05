@@ -8,14 +8,15 @@
 
 use std::path::{Path, PathBuf};
 
-use arbor_core::{AppendStatement, Hash};
+use arbor_chain::ChainHead;
+use arbor_core::AppendStatement;
 use arbor_proof_file::{hex, ProofFile, FILE_BYTES_MAX};
 use arbor_tiles::CheckpointVerifier;
 use serde::Serialize;
 
 use crate::check::{
-    check_anchor, check_key, check_link, check_statement, check_zk, AnchorReport, CheckError,
-    CosignerReport, Expect, ProofCheck, TreeHead, TrustedStart,
+    check_anchor, check_key, check_statement, check_zk, AnchorReport, CheckError, CosignerReport,
+    Expect, ProofCheck, TrustedStart,
 };
 use crate::witness::{AttestationReport, WitnessCheckpointReport};
 
@@ -166,7 +167,7 @@ pub fn read_bounded(path: &Path) -> Result<Vec<u8>, CheckError> {
 }
 
 /// Audit the chain. Stops at the first failure and reports what passed
-/// before it. Live-log checks happen afterwards, in [`finish_with_live`].
+/// before it. Live-log checks happen afterwards, in [`finish`].
 pub fn audit_chain(
     arguments: &[PathBuf],
     checker: &dyn ProofCheck,
@@ -208,11 +209,13 @@ pub fn audit_chain(
         }
     };
     let mut expect = config.expect.clone();
-    let mut head = config.start.head;
-    let mut state = config.start.state;
+    let mut head = ChainHead {
+        root: config.start.head.root,
+        tree_size: config.start.head.size,
+        policy_state: config.start.state,
+    };
     for path in &ordered {
-        let (batch, file) = match check_batch(path, checker, config, &expect, &head, state.as_ref())
-        {
+        let (batch, file, head_new) = match check_batch(path, checker, config, &expect, &head) {
             Ok(result) => result,
             Err(error) => {
                 fail(&mut report, Some(path), error);
@@ -222,12 +225,9 @@ pub fn audit_chain(
         if let Some(policy) = file.statement.policy {
             expect.policy_id.get_or_insert(policy.policy_id);
             report.policy_id = Some(hex(&policy.policy_id));
-            state = Some(policy.state_after);
         }
-        head = TreeHead {
-            size: file.statement.tree_size_new,
-            root: file.statement.root_new,
-        };
+        assert_eq!(head_new.root, file.statement.root_new);
+        head = head_new;
         report.entries_total += batch.entries;
         report.batches.push(batch);
     }
@@ -238,9 +238,9 @@ pub fn audit_chain(
         .and_then(|b| b.anchor.as_ref())
         .is_some_and(|a| a.signature_verified);
     report.head = Some(HeadReport {
-        size: head.size,
+        size: head.tree_size,
         root: hex(&head.root),
-        state: state.map(|s| hex(&s)),
+        state: head.policy_state.map(|s| hex(&s)),
         anchored_by: if anchored { vec!["anchor"] } else { vec![] },
     });
     report.verdict = "pass";
@@ -268,14 +268,20 @@ fn check_batch(
     checker: &dyn ProofCheck,
     config: &AuditConfig,
     expect: &Expect,
-    head: &TreeHead,
-    state: Option<&Hash>,
-) -> Result<(BatchReport, ProofFile), CheckError> {
+    head: &ChainHead,
+) -> Result<(BatchReport, ProofFile, ChainHead), CheckError> {
     let span = tracing::info_span!("audit_batch", file = %path.display());
     let _guard = span.enter();
     let file = read_proof_file(path)?;
-    check_statement(&file, expect)?;
-    check_link(head, state, &file.statement)?;
+    // A trusted start without a policy state (`arbor verify` mid-chain)
+    // takes the first batch's `state_before` on trust; the report says so.
+    let head = ChainHead {
+        policy_state: head
+            .policy_state
+            .or(file.statement.policy.map(|p| p.state_before)),
+        ..*head
+    };
+    let head_new = check_statement(&file, expect, &head)?;
     check_key(&file, checker)?;
     let anchor = match &file.anchor {
         Some(anchor) => Some(check_anchor(
@@ -304,7 +310,7 @@ fn check_batch(
         state_after: statement.policy.map(|p| hex(&p.state_after)),
         anchor,
     };
-    Ok((batch, file))
+    Ok((batch, file, head_new))
 }
 
 /// Evidence about the head gathered after the chain verified.

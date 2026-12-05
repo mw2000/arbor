@@ -9,6 +9,7 @@ name = "arbor"
 path = "src/main.rs"
 
 [dependencies]
+arbor-chain = { path = "../chain" }
 arbor-core = { path = "../core" }
 arbor-log = { path = "../log" }
 arbor-policy = { path = "../policy" }

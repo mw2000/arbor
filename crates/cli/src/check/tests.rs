@@ -208,6 +208,9 @@ fn every_tampered_field_is_caught_by_its_check() {
         ("verifier_key_mismatch", |f, _| {
             f[1].verifier_key_id = [9; 32]
         }),
+        ("leaf_mode_plain", |f, _| {
+            f[1].statement.leaf_mode = arbor_core::LeafMode::Plain
+        }),
         ("policy_missing", |f, _| f[1].statement.policy = None),
         ("policy_bytes_missing", |f, _| f[1].policy_bytes = None),
         ("policy_bytes_invalid", |f, _| {
