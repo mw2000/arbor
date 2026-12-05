@@ -557,7 +557,11 @@ mod policy {
         let proven =
             arbor_policy::State::decode(&checkpoint.policy.as_ref().unwrap().state).unwrap();
         assert_eq!(node.speculative_state().unwrap(), Some(proven));
-        assert_eq!(node.entries_pending().unwrap(), Some(0), "no open manifest");
+        assert_eq!(
+            node.open_manifest().unwrap().map(|m| m.entries_pending),
+            Some(0),
+            "no open manifest"
+        );
 
         // Observability: log calls, store operations, and lag are exported by name.
         let exported = arbor_metrics::encode();

@@ -144,6 +144,11 @@ struct Args {
     #[arg(long, default_value_t = node::PROOF_JOB_WITNESS_BYTES_DEFAULT)]
     proof_job_witness_bytes_max: u64,
 
+    /// Report /healthz degraded when a signed manifest stays open longer than this: its signer
+    /// likely died mid-batch, and the head will never be fully signed. Off by default.
+    #[arg(long, requires = "policy", value_parser = clap::value_parser!(u64).range(1..))]
+    manifest_open_max_seconds: Option<u64>,
+
     /// Milliseconds between engine worker ticks.
     #[arg(long, default_value_t = 250)]
     worker_poll_ms: u64,
@@ -228,7 +233,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         JoltProver::new(jolt_prover),
         config,
     ));
-    let health = Arc::new(Health::default());
+    let health = Arc::new(Health::new(
+        args.manifest_open_max_seconds.map(|seconds| seconds * 1000),
+    ));
     tokio::spawn(run_worker(
         Arc::clone(&node),
         Arc::clone(&health),

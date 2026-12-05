@@ -68,6 +68,13 @@ pub static POLICY_ENTRIES_PENDING: LazyLock<IntGauge> = LazyLock::new(|| {
     )
 });
 
+pub static POLICY_PENDING_OLDEST_SECONDS: LazyLock<IntGauge> = LazyLock::new(|| {
+    gauge(
+        "policy_pending_oldest_seconds",
+        "How long the oldest entry of the open signed manifest has been pending (0 when none)",
+    )
+});
+
 pub static LOG_SECONDS: LazyLock<HistogramVec> = LazyLock::new(|| {
     histogram_vec(
         "log_seconds",
@@ -150,6 +157,7 @@ pub fn init() {
     LazyLock::force(&RPC_SECONDS);
     LazyLock::force(&SYNC_LAG_LEAVES);
     LazyLock::force(&POLICY_ENTRIES_PENDING);
+    LazyLock::force(&POLICY_PENDING_OLDEST_SECONDS);
     LazyLock::force(&LOG_SECONDS);
     LazyLock::force(&arbor_store::STORE_SECONDS);
 }

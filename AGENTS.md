@@ -21,6 +21,7 @@ Order of priorities: safety, performance, developer experience.
 | `crates/server` | Engine (`node`: sync, proof jobs, settle), gRPC service, server metrics |
 | `crates/metrics` | The shared Prometheus registry and metric naming conventions |
 | `crates/sim` | Deterministic simulation testing (DST) of the engine |
+| `etc/observability` | Prometheus alert rules (with promtool tests), Grafana dashboard; compose profile `observability` |
 | `crates/witness` | C2SP tlog-witness: verify consistency, cosign (Ed25519 and ML-DSA-44), per-log state behind `WitnessStore` |
 | `bin/witness` | The `arbor-witness` HTTP server (push `add-checkpoint`, pull `--follow`, monitoring) |
 | `bin/service` | The `arbor-service-bin` binary |

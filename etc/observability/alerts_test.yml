@@ -1,0 +1,43 @@
+# promtool test rules alerts_test.yml
+rule_files:
+  - alerts.yml
+evaluation_interval: 1m
+tests:
+  - interval: 1m
+    input_series:
+      - series: 'arbor_incidents_total{instance="a",kind="foreign_leaf"}'
+        values: "0 0 1 1 1"
+      - series: 'arbor_sync_lag_leaves{instance="a"}'
+        values: "0+10x40"
+      - series: 'arbor_sync_lag_leaves{instance="b"}'
+        values: "50x40"
+      - series: 'arbor_policy_pending_oldest_seconds{instance="a"}'
+        values: "3000+60x20"
+    alert_rule_test:
+      - eval_time: 1m
+        alertname: ArborPolicedLogHalted
+        exp_alerts: []
+      - eval_time: 3m
+        alertname: ArborPolicedLogHalted
+        exp_alerts:
+          - exp_labels: {severity: page, instance: a, kind: foreign_leaf}
+            exp_annotations:
+              summary: "Policed log halted on a (foreign_leaf)"
+              description: "Nothing is committed past the last verified checkpoint. See /healthz for the incident."
+      # Growing lag fires; constant lag (b) does not.
+      - eval_time: 35m
+        alertname: ArborSyncLagGrowing
+        exp_alerts:
+          - exp_labels: {severity: warn, instance: a}
+            exp_annotations:
+              summary: "Sync lag growing on a (350 leaves behind)"
+      # Over 3600 s from minute 11 (3000 + 60 per minute), firing after 5 more minutes.
+      - eval_time: 14m
+        alertname: ArborManifestOpenTooLong
+        exp_alerts: []
+      - eval_time: 18m
+        alertname: ArborManifestOpenTooLong
+        exp_alerts:
+          - exp_labels: {severity: warn, instance: a}
+            exp_annotations:
+              summary: "Signed manifest open 1h 8m 0s on a"

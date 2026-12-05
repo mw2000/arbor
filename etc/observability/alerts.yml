@@ -1,0 +1,108 @@
+# Prometheus alert rules for Arbor. Thresholds are starting points; tune them per deployment.
+# Check: promtool check rules alerts.yml && promtool test rules alerts_test.yml
+groups:
+  - name: arbor-integrity
+    rules:
+      # A policed log halted: a foreign or out-of-order leaf, or a policy rejection at sync.
+      # Sticky until an operator investigates and restarts the service.
+      - alert: ArborPolicedLogHalted
+        expr: sum by (instance, kind) (arbor_incidents_total) > 0
+        labels:
+          severity: page
+        annotations:
+          summary: "Policed log halted on {{ $labels.instance }} ({{ $labels.kind }})"
+          description: "Nothing is committed past the last verified checkpoint. See /healthz for the incident."
+
+      # The log signed something that contradicts verified history (fork, forged root, bad proof).
+      - alert: ArborLogContradictedHistory
+        expr: sum by (instance) (increase(arbor_root_mismatches_total[10m])) > 0
+        labels:
+          severity: page
+        annotations:
+          summary: "Log contradicted verified history on {{ $labels.instance }}"
+          description: "Root mismatches detected; the checkpoint did not advance. Possible equivocation."
+
+  - name: arbor-progress
+    rules:
+      - alert: ArborDown
+        expr: up{job=~"arbor|arbor-witness"} == 0
+        for: 5m
+        labels:
+          severity: page
+        annotations:
+          summary: "{{ $labels.job }} target {{ $labels.instance }} is down"
+
+      # Lag that is nonzero and still growing: sync is not keeping up with the log.
+      - alert: ArborSyncLagGrowing
+        expr: arbor_sync_lag_leaves > 0 and deriv(arbor_sync_lag_leaves[15m]) > 0
+        for: 15m
+        labels:
+          severity: warn
+        annotations:
+          summary: "Sync lag growing on {{ $labels.instance }} ({{ $value }} leaves behind)"
+
+      - alert: ArborProofQueueGrowing
+        expr: arbor_proof_queue_depth > 0 and deriv(arbor_proof_queue_depth[30m]) > 0
+        for: 30m
+        labels:
+          severity: warn
+        annotations:
+          summary: "Proof queue growing on {{ $labels.instance }}; add provers or shrink jobs"
+
+      - alert: ArborProofLatencyHigh
+        expr: |
+          histogram_quantile(0.95,
+            sum by (instance, le) (rate(arbor_proof_seconds_bucket[30m]))) > 120
+        for: 30m
+        labels:
+          severity: warn
+        annotations:
+          summary: "Proof p95 latency {{ $value | humanizeDuration }} on {{ $labels.instance }}"
+
+      # A failed proof job is terminal; on a policed log it means a gap that needs an operator.
+      - alert: ArborProofJobsFailing
+        expr: sum by (instance) (increase(arbor_proof_jobs_total{outcome="failed"}[30m])) > 0
+        labels:
+          severity: page
+        annotations:
+          summary: "Proof jobs failing on {{ $labels.instance }}"
+
+      - alert: ArborClientJobsFailing
+        expr: |
+          sum by (instance) (rate(arbor_jobs_settled_total{outcome="failed"}[1h]))
+            / sum by (instance) (rate(arbor_jobs_settled_total[1h])) > 0.05
+        for: 15m
+        labels:
+          severity: warn
+        annotations:
+          summary: "More than 5% of client jobs failing on {{ $labels.instance }}"
+
+      # A signed manifest open this long means its signer likely died mid-batch: the head is not
+      # fully signed until it closes. Matches the service's --manifest-open-max-seconds idea.
+      - alert: ArborManifestOpenTooLong
+        expr: arbor_policy_pending_oldest_seconds > 3600
+        for: 5m
+        labels:
+          severity: warn
+        annotations:
+          summary: "Signed manifest open {{ $value | humanizeDuration }} on {{ $labels.instance }}"
+
+  - name: arbor-witness
+    rules:
+      - alert: ArborWitnessFollowFailing
+        expr: |
+          sum by (instance) (rate(arbor_witness_follow_total{outcome=~"log_error|witness_error"}[15m]))
+            / sum by (instance) (rate(arbor_witness_follow_total[15m])) > 0.5
+        for: 15m
+        labels:
+          severity: warn
+        annotations:
+          summary: "Witness {{ $labels.instance }} fails most follow steps"
+
+      # The witness could not persist state; cosigning stops to protect rollback safety.
+      - alert: ArborWitnessStoreErrors
+        expr: sum by (instance) (increase(arbor_witness_requests_total{outcome="store_error"}[10m])) > 0
+        labels:
+          severity: page
+        annotations:
+          summary: "Witness {{ $labels.instance }} store errors"

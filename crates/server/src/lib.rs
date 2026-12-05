@@ -22,7 +22,7 @@ use arbor_log::{LogBackend, LogError, LogWriter};
 use arbor_store::{Store, StoreError, SubmissionState};
 use arbor_verify::Verifier;
 use jolt_sdk::{PrivateInput, RV64IMACProof};
-use node::{Node, NodeError, ProveOutcome, Prover, SyncOutcome};
+use node::{Node, NodeError, OpenManifest, ProveOutcome, Prover, SyncOutcome};
 use tonic::{Request, Response, Status};
 use tracing::{error, info, info_span, warn, Instrument};
 use uuid::Uuid;
@@ -102,6 +102,13 @@ pub fn now_ms() -> u64 {
 /// What `/healthz` reports, updated by the worker.
 #[derive(Default)]
 pub struct Health {
+    /// Fail when a signed manifest stays open longer than this: its signer likely died mid-batch
+    /// and the head will never be fully signed. `None` never fails on it.
+    manifest_open_max_ms: Option<u64>,
+    /// The open manifest's first log index, and when this process first saw it pending. In
+    /// memory, so the age restarts from 0 when the service restarts.
+    manifest_open: std::sync::Mutex<Option<(u64, u64)>>,
+    manifest_age_ms: AtomicU64,
     last_sync_ok_ms: AtomicU64,
     log_misbehaved: AtomicBool,
     /// Why a policed log halted, if it did.
@@ -111,11 +118,58 @@ pub struct Health {
 }
 
 impl Health {
+    pub fn new(manifest_open_max_ms: Option<u64>) -> Self {
+        assert!(manifest_open_max_ms.is_none_or(|max_ms| max_ms > 0));
+        Self {
+            manifest_open_max_ms,
+            ..Self::default()
+        }
+    }
+
+    /// Record the checkpoint's open manifest (policed logs) and return how long its oldest
+    /// entry has been pending.
+    pub fn observe_manifest(&self, manifest: Option<OpenManifest>, now_ms: u64) -> u64 {
+        let mut open = self.manifest_open.lock().expect("health lock");
+        let pending = manifest.filter(|manifest| manifest.entries_pending > 0);
+        let age_ms = match (pending, *open) {
+            (None, _) => {
+                *open = None;
+                0
+            }
+            // The same manifest is still open, perhaps with more entries.
+            (Some(manifest), Some((first, since_ms))) if first == manifest.first_log_index => {
+                now_ms.saturating_sub(since_ms)
+            }
+            // A new manifest opened (or this process just started).
+            (Some(manifest), _) => {
+                *open = Some((manifest.first_log_index, now_ms));
+                0
+            }
+        };
+        if let Some(manifest) = manifest {
+            self.entries_pending_plus_one
+                .store(u64::from(manifest.entries_pending) + 1, Ordering::Relaxed);
+        }
+        self.manifest_age_ms.store(age_ms, Ordering::Relaxed);
+        age_ms
+    }
+}
+
+impl Health {
     /// `Ok` when the last sync succeeded recently and the log never contradicted itself.
     pub fn check(&self, now_ms: u64) -> Result<(), String> {
         if let Some(incident) = self.incident.lock().expect("health lock").as_ref() {
             return Err(format!(
                 "policed log halted: {incident}; see incidents_total"
+            ));
+        }
+        let age_ms = self.manifest_age_ms.load(Ordering::Relaxed);
+        if let Some(max_ms) = self.manifest_open_max_ms.filter(|max_ms| age_ms > *max_ms) {
+            return Err(format!(
+                "degraded: a signed manifest has been open {} s (limit {} s); its signer may have \
+                 died mid-batch, and the head is not fully signed until it closes",
+                age_ms / 1000,
+                max_ms / 1000
             ));
         }
         if self.log_misbehaved.load(Ordering::Relaxed) {
@@ -142,6 +196,10 @@ impl Health {
         if pending > 0 {
             // A policed head counts as fully signed only at 0.
             details.push_str(&format!("policy_entries_pending {}\n", pending - 1));
+            details.push_str(&format!(
+                "policy_pending_oldest_seconds {}\n",
+                self.manifest_age_ms.load(Ordering::Relaxed) / 1000
+            ));
         }
         details
     }
@@ -196,15 +254,15 @@ where
         }
         break;
     }
-    match node.entries_pending() {
-        Ok(Some(pending)) => {
-            metrics::POLICY_ENTRIES_PENDING.set(i64::from(pending));
-            health
-                .entries_pending_plus_one
-                .store(u64::from(pending) + 1, Ordering::Relaxed);
+    match node.open_manifest() {
+        Ok(manifest) => {
+            let age_ms = health.observe_manifest(manifest, now_ms());
+            if let Some(manifest) = manifest {
+                metrics::POLICY_ENTRIES_PENDING.set(i64::from(manifest.entries_pending));
+                metrics::POLICY_PENDING_OLDEST_SECONDS.set((age_ms / 1000) as i64);
+            }
         }
-        Ok(None) => {}
-        Err(error) => step_failed("entries_pending", &NodeError::Store(error)),
+        Err(error) => step_failed("open_manifest", &NodeError::Store(error)),
     }
     match node.store().proof_queue_leaves() {
         Ok(leaves) => metrics::PROOF_QUEUE_DEPTH.set(leaves as i64),
@@ -669,5 +727,52 @@ where
             Ok(ListStoredProofsResponse { proofs })
         })
         .await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn open(entries_pending: u32, first_log_index: u64) -> Option<OpenManifest> {
+        Some(OpenManifest {
+            entries_pending,
+            first_log_index,
+        })
+    }
+
+    #[test]
+    fn a_manifest_open_past_the_limit_degrades_health() {
+        let health = Health::new(Some(60_000));
+        health.last_sync_ok_ms.store(1, Ordering::Relaxed);
+        assert_eq!(health.observe_manifest(open(2, 10), 1), 0);
+        // More entries join the same manifest: its age keeps counting from the first.
+        assert_eq!(health.observe_manifest(open(5, 10), 50_001), 50_000);
+        health.last_sync_ok_ms.store(50_001, Ordering::Relaxed);
+        assert!(health.check(50_001).is_ok());
+        assert_eq!(health.observe_manifest(open(5, 10), 60_002), 60_001);
+        health.last_sync_ok_ms.store(60_002, Ordering::Relaxed);
+        let error = health.check(60_002).unwrap_err();
+        assert!(
+            error.starts_with("degraded: a signed manifest has been open 60 s"),
+            "{error}"
+        );
+        assert!(health
+            .details()
+            .contains("policy_pending_oldest_seconds 60\n"));
+
+        // It closed and a new one opened at a later index: the clock restarts.
+        assert_eq!(health.observe_manifest(open(1, 15), 70_000), 0);
+        health.last_sync_ok_ms.store(70_000, Ordering::Relaxed);
+        assert!(health.check(70_000).is_ok());
+        // Fully signed: nothing pending, no age.
+        assert_eq!(health.observe_manifest(open(0, 16), 200_000), 0);
+
+        // Without the flag, age never fails the check.
+        let health = Health::new(None);
+        health.observe_manifest(open(1, 0), 0);
+        health.observe_manifest(open(1, 0), 10_000_000);
+        health.last_sync_ok_ms.store(10_000_000, Ordering::Relaxed);
+        assert!(health.check(10_000_000).is_ok());
     }
 }

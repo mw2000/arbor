@@ -1,0 +1,18 @@
+# Scrapes the examples stack (etc/docker/docker-compose.examples.yml, profile observability).
+# For your own deployment, point the targets at each service's --http-listen address.
+global:
+  scrape_interval: 15s
+  evaluation_interval: 15s
+
+rule_files:
+  - alerts.yml
+
+scrape_configs:
+  - job_name: arbor
+    metrics_path: /metrics
+    static_configs:
+      - targets: ["arbor:9090", "arbor-tiles:9090"]
+  - job_name: arbor-witness
+    metrics_path: /metrics
+    static_configs:
+      - targets: ["witness:7380"]

@@ -135,6 +135,14 @@ struct PolicyStep {
     rejection: Option<String>,
 }
 
+/// The manifest a policed checkpoint ends inside: its covered entries so far are the last
+/// `entries_pending` leaves, from `first_log_index`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct OpenManifest {
+    pub entries_pending: u32,
+    pub first_log_index: u64,
+}
+
 /// Generates the append proof for a witness.
 pub trait Prover: Send + Sync {
     fn prove(&self, witness: &AppendWitness) -> Result<AppendProof, String>;
@@ -282,10 +290,18 @@ impl<L: LogBackend, W: LogWriter, S: Store, P: Prover> Node<L, W, S, P> {
         &self.store
     }
 
-    /// Policed logs: entries of an open signed manifest at the checkpoint. A head is fully
-    /// signed only at 0 (`PolicyStatement::entries_pending`).
-    pub fn entries_pending(&self) -> Result<Option<u32>, StoreError> {
-        Ok(entries_pending(&self.checkpoint()?))
+    /// Policed logs: the signed manifest still open at the checkpoint. A head is fully signed
+    /// only when `entries_pending` is 0 (`PolicyStatement::entries_pending`).
+    pub fn open_manifest(&self) -> Result<Option<OpenManifest>, StoreError> {
+        let checkpoint = self.checkpoint()?;
+        let Some(entries_pending) = entries_pending(&checkpoint) else {
+            return Ok(None);
+        };
+        assert!(u64::from(entries_pending) <= checkpoint.tree_size);
+        Ok(Some(OpenManifest {
+            entries_pending,
+            first_log_index: checkpoint.tree_size - u64::from(entries_pending),
+        }))
     }
 
     /// The last verified checkpoint (the empty tree before the first sync).
