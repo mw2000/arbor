@@ -1,0 +1,541 @@
+//! SQLite implementation of the engine [`Store`]. Each method runs in one transaction.
+
+use std::path::Path;
+use std::sync::Mutex;
+
+use arbor_core::{AppendProof, AppendWitness, Hash};
+use rusqlite::{params, Connection, OptionalExtension, Row, Transaction};
+use serde::de::DeserializeOwned;
+use serde::Serialize;
+
+use crate::engine::{
+    check_sync_commit, Checkpoint, PolicyCursor, ProofJob, ProofJobState, ProofListing, Store,
+    Submission, SubmissionState, SyncCommit, PROOFS_LIST_MAX, SUBMISSIONS_OPEN_MAX,
+    SUBMISSION_LEAVES_MAX,
+};
+use crate::StoreError;
+
+const SCHEMA: &str = "
+CREATE TABLE IF NOT EXISTS checkpoint (
+    id          INTEGER PRIMARY KEY CHECK (id = 0),
+    tree_size   INTEGER NOT NULL,
+    root        BLOB NOT NULL,
+    frontier    BLOB NOT NULL,
+    policy      BLOB
+);
+CREATE TABLE IF NOT EXISTS proof_jobs (
+    id          INTEGER PRIMARY KEY,
+    size_old    INTEGER NOT NULL,
+    size_new    INTEGER NOT NULL UNIQUE,
+    root_old    BLOB NOT NULL,
+    root_new    BLOB NOT NULL,
+    witness     BLOB NOT NULL,
+    state       TEXT NOT NULL,
+    error       TEXT
+);
+CREATE INDEX IF NOT EXISTS proof_jobs_state ON proof_jobs(state, id);
+CREATE TABLE IF NOT EXISTS proofs (
+    size_old    INTEGER NOT NULL,
+    size_new    INTEGER NOT NULL,
+    root_old    BLOB NOT NULL,
+    root_new    BLOB NOT NULL,
+    proof       BLOB NOT NULL,
+    proof_bytes_len INTEGER NOT NULL,
+    PRIMARY KEY (size_old, size_new)
+);
+CREATE TABLE IF NOT EXISTS submissions (
+    idx         INTEGER PRIMARY KEY,
+    id          TEXT NOT NULL UNIQUE,
+    leaves      BLOB NOT NULL,
+    leaf_hashes BLOB NOT NULL,
+    log_indexes BLOB NOT NULL,
+    created_ms  INTEGER NOT NULL,
+    state       BLOB NOT NULL,
+    open        INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS submissions_open ON submissions(open, idx);
+";
+
+/// SQLite-backed engine store (WAL mode, synchronous commits).
+pub struct SqliteStore {
+    conn: Mutex<Connection>,
+}
+
+impl SqliteStore {
+    pub fn open(path: impl AsRef<Path>) -> Result<Self, StoreError> {
+        let conn = Connection::open(path.as_ref())?;
+        conn.pragma_update(None, "journal_mode", "WAL")?;
+        conn.pragma_update(None, "synchronous", "FULL")?;
+        Self::with_connection(conn)
+    }
+
+    pub fn in_memory() -> Result<Self, StoreError> {
+        Self::with_connection(Connection::open_in_memory()?)
+    }
+
+    fn with_connection(conn: Connection) -> Result<Self, StoreError> {
+        conn.execute_batch(SCHEMA)?;
+        Ok(Self {
+            conn: Mutex::new(conn),
+        })
+    }
+
+    fn write<T>(
+        &self,
+        body: impl FnOnce(&Transaction<'_>) -> Result<T, StoreError>,
+    ) -> Result<T, StoreError> {
+        let mut conn = self.conn.lock().expect("store lock");
+        let transaction = conn.transaction()?;
+        let result = body(&transaction)?;
+        transaction.commit()?;
+        Ok(result)
+    }
+
+    fn read<T>(
+        &self,
+        body: impl FnOnce(&Connection) -> Result<T, StoreError>,
+    ) -> Result<T, StoreError> {
+        let conn = self.conn.lock().expect("store lock");
+        body(&conn)
+    }
+}
+
+fn encode<T: Serialize>(value: &T) -> Result<Vec<u8>, StoreError> {
+    serde_json::to_vec(value).map_err(|error| StoreError::Serialization(error.to_string()))
+}
+
+fn decode<T: DeserializeOwned>(bytes: &[u8]) -> Result<T, StoreError> {
+    serde_json::from_slice(bytes).map_err(|error| StoreError::Serialization(error.to_string()))
+}
+
+fn hash_column(row: &Row<'_>, index: usize) -> rusqlite::Result<Hash> {
+    let bytes: Vec<u8> = row.get(index)?;
+    bytes.try_into().map_err(|_| {
+        rusqlite::Error::FromSqlConversionFailure(
+            index,
+            rusqlite::types::Type::Blob,
+            "hash is not 32 bytes".into(),
+        )
+    })
+}
+
+fn u64_column(row: &Row<'_>, index: usize) -> rusqlite::Result<u64> {
+    let value: i64 = row.get(index)?;
+    Ok(value as u64)
+}
+
+fn job_state_str(state: ProofJobState) -> &'static str {
+    match state {
+        ProofJobState::Pending => "pending",
+        ProofJobState::Completed => "completed",
+        ProofJobState::Failed => "failed",
+    }
+}
+
+fn job_state_parse(text: &str) -> Result<ProofJobState, StoreError> {
+    match text {
+        "pending" => Ok(ProofJobState::Pending),
+        "completed" => Ok(ProofJobState::Completed),
+        "failed" => Ok(ProofJobState::Failed),
+        _ => Err(StoreError::Serialization(format!("job state {text}"))),
+    }
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct PolicyCursorRecord {
+    state: Vec<u8>,
+    salt: Hash,
+    commitment: Hash,
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+enum SubmissionStateRecord {
+    Pending,
+    Completed {
+        proof_size_old: u64,
+        proof_size_new: u64,
+    },
+    Failed {
+        error: String,
+    },
+}
+
+impl From<&SubmissionState> for SubmissionStateRecord {
+    fn from(state: &SubmissionState) -> Self {
+        match state {
+            SubmissionState::Pending => SubmissionStateRecord::Pending,
+            SubmissionState::Completed {
+                proof_size_old,
+                proof_size_new,
+            } => SubmissionStateRecord::Completed {
+                proof_size_old: *proof_size_old,
+                proof_size_new: *proof_size_new,
+            },
+            SubmissionState::Failed { error } => SubmissionStateRecord::Failed {
+                error: error.clone(),
+            },
+        }
+    }
+}
+
+impl From<SubmissionStateRecord> for SubmissionState {
+    fn from(record: SubmissionStateRecord) -> Self {
+        match record {
+            SubmissionStateRecord::Pending => SubmissionState::Pending,
+            SubmissionStateRecord::Completed {
+                proof_size_old,
+                proof_size_new,
+            } => SubmissionState::Completed {
+                proof_size_old,
+                proof_size_new,
+            },
+            SubmissionStateRecord::Failed { error } => SubmissionState::Failed { error },
+        }
+    }
+}
+
+fn read_checkpoint(conn: &Connection) -> Result<Option<Checkpoint>, StoreError> {
+    let row = conn
+        .query_row(
+            "SELECT tree_size, root, frontier, policy FROM checkpoint WHERE id = 0",
+            [],
+            |row| {
+                Ok((
+                    u64_column(row, 0)?,
+                    hash_column(row, 1)?,
+                    row.get::<_, Vec<u8>>(2)?,
+                    row.get::<_, Option<Vec<u8>>>(3)?,
+                ))
+            },
+        )
+        .optional()?;
+    let Some((tree_size, root, frontier, policy)) = row else {
+        return Ok(None);
+    };
+    let policy = match policy {
+        Some(bytes) => {
+            let record: PolicyCursorRecord = decode(&bytes)?;
+            Some(PolicyCursor {
+                state: record.state,
+                salt: record.salt,
+                commitment: record.commitment,
+            })
+        }
+        None => None,
+    };
+    Ok(Some(Checkpoint {
+        tree_size,
+        root,
+        frontier: decode(&frontier)?,
+        policy,
+    }))
+}
+
+const JOB_COLUMNS: &str = "id, size_old, size_new, root_old, root_new, witness, state, error";
+
+fn read_job(row: &Row<'_>) -> rusqlite::Result<(ProofJob, Vec<u8>, String)> {
+    let job = ProofJob {
+        id: u64_column(row, 0)?,
+        size_old: u64_column(row, 1)?,
+        size_new: u64_column(row, 2)?,
+        root_old: hash_column(row, 3)?,
+        root_new: hash_column(row, 4)?,
+        witness: AppendWitness {
+            frontier_old: Vec::new(),
+            tree_size_old: 0,
+            leaves_new: Vec::new(),
+            policy: None,
+        },
+        state: ProofJobState::Pending,
+        error: row.get(7)?,
+    };
+    Ok((job, row.get(5)?, row.get(6)?))
+}
+
+fn finish_job(parts: (ProofJob, Vec<u8>, String)) -> Result<ProofJob, StoreError> {
+    let (mut job, witness, state) = parts;
+    job.witness = decode(&witness)?;
+    job.state = job_state_parse(&state)?;
+    Ok(job)
+}
+
+fn query_job(
+    conn: &Connection,
+    sql_where: &str,
+    value: i64,
+) -> Result<Option<ProofJob>, StoreError> {
+    let sql = format!("SELECT {JOB_COLUMNS} FROM proof_jobs WHERE {sql_where} LIMIT 1");
+    let parts = conn.query_row(&sql, [value], read_job).optional()?;
+    parts.map(finish_job).transpose()
+}
+
+const SUBMISSION_COLUMNS: &str = "idx, id, leaves, leaf_hashes, log_indexes, created_ms, state";
+
+fn read_submission(row: &Row<'_>) -> rusqlite::Result<[Vec<u8>; 4]> {
+    Ok([row.get(2)?, row.get(3)?, row.get(4)?, row.get(6)?])
+}
+
+fn query_submissions(
+    conn: &Connection,
+    sql_where: &str,
+    value: &dyn rusqlite::ToSql,
+    limit: usize,
+) -> Result<Vec<Submission>, StoreError> {
+    let sql = format!(
+        "SELECT {SUBMISSION_COLUMNS} FROM submissions WHERE {sql_where} ORDER BY idx LIMIT {limit}"
+    );
+    let mut statement = conn.prepare(&sql)?;
+    let rows = statement.query_map([value], |row| {
+        Ok((
+            u64_column(row, 0)?,
+            row.get::<_, String>(1)?,
+            u64_column(row, 5)?,
+            read_submission(row)?,
+        ))
+    })?;
+    let mut submissions = Vec::new();
+    for row in rows {
+        let (index, id, created_ms, [leaves, leaf_hashes, log_indexes, state]) = row?;
+        let state: SubmissionStateRecord = decode(&state)?;
+        submissions.push(Submission {
+            index,
+            id,
+            leaves: decode(&leaves)?,
+            leaf_hashes: decode(&leaf_hashes)?,
+            log_indexes: decode(&log_indexes)?,
+            created_ms,
+            state: state.into(),
+        });
+    }
+    assert!(submissions.len() <= limit);
+    Ok(submissions)
+}
+
+impl Store for SqliteStore {
+    fn checkpoint(&self) -> Result<Option<Checkpoint>, StoreError> {
+        self.read(read_checkpoint)
+    }
+
+    fn commit_sync(&self, commit: &SyncCommit) -> Result<(), StoreError> {
+        self.write(|tx| {
+            let stored = read_checkpoint(tx)?.unwrap_or_else(Checkpoint::empty);
+            check_sync_commit(&stored, commit)?;
+            for leaf_match in &commit.leaf_matches {
+                let index = leaf_match.submission_index as i64;
+                let bytes: Vec<u8> = tx.query_row(
+                    "SELECT log_indexes FROM submissions WHERE idx = ?1",
+                    [index],
+                    |row| row.get(0),
+                )?;
+                let mut log_indexes: Vec<Option<u64>> = decode(&bytes)?;
+                let slot = &mut log_indexes[leaf_match.ordinal as usize];
+                assert!(slot.is_none(), "a submitted leaf matches once");
+                *slot = Some(leaf_match.log_index);
+                tx.execute(
+                    "UPDATE submissions SET log_indexes = ?1 WHERE idx = ?2",
+                    params![encode(&log_indexes)?, index],
+                )?;
+            }
+            let checkpoint = &commit.checkpoint;
+            let policy = match &checkpoint.policy {
+                Some(cursor) => Some(encode(&PolicyCursorRecord {
+                    state: cursor.state.clone(),
+                    salt: cursor.salt,
+                    commitment: cursor.commitment,
+                })?),
+                None => None,
+            };
+            tx.execute(
+                "INSERT OR REPLACE INTO checkpoint (id, tree_size, root, frontier, policy)
+                 VALUES (0, ?1, ?2, ?3, ?4)",
+                params![
+                    checkpoint.tree_size as i64,
+                    checkpoint.root.as_slice(),
+                    encode(&checkpoint.frontier)?,
+                    policy
+                ],
+            )?;
+            let job = &commit.proof_job;
+            tx.execute(
+                "INSERT INTO proof_jobs (id, size_old, size_new, root_old, root_new, witness, state)
+                 VALUES ((SELECT COUNT(*) FROM proof_jobs), ?1, ?2, ?3, ?4, ?5, 'pending')",
+                params![
+                    job.size_old as i64,
+                    job.size_new as i64,
+                    job.root_old.as_slice(),
+                    job.root_new.as_slice(),
+                    encode(&job.witness)?
+                ],
+            )?;
+            Ok(())
+        })
+    }
+
+    fn proof_job_next_pending(&self) -> Result<Option<ProofJob>, StoreError> {
+        self.read(|conn| query_job(conn, "state = 'pending' AND id >= ?1 ORDER BY id", 0))
+    }
+
+    fn proof_queue_leaves(&self) -> Result<u64, StoreError> {
+        self.read(|conn| {
+            let leaves: i64 = conn.query_row(
+                "SELECT COALESCE(SUM(size_new - size_old), 0) FROM proof_jobs
+                 WHERE state = 'pending'",
+                [],
+                |row| row.get(0),
+            )?;
+            Ok(leaves as u64)
+        })
+    }
+
+    fn proof_job_covering(&self, log_index: u64) -> Result<Option<ProofJob>, StoreError> {
+        self.read(|conn| query_job(conn, "size_old <= ?1 AND ?1 < size_new", log_index as i64))
+    }
+
+    fn proof_job_complete(&self, id: u64, proof: &AppendProof) -> Result<(), StoreError> {
+        self.write(|tx| {
+            let job = query_job(tx, "id = ?1", id as i64)?
+                .ok_or_else(|| StoreError::JobNotFound(id.to_string()))?;
+            if job.state != ProofJobState::Pending {
+                return Ok(());
+            }
+            assert_eq!(proof.statement.tree_size_old, job.size_old);
+            assert_eq!(proof.statement.tree_size_new, job.size_new);
+            tx.execute(
+                "INSERT OR REPLACE INTO proofs
+                    (size_old, size_new, root_old, root_new, proof, proof_bytes_len)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                params![
+                    job.size_old as i64,
+                    job.size_new as i64,
+                    proof.statement.root_old.as_slice(),
+                    proof.statement.root_new.as_slice(),
+                    encode(proof)?,
+                    proof.proof_bytes.len() as i64
+                ],
+            )?;
+            tx.execute(
+                "UPDATE proof_jobs SET state = ?1 WHERE id = ?2",
+                params![job_state_str(ProofJobState::Completed), id as i64],
+            )?;
+            Ok(())
+        })
+    }
+
+    fn proof_job_fail(&self, id: u64, error: &str) -> Result<(), StoreError> {
+        self.write(|tx| {
+            let updated = tx.execute(
+                "UPDATE proof_jobs SET state = 'failed', error = ?1
+                 WHERE id = ?2 AND state = 'pending'",
+                params![error, id as i64],
+            )?;
+            assert!(updated <= 1);
+            Ok(())
+        })
+    }
+
+    fn submission_create(&self, submission: &Submission) -> Result<(), StoreError> {
+        assert_eq!(submission.leaves.len(), submission.leaf_hashes.len());
+        assert!(submission.leaves.len() <= SUBMISSION_LEAVES_MAX);
+        self.write(|tx| {
+            let exists: bool = tx.query_row(
+                "SELECT EXISTS (SELECT 1 FROM submissions WHERE id = ?1)",
+                [&submission.id],
+                |row| row.get(0),
+            )?;
+            if exists {
+                return Err(StoreError::Conflict(format!(
+                    "job {} exists",
+                    submission.id
+                )));
+            }
+            let open: i64 = tx.query_row(
+                "SELECT COUNT(*) FROM submissions WHERE open = 1",
+                [],
+                |row| row.get(0),
+            )?;
+            if open as usize >= SUBMISSIONS_OPEN_MAX {
+                return Err(StoreError::Conflict("too many open jobs".into()));
+            }
+            let log_indexes: Vec<Option<u64>> = vec![None; submission.leaves.len()];
+            tx.execute(
+                "INSERT INTO submissions
+                    (idx, id, leaves, leaf_hashes, log_indexes, created_ms, state, open)
+                 VALUES ((SELECT COUNT(*) FROM submissions), ?1, ?2, ?3, ?4, ?5, ?6, 1)",
+                params![
+                    submission.id,
+                    encode(&submission.leaves)?,
+                    encode(&submission.leaf_hashes)?,
+                    encode(&log_indexes)?,
+                    submission.created_ms as i64,
+                    encode(&SubmissionStateRecord::Pending)?
+                ],
+            )?;
+            Ok(())
+        })
+    }
+
+    fn submissions_open(&self) -> Result<Vec<Submission>, StoreError> {
+        self.read(|conn| query_submissions(conn, "open = ?1", &1i64, SUBMISSIONS_OPEN_MAX))
+    }
+
+    fn submission(&self, id: &str) -> Result<Option<Submission>, StoreError> {
+        let id = id.to_string();
+        self.read(|conn| Ok(query_submissions(conn, "id = ?1", &id, 1)?.pop()))
+    }
+
+    fn submission_settle(&self, id: &str, settled: &SubmissionState) -> Result<(), StoreError> {
+        assert!(settled.is_terminal());
+        self.write(|tx| {
+            let updated = tx.execute(
+                "UPDATE submissions SET state = ?1, open = 0 WHERE id = ?2 AND open = 1",
+                params![encode(&SubmissionStateRecord::from(settled))?, id],
+            )?;
+            if updated == 0 {
+                let exists: bool = tx.query_row(
+                    "SELECT EXISTS (SELECT 1 FROM submissions WHERE id = ?1)",
+                    [id],
+                    |row| row.get(0),
+                )?;
+                if !exists {
+                    return Err(StoreError::JobNotFound(id.to_string()));
+                }
+            }
+            Ok(())
+        })
+    }
+
+    fn proof(&self, size_old: u64, size_new: u64) -> Result<Option<AppendProof>, StoreError> {
+        self.read(|conn| {
+            let bytes: Option<Vec<u8>> = conn
+                .query_row(
+                    "SELECT proof FROM proofs WHERE size_old = ?1 AND size_new = ?2",
+                    params![size_old as i64, size_new as i64],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            bytes.map(|bytes| decode(&bytes)).transpose()
+        })
+    }
+
+    fn proofs(&self) -> Result<Vec<ProofListing>, StoreError> {
+        self.read(|conn| {
+            let sql = format!(
+                "SELECT size_old, size_new, root_old, root_new, proof_bytes_len FROM proofs
+                 ORDER BY size_new, size_old LIMIT {PROOFS_LIST_MAX}"
+            );
+            let mut statement = conn.prepare(&sql)?;
+            let rows = statement.query_map([], |row| {
+                Ok(ProofListing {
+                    size_old: u64_column(row, 0)?,
+                    size_new: u64_column(row, 1)?,
+                    root_old: hash_column(row, 2)?,
+                    root_new: hash_column(row, 3)?,
+                    proof_bytes_len: u64_column(row, 4)? as usize,
+                })
+            })?;
+            let listings = rows.collect::<Result<Vec<_>, _>>()?;
+            assert!(listings.len() <= PROOFS_LIST_MAX);
+            Ok(listings)
+        })
+    }
+}

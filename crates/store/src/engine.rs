@@ -1,0 +1,424 @@
+//! Durable state of the Arbor engine (`arbor_server::node`).
+//!
+//! The engine keeps no state in memory between steps: everything it knows is here, so a crash
+//! at any point loses nothing that was acknowledged. Every method is atomic: it either applies
+//! completely or not at all. A method may also apply and then report an error (a lost
+//! acknowledgement); callers must tolerate that by rereading state, never by assuming.
+//!
+//! [`MemoryStore`] is the reference implementation, used by tests and the simulator;
+//! [`crate::SqliteStore`] is the production one. Both must pass the same contract tests.
+
+use std::collections::BTreeMap;
+use std::sync::Mutex;
+
+use arbor_core::{empty_tree_root, AppendProof, AppendWitness, Hash};
+
+use crate::StoreError;
+
+/// Most leaves one submission may carry.
+pub const SUBMISSION_LEAVES_MAX: usize = 256;
+/// Most submissions open (not yet completed or failed) at once. Submitting past this fails, so
+/// the engine's per-step work stays bounded.
+pub const SUBMISSIONS_OPEN_MAX: usize = 1024;
+/// Most proof summaries one list call returns.
+pub const PROOFS_LIST_MAX: usize = 1024;
+
+/// The last log state the engine verified against a signed root.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Checkpoint {
+    pub tree_size: u64,
+    pub root: Hash,
+    /// Compact range of the tree: subtree roots, largest first.
+    pub frontier: Vec<Hash>,
+    /// Policy state after the last leaf, when the engine runs a policy.
+    pub policy: Option<PolicyCursor>,
+}
+
+impl Checkpoint {
+    /// The empty log, before the first sync.
+    pub fn empty() -> Self {
+        Self {
+            tree_size: 0,
+            root: empty_tree_root(),
+            frontier: Vec::new(),
+            policy: None,
+        }
+    }
+}
+
+/// Private policy state at a checkpoint, with the salt its public commitment uses.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PolicyCursor {
+    /// `arbor_policy::State::encode` of the state.
+    pub state: Vec<u8>,
+    pub salt: Hash,
+    /// Public salted commitment to `state`.
+    pub commitment: Hash,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ProofJobState {
+    Pending,
+    Completed,
+    Failed,
+}
+
+/// A request to prove the log transition `size_old..size_new`. Created by sync together with
+/// the checkpoint it ends at, so proof jobs tile the log with no gaps or overlaps.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ProofJob {
+    /// Position in creation order, from 0.
+    pub id: u64,
+    pub size_old: u64,
+    pub size_new: u64,
+    pub root_old: Hash,
+    pub root_new: Hash,
+    pub witness: AppendWitness,
+    pub state: ProofJobState,
+    pub error: Option<String>,
+}
+
+/// One submitted leaf observed in the log.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LeafMatch {
+    pub submission_index: u64,
+    pub ordinal: u32,
+    pub log_index: u64,
+}
+
+/// Everything one sync step commits, atomically.
+#[derive(Clone, Debug)]
+pub struct SyncCommit {
+    /// The checkpoint size the step started from; the commit fails with
+    /// [`StoreError::Conflict`] if the stored checkpoint moved since.
+    pub checkpoint_size_old: u64,
+    pub checkpoint: Checkpoint,
+    /// The proof job for `checkpoint_size_old..checkpoint.tree_size`; its `id` and `state` are
+    /// assigned by the store.
+    pub proof_job: ProofJob,
+    pub leaf_matches: Vec<LeafMatch>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SubmissionState {
+    /// Waiting for its leaves to appear in the log and be proven.
+    Pending,
+    /// Every leaf is in the log, covered by completed proofs. `proof_size_old..proof_size_new`
+    /// is the proof covering its last leaf.
+    Completed {
+        proof_size_old: u64,
+        proof_size_new: u64,
+    },
+    Failed {
+        error: String,
+    },
+}
+
+impl SubmissionState {
+    pub fn is_terminal(&self) -> bool {
+        !matches!(self, SubmissionState::Pending)
+    }
+}
+
+/// Leaves a client asked the engine to append.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Submission {
+    /// Store-assigned creation order, from 0. Earlier submissions match duplicate leaves first.
+    pub index: u64,
+    /// Client-visible ID, unique.
+    pub id: String,
+    pub leaves: Vec<Vec<u8>>,
+    /// RFC 6962 leaf hash of each leaf.
+    pub leaf_hashes: Vec<Hash>,
+    /// Log index of each leaf once sync has seen it.
+    pub log_indexes: Vec<Option<u64>>,
+    pub created_ms: u64,
+    pub state: SubmissionState,
+}
+
+impl Submission {
+    pub fn is_sequenced(&self) -> bool {
+        self.log_indexes.iter().all(Option::is_some)
+    }
+}
+
+/// Summary of a stored proof.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ProofListing {
+    pub size_old: u64,
+    pub size_new: u64,
+    pub root_old: Hash,
+    pub root_new: Hash,
+    pub proof_bytes_len: usize,
+}
+
+/// Durable engine state. See the module docs for the atomicity contract.
+pub trait Store: Send + Sync {
+    /// The stored checkpoint, or `None` before the first sync.
+    fn checkpoint(&self) -> Result<Option<Checkpoint>, StoreError>;
+
+    /// Advance the checkpoint, create the proof job for the new range, and record leaf matches.
+    fn commit_sync(&self, commit: &SyncCommit) -> Result<(), StoreError>;
+
+    /// The pending proof job with the lowest ID.
+    fn proof_job_next_pending(&self) -> Result<Option<ProofJob>, StoreError>;
+
+    /// Leaves covered by pending proof jobs (the proof queue depth).
+    fn proof_queue_leaves(&self) -> Result<u64, StoreError>;
+
+    /// The proof job whose range contains `log_index`.
+    fn proof_job_covering(&self, log_index: u64) -> Result<Option<ProofJob>, StoreError>;
+
+    /// Store the job's proof and mark it completed. Completing a completed job is a no-op.
+    fn proof_job_complete(&self, id: u64, proof: &AppendProof) -> Result<(), StoreError>;
+
+    /// Mark the job failed. Failing a terminal job is a no-op.
+    fn proof_job_fail(&self, id: u64, error: &str) -> Result<(), StoreError>;
+
+    /// Create a pending submission; `index`, `log_indexes`, and `state` are assigned by the
+    /// store. Fails with [`StoreError::Conflict`] when the ID exists or too many are open.
+    fn submission_create(&self, submission: &Submission) -> Result<(), StoreError>;
+
+    /// Open submissions in creation order, at most [`SUBMISSIONS_OPEN_MAX`].
+    fn submissions_open(&self) -> Result<Vec<Submission>, StoreError>;
+
+    fn submission(&self, id: &str) -> Result<Option<Submission>, StoreError>;
+
+    /// Move a pending submission to a terminal state. Settling a terminal submission is a no-op.
+    fn submission_settle(&self, id: &str, state: &SubmissionState) -> Result<(), StoreError>;
+
+    fn proof(&self, size_old: u64, size_new: u64) -> Result<Option<AppendProof>, StoreError>;
+
+    /// Stored proofs ordered by `size_new`, at most [`PROOFS_LIST_MAX`].
+    fn proofs(&self) -> Result<Vec<ProofListing>, StoreError>;
+}
+
+/// Check a sync commit against the stored checkpoint. Shared by the implementations so they
+/// enforce the same rules.
+pub fn check_sync_commit(stored: &Checkpoint, commit: &SyncCommit) -> Result<(), StoreError> {
+    if stored.tree_size != commit.checkpoint_size_old {
+        return Err(StoreError::Conflict(format!(
+            "checkpoint is at {}, commit expected {}",
+            stored.tree_size, commit.checkpoint_size_old
+        )));
+    }
+    let job = &commit.proof_job;
+    assert!(
+        commit.checkpoint.tree_size > stored.tree_size,
+        "sync must advance"
+    );
+    assert_eq!(job.size_old, stored.tree_size);
+    assert_eq!(job.size_new, commit.checkpoint.tree_size);
+    assert_eq!(job.root_old, stored.root);
+    assert_eq!(job.root_new, commit.checkpoint.root);
+    for leaf_match in &commit.leaf_matches {
+        assert!(leaf_match.log_index >= job.size_old);
+        assert!(leaf_match.log_index < job.size_new);
+    }
+    Ok(())
+}
+
+/// In-memory [`Store`]. Atomic because every method holds one lock for its whole body.
+#[derive(Default)]
+pub struct MemoryStore {
+    state: Mutex<MemoryState>,
+}
+
+#[derive(Clone, Default)]
+struct MemoryState {
+    checkpoint: Option<Checkpoint>,
+    proof_jobs: Vec<ProofJob>,
+    proofs: BTreeMap<(u64, u64), AppendProof>,
+    submissions: Vec<Submission>,
+}
+
+impl MemoryStore {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// A deep copy, for simulators that model a disk snapshot.
+    pub fn snapshot(&self) -> MemoryStore {
+        let state = self.state.lock().expect("store lock").clone();
+        MemoryStore {
+            state: Mutex::new(state),
+        }
+    }
+
+    /// Every proof job, in ID order (for invariant checks).
+    pub fn proof_jobs(&self) -> Vec<ProofJob> {
+        self.state.lock().expect("store lock").proof_jobs.clone()
+    }
+
+    /// Every submission, in creation order (for invariant checks).
+    pub fn submissions(&self) -> Vec<Submission> {
+        self.state.lock().expect("store lock").submissions.clone()
+    }
+}
+
+impl Store for MemoryStore {
+    fn checkpoint(&self) -> Result<Option<Checkpoint>, StoreError> {
+        Ok(self.state.lock().expect("store lock").checkpoint.clone())
+    }
+
+    fn commit_sync(&self, commit: &SyncCommit) -> Result<(), StoreError> {
+        let mut state = self.state.lock().expect("store lock");
+        let stored = state.checkpoint.clone().unwrap_or_else(Checkpoint::empty);
+        check_sync_commit(&stored, commit)?;
+        for leaf_match in &commit.leaf_matches {
+            let submission = state
+                .submissions
+                .iter_mut()
+                .find(|s| s.index == leaf_match.submission_index)
+                .expect("leaf match names an existing submission");
+            let slot = &mut submission.log_indexes[leaf_match.ordinal as usize];
+            assert!(slot.is_none(), "a submitted leaf matches once");
+            *slot = Some(leaf_match.log_index);
+        }
+        let mut job = commit.proof_job.clone();
+        job.id = state.proof_jobs.len() as u64;
+        job.state = ProofJobState::Pending;
+        job.error = None;
+        state.proof_jobs.push(job);
+        state.checkpoint = Some(commit.checkpoint.clone());
+        Ok(())
+    }
+
+    fn proof_job_next_pending(&self) -> Result<Option<ProofJob>, StoreError> {
+        let state = self.state.lock().expect("store lock");
+        Ok(state
+            .proof_jobs
+            .iter()
+            .find(|job| job.state == ProofJobState::Pending)
+            .cloned())
+    }
+
+    fn proof_queue_leaves(&self) -> Result<u64, StoreError> {
+        let state = self.state.lock().expect("store lock");
+        Ok(state
+            .proof_jobs
+            .iter()
+            .filter(|job| job.state == ProofJobState::Pending)
+            .map(|job| job.size_new - job.size_old)
+            .sum())
+    }
+
+    fn proof_job_covering(&self, log_index: u64) -> Result<Option<ProofJob>, StoreError> {
+        let state = self.state.lock().expect("store lock");
+        Ok(state
+            .proof_jobs
+            .iter()
+            .find(|job| job.size_old <= log_index && log_index < job.size_new)
+            .cloned())
+    }
+
+    fn proof_job_complete(&self, id: u64, proof: &AppendProof) -> Result<(), StoreError> {
+        let mut state = self.state.lock().expect("store lock");
+        let job = state
+            .proof_jobs
+            .get_mut(id as usize)
+            .ok_or_else(|| StoreError::JobNotFound(id.to_string()))?;
+        if job.state != ProofJobState::Pending {
+            return Ok(());
+        }
+        assert_eq!(proof.statement.tree_size_old, job.size_old);
+        assert_eq!(proof.statement.tree_size_new, job.size_new);
+        job.state = ProofJobState::Completed;
+        let key = (job.size_old, job.size_new);
+        state.proofs.insert(key, proof.clone());
+        Ok(())
+    }
+
+    fn proof_job_fail(&self, id: u64, error: &str) -> Result<(), StoreError> {
+        let mut state = self.state.lock().expect("store lock");
+        let job = state
+            .proof_jobs
+            .get_mut(id as usize)
+            .ok_or_else(|| StoreError::JobNotFound(id.to_string()))?;
+        if job.state == ProofJobState::Pending {
+            job.state = ProofJobState::Failed;
+            job.error = Some(error.to_string());
+        }
+        Ok(())
+    }
+
+    fn submission_create(&self, submission: &Submission) -> Result<(), StoreError> {
+        assert_eq!(submission.leaves.len(), submission.leaf_hashes.len());
+        assert!(submission.leaves.len() <= SUBMISSION_LEAVES_MAX);
+        let mut state = self.state.lock().expect("store lock");
+        if state.submissions.iter().any(|s| s.id == submission.id) {
+            return Err(StoreError::Conflict(format!(
+                "job {} exists",
+                submission.id
+            )));
+        }
+        let open = state
+            .submissions
+            .iter()
+            .filter(|s| !s.state.is_terminal())
+            .count();
+        if open >= SUBMISSIONS_OPEN_MAX {
+            return Err(StoreError::Conflict("too many open jobs".into()));
+        }
+        let mut created = submission.clone();
+        created.index = state.submissions.len() as u64;
+        created.log_indexes = vec![None; created.leaves.len()];
+        created.state = SubmissionState::Pending;
+        state.submissions.push(created);
+        Ok(())
+    }
+
+    fn submissions_open(&self) -> Result<Vec<Submission>, StoreError> {
+        let state = self.state.lock().expect("store lock");
+        let open: Vec<Submission> = state
+            .submissions
+            .iter()
+            .filter(|s| !s.state.is_terminal())
+            .take(SUBMISSIONS_OPEN_MAX)
+            .cloned()
+            .collect();
+        Ok(open)
+    }
+
+    fn submission(&self, id: &str) -> Result<Option<Submission>, StoreError> {
+        let state = self.state.lock().expect("store lock");
+        Ok(state.submissions.iter().find(|s| s.id == id).cloned())
+    }
+
+    fn submission_settle(&self, id: &str, settled: &SubmissionState) -> Result<(), StoreError> {
+        assert!(settled.is_terminal());
+        let mut state = self.state.lock().expect("store lock");
+        let submission = state
+            .submissions
+            .iter_mut()
+            .find(|s| s.id == id)
+            .ok_or_else(|| StoreError::JobNotFound(id.to_string()))?;
+        if !submission.state.is_terminal() {
+            submission.state = settled.clone();
+        }
+        Ok(())
+    }
+
+    fn proof(&self, size_old: u64, size_new: u64) -> Result<Option<AppendProof>, StoreError> {
+        let state = self.state.lock().expect("store lock");
+        Ok(state.proofs.get(&(size_old, size_new)).cloned())
+    }
+
+    fn proofs(&self) -> Result<Vec<ProofListing>, StoreError> {
+        let state = self.state.lock().expect("store lock");
+        let mut listings: Vec<ProofListing> = state
+            .proofs
+            .values()
+            .map(|proof| ProofListing {
+                size_old: proof.statement.tree_size_old,
+                size_new: proof.statement.tree_size_new,
+                root_old: proof.statement.root_old,
+                root_new: proof.statement.root_new,
+                proof_bytes_len: proof.proof_bytes.len(),
+            })
+            .collect();
+        listings.sort_by_key(|listing| (listing.size_new, listing.size_old));
+        listings.truncate(PROOFS_LIST_MAX);
+        Ok(listings)
+    }
+}

@@ -1,34 +1,21 @@
-//! Proof and job storage for Arbor.
+//! Durable storage for Arbor.
 //!
-//! Provides a [`ProofStore`] trait for persisting ZK append proofs and a
-//! [`SqliteProofStore`] implementation backed by an embedded SQLite database.
+//! [`Store`] holds all engine state: the verified checkpoint, proof jobs, proofs, and client
+//! submissions. [`SqliteStore`] is the production implementation and [`MemoryStore`] the
+//! reference one for tests and the simulator.
 //!
-//! Also provides a [`JobStore`] trait and [`SqliteJobStore`] for the outbox
-//! pattern — decoupling proof requests from the long-running Jolt prover.
-//!
-//! Append proofs are the expensive artifacts (Jolt ZK proofs) worth persisting.
-//! Inclusion and consistency proofs are cheap to fetch from Trillian on demand
-//! and are not stored here.
-//!
-//! # Example
-//!
-//! ```ignore
-//! use arbor_store::SqliteProofStore;
-//!
-//! let store = SqliteProofStore::open("proofs.db")?;
-//! store.put(&append_proof)?;
-//!
-//! // Retrieve by tree size range.
-//! let proof = store.get(0, 5)?;
-//!
-//! // List all stored proofs.
-//! let summaries = store.list()?;
-//! ```
+//! [`ProofStore`] and [`SqliteProofStore`] are the older standalone proof table, kept for the
+//! benchmarks.
 
-mod job;
+pub mod engine;
+mod engine_sqlite;
 mod sqlite;
 
-pub use job::{JobStatus, JobStore, JobSummary, SqliteJobStore};
+pub use engine::{
+    Checkpoint, LeafMatch, MemoryStore, PolicyCursor, ProofJob, ProofJobState, ProofListing, Store,
+    Submission, SubmissionState, SyncCommit,
+};
+pub use engine_sqlite::SqliteStore;
 pub use sqlite::SqliteProofStore;
 
 use arbor_core::{AppendProof, Hash};
@@ -47,6 +34,10 @@ pub enum StoreError {
 
     #[error("job not found: {0}")]
     JobNotFound(String),
+
+    /// The write conflicts with stored state (a moved checkpoint, a duplicate ID, a full queue).
+    #[error("conflict: {0}")]
+    Conflict(String),
 }
 
 /// Summary of a stored proof (without the full proof blob).
