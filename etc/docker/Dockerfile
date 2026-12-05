@@ -113,7 +113,7 @@ COPY --from=builder /app/target/release/arbor-service-bin /usr/local/bin/arbor-s
 # Copy the pre-compiled guest ELF.
 COPY --from=builder /app/guest-elf /opt/arbor/guest-elf
 
-# Proof + job store default paths inside the container.
+# Engine store (checkpoint, jobs, proofs) lives under /data.
 RUN mkdir -p /data && chown arbor:arbor /data
 VOLUME ["/data"]
 
@@ -124,12 +124,12 @@ WORKDIR /data
 ENTRYPOINT ["tini", "--", "arbor-service-bin"]
 CMD [ \
     "--listen", "[::]:50051", \
-    "--store-path", "/data/arbor-proofs.db", \
-    "--job-store-path", "/data/arbor-jobs.db", \
+    "--store-path", "/data/arbor.db", \
+    "--http-listen", "[::]:9090", \
     "--precompiled-elf", "/opt/arbor/guest-elf" \
 ]
 
-EXPOSE 50051
+EXPOSE 50051 9090
 
 # Metadata.
 LABEL org.opencontainers.image.title="arbor" \

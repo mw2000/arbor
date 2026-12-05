@@ -15,8 +15,9 @@ Order of priorities: safety, performance, developer experience.
 | `crates/log` | `LogBackend` (read) and `LogWriter` (submit) traits: what Arbor needs from any log |
 | `crates/trillian` | Trillian `LogBackend` |
 | `crates/tiles` | C2SP tlog-tiles `LogBackend` (Tessera, Sunlight, Static CT, Rekor v2): checkpoints, witnesses, tiles, proofs |
-| `crates/store` | Durable job, proof, and checkpoint storage (SQLite) |
-| `crates/server` | gRPC service; sync, job queue, and prover engine and metrics (landing) |
+| `crates/store` | Durable engine state (`Store`: checkpoint, proof jobs, proofs, submissions) |
+| `crates/server` | Engine (`node`: sync, proof jobs, settle), gRPC service, server metrics |
+| `crates/metrics` | The shared Prometheus registry and metric naming conventions |
 | `crates/sim` | Deterministic simulation testing (DST) of the engine (landing) |
 | `crates/witness` | C2SP tlog-witness: verify consistency, cosign (Ed25519 and ML-DSA-44), per-log state behind `WitnessStore` |
 | `bin/witness` | The `arbor-witness` HTTP server (push `add-checkpoint`, pull `--follow`, monitoring) |
@@ -89,7 +90,8 @@ they are in the domain (leaf, root, checkpoint, job), not after their type.
 **Dependencies.** Few. Prefer `std`. Ask before adding a large dependency.
 
 **Observability.** Every RPC, sync step, prove, and store call runs in a `tracing` span with its
-sizes and IDs. Every new failure mode gets a Prometheus counter in `arbor_server::metrics`.
+sizes and IDs. Every new failure mode gets a Prometheus counter, registered in `arbor_metrics::REGISTRY`
+(see that crate's docs for naming). The service serves `/metrics` and `/healthz`.
 
 ## Workflow
 

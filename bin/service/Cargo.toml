@@ -8,7 +8,7 @@ name = "arbor-service-bin"
 path = "src/main.rs"
 
 [dependencies]
-arbor-core = { path = "../../crates/core" }
+arbor-metrics = { path = "../../crates/metrics" }
 arbor-server = { path = "../../crates/server" }
 arbor-trillian = { path = "../../crates/trillian" }
 arbor-store = { path = "../../crates/store" }
@@ -21,4 +21,4 @@ tokio = { version = "1", features = ["full"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 clap = { version = "4", features = ["derive"] }
-serde_json = "1"
+axum = { version = "0.7", default-features = false, features = ["http1", "tokio"] }

@@ -1,7 +1,5 @@
-//! Arbor gRPC server binary.
-//!
-//! Connects to a Trillian log backend and exposes the Arbor service over gRPC.
-//! Includes a background worker for async proof generation (outbox pattern).
+//! Arbor service binary: the engine worker, the gRPC API, and an HTTP endpoint for health and
+//! Prometheus metrics.
 //!
 //! # Usage
 //!
@@ -12,19 +10,26 @@
 //! # Create a new Trillian log tree on startup:
 //! arbor-service-bin --trillian-endpoint http://localhost:8090 --create-tree
 //! ```
+//!
+//! `GET /healthz` on `--http-listen` returns 200 when the last sync succeeded recently and the
+//! log never contradicted verified history, else 503. `GET /metrics` serves Prometheus text.
 
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
+use arbor_server::node::Node;
 use arbor_server::proto::arbor_server::ArborServer;
-use arbor_server::{create_append_proof, ArborService};
-use arbor_store::{JobStore, ProofStore, SqliteJobStore, SqliteProofStore};
-use arbor_trillian::TrillianSyncer;
+use arbor_server::{metrics, now_ms, run_worker, ArborService, Health, JoltProver};
+use arbor_store::SqliteStore;
+use arbor_trillian::TrillianBackend;
 use arbor_verify::Verifier;
+use axum::extract::State;
+use axum::http::StatusCode;
+use axum::routing::get;
 use clap::Parser;
 use tonic::transport::Server;
-use tracing::{error, info};
+use tracing::info;
 
 #[derive(Parser, Debug)]
 #[command(
@@ -35,6 +40,10 @@ struct Args {
     /// gRPC listen address.
     #[arg(long, default_value = "[::1]:50051")]
     listen: String,
+
+    /// HTTP listen address for /healthz and /metrics.
+    #[arg(long, default_value = "[::1]:9090")]
+    http_listen: String,
 
     /// Trillian log server gRPC endpoint.
     #[arg(long, default_value = "http://localhost:8090")]
@@ -65,17 +74,13 @@ struct Args {
     #[arg(long)]
     precompiled_elf: Option<PathBuf>,
 
-    /// Path to the SQLite proof store database.
-    #[arg(long, default_value = "arbor-proofs.db")]
+    /// Path to the SQLite database holding the checkpoint, jobs, and proofs.
+    #[arg(long, default_value = "arbor.db")]
     store_path: String,
 
-    /// Path to the SQLite job store database.
-    #[arg(long, default_value = "arbor-jobs.db")]
-    job_store_path: String,
-
-    /// Interval in seconds between background worker poll cycles.
-    #[arg(long, default_value_t = 2)]
-    worker_poll_interval: u64,
+    /// Milliseconds between engine worker ticks.
+    #[arg(long, default_value_t = 250)]
+    worker_poll_ms: u64,
 }
 
 #[tokio::main]
@@ -86,71 +91,80 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
         )
         .init();
+    metrics::init();
 
     let args = Args::parse();
-
-    // Validate arguments.
-    if !args.create_tree && args.log_id.is_none() {
-        return Err("either --log-id or --create-tree must be specified".into());
-    }
-
-    // 1. Connect to Trillian.
-    info!(
-        endpoint = args.trillian_endpoint,
-        "connecting to Trillian..."
-    );
-    let syncer = if args.create_tree {
-        TrillianSyncer::connect_and_create_tree(&args.trillian_endpoint).await?
-    } else {
-        TrillianSyncer::connect(&args.trillian_endpoint, args.log_id.unwrap()).await?
+    let backend = match (args.create_tree, args.log_id) {
+        (true, _) => TrillianBackend::create_tree(&args.trillian_endpoint).await?,
+        (false, Some(log_id)) => TrillianBackend::connect(&args.trillian_endpoint, log_id).await?,
+        (false, None) => return Err("either --log-id or --create-tree must be specified".into()),
     };
-    info!(log_id = syncer.log_id(), "connected to Trillian log");
+    info!(
+        log_id = backend.log_id(),
+        endpoint = args.trillian_endpoint,
+        "connected to Trillian"
+    );
 
-    // 2. Set up Jolt prover + verifier (expensive one-time preprocessing).
-    //
-    // Two modes:
-    //   a) --precompiled-elf <dir>  →  load pre-built ELF files (Docker / prod)
-    //   b) default                  →  compile guest via `jolt` CLI (local dev)
-    let (jolt_prover, verifier) = if let Some(ref elf_dir) = args.precompiled_elf {
-        info!(?elf_dir, "loading pre-compiled guest ELF...");
-        build_from_precompiled_elf(elf_dir)?
-    } else {
-        info!(
-            target_dir = args.guest_target_dir,
-            "compiling guest program via jolt CLI (this may take a while)..."
-        );
-        build_from_jolt_compile(&args.guest_target_dir)?
+    // Jolt prover and verifier (expensive one-time preprocessing).
+    let (jolt_prover, verifier) = match &args.precompiled_elf {
+        Some(elf_dir) => {
+            info!(?elf_dir, "loading pre-compiled guest ELF...");
+            build_from_precompiled_elf(elf_dir)?
+        }
+        None => {
+            info!(
+                target_dir = args.guest_target_dir,
+                "compiling guest via jolt CLI..."
+            );
+            build_from_jolt_compile(&args.guest_target_dir)?
+        }
     };
     info!("Jolt prover and verifier ready");
 
-    // 3. Open the proof store.
-    info!(path = args.store_path, "opening proof store...");
-    let store = SqliteProofStore::open(&args.store_path)
-        .map_err(|e| format!("failed to open proof store: {e}"))?;
-    info!(count = store.count().unwrap_or(0), "proof store ready");
+    let store = SqliteStore::open(&args.store_path)
+        .map_err(|e| format!("failed to open store {}: {e}", args.store_path))?;
+    info!(path = args.store_path, "store ready");
 
-    // 4. Open the job store.
-    info!(path = args.job_store_path, "opening job store...");
-    let job_store = SqliteJobStore::open(&args.job_store_path)
-        .map_err(|e| format!("failed to open job store: {e}"))?;
-    info!("job store ready");
+    let node = Arc::new(Node::new(
+        backend.clone(),
+        backend,
+        store,
+        JoltProver::new(jolt_prover),
+    ));
+    let health = Arc::new(Health::default());
+    tokio::spawn(run_worker(
+        Arc::clone(&node),
+        Arc::clone(&health),
+        Duration::from_millis(args.worker_poll_ms),
+    ));
 
-    // 5. Build the gRPC service.
-    let service = ArborService::new(syncer, verifier, jolt_prover, store, job_store);
+    let http_addr: std::net::SocketAddr = args.http_listen.parse()?;
+    let router = axum::Router::new()
+        .route("/healthz", get(healthz))
+        .route("/metrics", get(|| async { metrics_text() }))
+        .with_state(health);
+    let http_listener = tokio::net::TcpListener::bind(http_addr).await?;
+    info!(%http_addr, "serving /healthz and /metrics");
+    tokio::spawn(async move { axum::serve(http_listener, router).await });
 
-    // 6. Spawn the background prover worker.
-    let poll_interval = Duration::from_secs(args.worker_poll_interval);
-    spawn_prover_worker(&service, poll_interval);
-
-    // 7. Start the gRPC server.
     let addr = args.listen.parse()?;
     info!(%addr, "starting Arbor gRPC server");
     Server::builder()
-        .add_service(ArborServer::new(service))
+        .add_service(ArborServer::new(ArborService::new(node, verifier)))
         .serve(addr)
         .await?;
-
     Ok(())
+}
+
+async fn healthz(State(health): State<Arc<Health>>) -> (StatusCode, String) {
+    match health.check(now_ms()) {
+        Ok(()) => (StatusCode::OK, "ok\n".into()),
+        Err(reason) => (StatusCode::SERVICE_UNAVAILABLE, format!("{reason}\n")),
+    }
+}
+
+fn metrics_text() -> String {
+    arbor_metrics::encode()
 }
 
 // ---------------------------------------------------------------------------
@@ -232,99 +246,4 @@ where
 
     let jolt_prover: BoxedProverFn = Box::new(guest::build_prover_prove_append(program, prover_pp));
     Ok((jolt_prover, verifier))
-}
-
-// ---------------------------------------------------------------------------
-// Background prover worker
-// ---------------------------------------------------------------------------
-
-/// Spawn a background tokio task that polls the job store for pending jobs
-/// and runs the Jolt prover for each one.
-fn spawn_prover_worker(service: &ArborService, poll_interval: Duration) {
-    let job_store = Arc::clone(service.job_store());
-    let proof_store = Arc::clone(service.proof_store());
-    let jolt_prover = Arc::clone(service.jolt_prover());
-
-    info!(?poll_interval, "starting background prover worker");
-
-    tokio::spawn(async move {
-        loop {
-            match job_store.claim_next_pending() {
-                Ok(Some(job_id)) => {
-                    info!(job_id = %job_id, "background worker claimed job");
-                    process_job(&job_id, &job_store, &proof_store, &jolt_prover).await;
-                }
-                Ok(None) => {
-                    // No pending jobs — sleep and retry.
-                }
-                Err(e) => {
-                    error!(error = %e, "background worker failed to poll job store");
-                }
-            }
-            tokio::time::sleep(poll_interval).await;
-        }
-    });
-}
-
-/// Process a single job: read the input, run the prover, store the proof.
-async fn process_job(
-    job_id: &str,
-    job_store: &Arc<dyn JobStore>,
-    proof_store: &Arc<dyn ProofStore>,
-    jolt_prover: &Arc<arbor_server::ProverFn>,
-) {
-    // 1. Read the prepared input.
-    let input = match job_store.get_job_input(job_id) {
-        Ok(input) => input,
-        Err(e) => {
-            error!(job_id, error = %e, "failed to read job input");
-            let _ = job_store.mark_failed(job_id, &format!("failed to read input: {e}"));
-            return;
-        }
-    };
-
-    // 2. Run the Jolt prover (CPU-intensive).
-    let jolt_prover = Arc::clone(jolt_prover);
-    let job_id_owned = job_id.to_string();
-
-    let result = tokio::task::spawn_blocking(move || {
-        info!(job_id = %job_id_owned, "running Jolt prover...");
-        let (statement, jolt_proof, _io_device) = jolt_prover(jolt_sdk::PrivateInput::new(input));
-        create_append_proof(statement, &jolt_proof)
-    })
-    .await;
-
-    let append_proof = match result {
-        Ok(Ok(proof)) => proof,
-        Ok(Err(e)) => {
-            error!(job_id, error = %e, "proof creation failed");
-            let _ = job_store.mark_failed(job_id, &format!("proof creation failed: {e}"));
-            return;
-        }
-        Err(e) => {
-            error!(job_id, error = %e, "prover task panicked");
-            let _ = job_store.mark_failed(job_id, &format!("prover task panicked: {e}"));
-            return;
-        }
-    };
-
-    // 3. Store the proof.
-    if let Err(e) = proof_store.put(&append_proof) {
-        error!(job_id, error = %e, "failed to store proof");
-        let _ = job_store.mark_failed(job_id, &format!("failed to store proof: {e}"));
-        return;
-    }
-
-    // 4. Mark the job as completed.
-    if let Err(e) = job_store.mark_completed(job_id) {
-        error!(job_id, error = %e, "failed to mark job completed");
-        return;
-    }
-
-    info!(
-        job_id,
-        old_size = append_proof.statement.tree_size_old,
-        new_size = append_proof.statement.tree_size_new,
-        "background worker completed job"
-    );
 }
