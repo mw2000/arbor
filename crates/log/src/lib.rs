@@ -24,8 +24,22 @@ pub const LEAVES_PER_QUEUE_MAX: usize = 1024;
 /// Largest leaf, in bytes, the engine accepts or queues.
 pub const LEAF_BYTES_MAX: usize = 64 * 1024;
 
-/// A tree head the log committed to.
+/// Most cosigners a [`SignedRoot`] records.
+pub const COSIGNERS_MAX: usize = 64;
+
+/// A witness that cosigned a tree head, and the backend verified it against a key it trusts.
 #[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Cosigner {
+    /// The witness's key name, such as `witness.example/w1`.
+    pub name: String,
+    /// The signed-note key ID of the witness key that verified.
+    pub key_id: u32,
+    /// When the witness cosigned, in seconds since the Unix epoch.
+    pub timestamp_s: u64,
+}
+
+/// A tree head the log committed to.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct SignedRoot {
     /// Number of leaves in the tree.
     pub tree_size: u64,
@@ -36,6 +50,10 @@ pub struct SignedRoot {
     /// The exact bytes the log signed (Trillian `LogRootV1`, a tlog checkpoint note, ...),
     /// kept so an auditor can recheck the signature.
     pub signed_bytes: Vec<u8>,
+    /// Witnesses whose cosignatures over this root the backend verified against trusted keys
+    /// (at most [`COSIGNERS_MAX`]). Empty for backends without witnesses, such as Trillian.
+    /// Receipts can record these to show who vouched for the root.
+    pub cosigners: Vec<Cosigner>,
 }
 
 /// Errors a backend reports.

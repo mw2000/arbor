@@ -96,6 +96,7 @@ impl LogBackend for TrillianBackend {
             root_hash: hash_from_bytes(&root.root_hash)?,
             timestamp_ns: root.timestamp_nanos,
             signed_bytes: signed.log_root,
+            cosigners: Vec::new(),
         })
     }
 

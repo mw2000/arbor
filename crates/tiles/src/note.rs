@@ -14,6 +14,7 @@ use sha2::{Digest, Sha256};
 pub const NOTE_BYTES_MAX: usize = 128 * 1024;
 /// Most signature lines accepted on one note. The spec requires at least 16.
 pub const NOTE_SIGNATURES_MAX: usize = 32;
+const _: () = assert!(NOTE_SIGNATURES_MAX <= arbor_log::COSIGNERS_MAX);
 /// Longest key name accepted, in bytes (the cosigner name limit).
 pub const KEY_NAME_BYTES_MAX: usize = 255;
 /// Longest signature accepted after its 4-byte key ID (ML-DSA-44 plus a timestamp).
@@ -25,6 +26,11 @@ const SIGNATURE_PREFIX: &str = "\u{2014} ";
 pub const SIGNATURE_TYPE_ED25519: u8 = 0x01;
 pub const SIGNATURE_TYPE_COSIGNATURE_ED25519: u8 = 0x04;
 pub const SIGNATURE_TYPE_RFC6962: u8 = 0x05;
+pub const SIGNATURE_TYPE_COSIGNATURE_MLDSA44: u8 = 0x06;
+
+/// ML-DSA-44 public key and signature sizes (FIPS 204).
+pub const MLDSA44_PUBLIC_KEY_BYTES: usize = 1312;
+pub const MLDSA44_SIGNATURE_BYTES: usize = 2420;
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum NoteError {
@@ -190,6 +196,10 @@ pub enum KeyAlgorithm {
     CosignatureEd25519(ed25519_dalek::VerifyingKey),
     /// 0x05: RFC 6962 `TreeHeadSignature` with ECDSA P-256, used by Static CT logs.
     Rfc6962Ecdsa(p256::ecdsa::VerifyingKey),
+    /// 0x06: timestamped ML-DSA-44 checkpoint cosignature over `subtree/v1`.
+    /// Holds the 1312-byte public key.
+    #[cfg(feature = "ml-dsa")]
+    CosignatureMlDsa44(Box<[u8]>),
 }
 
 /// A trusted key: name, key ID, and algorithm with public key.
@@ -228,6 +238,10 @@ impl VerifierKey {
             SIGNATURE_TYPE_ED25519 => KeyAlgorithm::Ed25519(parse_ed25519(public_key)?),
             SIGNATURE_TYPE_COSIGNATURE_ED25519 => {
                 KeyAlgorithm::CosignatureEd25519(parse_ed25519(public_key)?)
+            }
+            #[cfg(feature = "ml-dsa")]
+            SIGNATURE_TYPE_COSIGNATURE_MLDSA44 => {
+                KeyAlgorithm::CosignatureMlDsa44(parse_mldsa44(public_key)?)
             }
             other => return Err(KeyError::UnsupportedType(other)),
         };
@@ -269,6 +283,54 @@ impl VerifierKey {
         })
     }
 
+    /// An ML-DSA-44 cosigner key (type 0x06) with the recommended key ID.
+    #[cfg(feature = "ml-dsa")]
+    pub fn cosignature_mldsa44(name: &str, public_key: &[u8]) -> Result<VerifierKey, KeyError> {
+        if !is_valid_key_name(name) {
+            return Err(KeyError::InvalidKeyName);
+        }
+        let algorithm = KeyAlgorithm::CosignatureMlDsa44(parse_mldsa44(public_key)?);
+        let key_id = key_id(name, SIGNATURE_TYPE_COSIGNATURE_MLDSA44, public_key);
+        Ok(VerifierKey {
+            name: name.to_string(),
+            key_id,
+            algorithm,
+        })
+    }
+
+    /// The `name+hex(id)+base64(type||key)` encoding of this key, for
+    /// cosigner (0x04, 0x06) and Ed25519 log (0x01) keys.
+    pub fn to_vkey(&self) -> Option<String> {
+        let (signature_type, public_key): (u8, &[u8]) = match &self.algorithm {
+            KeyAlgorithm::Ed25519(key) => (SIGNATURE_TYPE_ED25519, key.as_bytes()),
+            KeyAlgorithm::CosignatureEd25519(key) => {
+                (SIGNATURE_TYPE_COSIGNATURE_ED25519, key.as_bytes())
+            }
+            #[cfg(feature = "ml-dsa")]
+            KeyAlgorithm::CosignatureMlDsa44(key) => (SIGNATURE_TYPE_COSIGNATURE_MLDSA44, key),
+            KeyAlgorithm::Rfc6962Ecdsa(_) => return None,
+        };
+        let mut material = Vec::with_capacity(1 + public_key.len());
+        material.push(signature_type);
+        material.extend_from_slice(public_key);
+        Some(format!(
+            "{}+{:08x}+{}",
+            self.name,
+            self.key_id,
+            BASE64.encode(material)
+        ))
+    }
+
+    /// Whether this is a witness cosigner key (types 0x04 and 0x06).
+    pub fn is_cosigner(&self) -> bool {
+        match &self.algorithm {
+            KeyAlgorithm::CosignatureEd25519(_) => true,
+            #[cfg(feature = "ml-dsa")]
+            KeyAlgorithm::CosignatureMlDsa44(_) => true,
+            KeyAlgorithm::Ed25519(_) | KeyAlgorithm::Rfc6962Ecdsa(_) => false,
+        }
+    }
+
     /// A Static CT log key (type 0x05) from its DER SubjectPublicKeyInfo, as
     /// published in CT log lists. The key ID commits to the RFC 6962 LogID.
     pub fn rfc6962(name: &str, spki_der: &[u8]) -> Result<VerifierKey, KeyError> {
@@ -291,6 +353,14 @@ impl VerifierKey {
     pub fn matches(&self, signature: &NoteSignature) -> bool {
         self.name == signature.name && self.key_id == signature.key_id
     }
+}
+
+#[cfg(feature = "ml-dsa")]
+fn parse_mldsa44(public_key: &[u8]) -> Result<Box<[u8]>, KeyError> {
+    if public_key.len() != MLDSA44_PUBLIC_KEY_BYTES {
+        return Err(KeyError::InvalidPublicKey);
+    }
+    Ok(public_key.into())
 }
 
 fn parse_ed25519(public_key: &[u8]) -> Result<ed25519_dalek::VerifyingKey, KeyError> {

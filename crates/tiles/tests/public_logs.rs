@@ -77,6 +77,10 @@ async fn sigstore_rekor_v2_with_witness_quorum() {
     exercise(&log).await;
     let checkpoint = log.latest_checkpoint().unwrap();
     assert!(checkpoint.cosignatures.len() >= 2);
+    let root = log.latest_root().await.unwrap();
+    let names: Vec<&str> = root.cosigners.iter().map(|c| c.name.as_str()).collect();
+    assert!(names.contains(&"witness.stagemole.eu"), "{names:?}");
+    assert!(root.cosigners.iter().all(|c| c.timestamp_s > 1_700_000_000));
 }
 
 #[tokio::test]

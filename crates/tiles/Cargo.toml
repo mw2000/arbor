@@ -5,13 +5,17 @@ edition = "2021"
 description = "C2SP tlog-tiles client: signed notes, checkpoints, witness cosignatures, tiles, and proofs"
 
 [features]
-default = ["http"]
+default = ["http", "ml-dsa"]
 # HTTP fetcher (reqwest + rustls). Disable for simulation-only or embedded use.
 http = ["dep:reqwest", "dep:futures-util"]
+# ML-DSA-44 cosignatures (signature type 0x06) via aws-lc-rs, whose ML-DSA is
+# part of the FIPS 140-3 validated AWS-LC module. Needs a C compiler and cmake.
+ml-dsa = ["dep:aws-lc-rs"]
 
 [dependencies]
 arbor-core = { path = "../core" }
 arbor-log = { path = "../log" }
+aws-lc-rs = { version = "1.19", optional = true }
 base64 = "0.22"
 ed25519-dalek = "2"
 p256 = { version = "0.13", default-features = false, features = ["ecdsa", "pkcs8", "std"] }

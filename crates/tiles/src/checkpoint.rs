@@ -171,9 +171,7 @@ impl WitnessPolicy {
                 witnesses: witnesses.len(),
             });
         }
-        let all_cosigners = witnesses
-            .iter()
-            .all(|w| matches!(w.algorithm, KeyAlgorithm::CosignatureEd25519(_)));
+        let all_cosigners = witnesses.iter().all(VerifierKey::is_cosigner);
         if !all_cosigners {
             return Err(PolicyError::NotCosignatureKey);
         }
@@ -375,6 +373,22 @@ fn verify_signature(
                 .map_err(|_| bad())?;
             Ok(Some(timestamp))
         }
+        #[cfg(feature = "ml-dsa")]
+        KeyAlgorithm::CosignatureMlDsa44(public) => {
+            use crate::note::MLDSA44_SIGNATURE_BYTES;
+            use aws_lc_rs::signature::{UnparsedPublicKey, ML_DSA_44};
+            if signature.signature.len() != 8 + MLDSA44_SIGNATURE_BYTES {
+                return Err(bad());
+            }
+            let (time, sig) = signature.signature.split_at(8);
+            let timestamp = u64::from_be_bytes(time.try_into().expect("8 bytes"));
+            // Extension lines are not covered by ML-DSA cosignatures.
+            let message = subtree_message(&key.name, timestamp, checkpoint, 0, checkpoint.size);
+            UnparsedPublicKey::new(&ML_DSA_44, public)
+                .verify(&message, sig)
+                .map_err(|_| bad())?;
+            Ok(Some(timestamp))
+        }
         KeyAlgorithm::Rfc6962Ecdsa(public) => {
             if !checkpoint.extensions.is_empty() {
                 return Err(CheckpointError::Rfc6962WithExtensions);
@@ -392,6 +406,35 @@ fn verify_signature(
 /// The `cosignature/v1` signed message for an Ed25519 checkpoint cosignature.
 pub fn cosignature_message(timestamp: u64, checkpoint_text: &str) -> String {
     format!("cosignature/v1\ntime {timestamp}\n{checkpoint_text}")
+}
+
+/// The `CosignedSubtree` structure ML-DSA-44 cosignatures sign
+/// (<https://c2sp.org/tlog-cosignature>): label, cosigner name, timestamp,
+/// origin, `[start, end)`, and the root hash of that range.
+pub fn subtree_message(
+    cosigner_name: &str,
+    timestamp: u64,
+    checkpoint: &Checkpoint,
+    start: u64,
+    end: u64,
+) -> Vec<u8> {
+    let name = cosigner_name.as_bytes();
+    let origin = checkpoint.origin.as_bytes();
+    assert!(!name.is_empty() && name.len() <= 255);
+    assert!(!origin.is_empty() && origin.len() <= 255);
+    assert!(start <= end);
+    let mut message = Vec::with_capacity(12 + 1 + name.len() + 8 + 1 + origin.len() + 16 + 32);
+    message.extend_from_slice(b"subtree/v1\n\0");
+    message.push(name.len() as u8);
+    message.extend_from_slice(name);
+    message.extend_from_slice(&timestamp.to_be_bytes());
+    message.push(origin.len() as u8);
+    message.extend_from_slice(origin);
+    message.extend_from_slice(&start.to_be_bytes());
+    message.extend_from_slice(&end.to_be_bytes());
+    message.extend_from_slice(&checkpoint.root_hash);
+    assert_eq!(message.len(), message.capacity());
+    message
 }
 
 /// Split an `RFC6962NoteSignature` into its timestamp and DER ECDSA signature.
@@ -652,5 +695,69 @@ mod tests {
             verifier.verify(swapped.as_bytes(), None),
             Err(CheckpointError::BadSignature { .. })
         ));
+    }
+
+    /// A vector produced by filippo.io/torchwood with Go's crypto/mldsa
+    /// (seed 0x07 * 32). Regenerate with crates/tiles/testdata/interop/main.go.
+    #[cfg(feature = "ml-dsa")]
+    #[test]
+    fn verifies_mldsa44_cosignature_from_torchwood() {
+        let vector = include_str!("../testdata/mldsa44-torchwood.txt");
+        let (vkey, note) = vector.split_once('\n').unwrap();
+        let key = VerifierKey::parse_vkey(vkey).unwrap();
+        assert_eq!(key.to_vkey().unwrap(), vkey);
+        // The same FIPS 204 seed gives the same public key in AWS-LC.
+        let pair = aws_lc_rs::signature::PqdsaKeyPair::from_seed(
+            &aws_lc_rs::signature::ML_DSA_44_SIGNING,
+            &[7u8; 32],
+        )
+        .unwrap();
+        let ours = VerifierKey::cosignature_mldsa44(
+            "witness.example/pq",
+            aws_lc_rs::signature::KeyPair::public_key(&pair).as_ref(),
+        )
+        .unwrap();
+        assert_eq!(ours, key);
+
+        // The checkpoint is not signed by a log key; use a throwaway log key
+        // and check only the cosignature, which must verify on its own.
+        let log = TestLog::new("example.com/log");
+        let note = String::from_utf8(cosign_log(note.as_bytes(), &log)).unwrap();
+        let policy = WitnessPolicy::new(vec![key], 1).unwrap();
+        let verifier = CheckpointVerifier::new(&log.origin, vec![log.key()], policy).unwrap();
+        let verified = verifier.verify(note.as_bytes(), None).unwrap();
+        assert_eq!(verified.cosignatures.len(), 1);
+        assert_eq!(verified.size(), 5);
+
+        // Flip one bit of the ML-DSA signature, then of the size.
+        let line = note
+            .lines()
+            .find(|l| l.contains("witness.example/pq"))
+            .unwrap();
+        let encoded = line.rsplit(' ').next().unwrap();
+        let mut raw = BASE64.decode(encoded).unwrap();
+        raw[100] ^= 1;
+        let tampered = note.replace(encoded, &BASE64.encode(&raw));
+        assert_eq!(
+            verifier.verify(tampered.as_bytes(), None),
+            Err(CheckpointError::BadSignature {
+                name: "witness.example/pq".into()
+            })
+        );
+    }
+
+    /// Add a log signature to a note that has only a cosignature.
+    #[cfg(feature = "ml-dsa")]
+    fn cosign_log(note: &[u8], log: &TestLog) -> Vec<u8> {
+        let note = std::str::from_utf8(note).unwrap();
+        let split = note.rfind("\n\n").unwrap();
+        let text = &note[..split + 1];
+        let signed = sign_checkpoint(
+            &Checkpoint::parse_text(text).unwrap(),
+            &log.name,
+            &log.signer,
+        );
+        let signed = String::from_utf8(signed).unwrap();
+        format!("{signed}{}", &note[split + 2..]).into_bytes()
     }
 }

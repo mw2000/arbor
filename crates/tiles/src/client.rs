@@ -12,7 +12,8 @@ use std::sync::Mutex;
 
 use arbor_core::{hash_rfc6962_leaf, verify_consistency, verify_inclusion, CompactRange, Hash};
 use arbor_log::{
-    ConsistencyProof, InclusionProof, LogBackend, LogError, SignedRoot, LEAVES_PER_FETCH_MAX,
+    ConsistencyProof, Cosigner, InclusionProof, LogBackend, LogError, SignedRoot, COSIGNERS_MAX,
+    LEAVES_PER_FETCH_MAX,
 };
 
 use crate::checkpoint::{CheckpointVerifier, VerifiedCheckpoint};
@@ -316,11 +317,22 @@ impl<F: Fetcher> LogBackend for TileLog<F> {
         let timestamp_ns = checkpoint
             .log_timestamp_ms
             .map_or(0, |ms| ms.saturating_mul(1_000_000));
+        let cosigners: Vec<Cosigner> = checkpoint
+            .cosignatures
+            .iter()
+            .map(|c| Cosigner {
+                name: c.name.clone(),
+                key_id: c.key_id,
+                timestamp_s: c.timestamp,
+            })
+            .collect();
+        assert!(cosigners.len() <= COSIGNERS_MAX);
         Ok(SignedRoot {
             tree_size: checkpoint.size(),
             root_hash: *checkpoint.root_hash(),
             timestamp_ns,
             signed_bytes: checkpoint.note,
+            cosigners,
         })
     }
 
