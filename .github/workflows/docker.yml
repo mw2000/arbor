@@ -15,6 +15,8 @@ on:
       - "crates/tiles/**"
       - "crates/witness/**"
       - ".github/workflows/docker.yml"
+      - "apps/explorer/**"
+      - "crates/log/**"
       # The bank demo (below) runs the CLI and both guests on every format.
       - "crates/core/**"
       - "crates/policy/**"
@@ -55,6 +57,13 @@ jobs:
           cache-to: type=gha,mode=max
       - name: Start the stack
         run: docker compose -f etc/docker/docker-compose.examples.yml up -d --wait --wait-timeout 600
+      # The stack includes Arbor Explorer on :8080, with proofs and receipts from explorer-demo.
+      # Headless Chromium drives the page: one Jolt proof and one receipt (with its ZK step)
+      # must verify in the browser under the pinned key, and a tampered receipt must fail.
+      - name: Explorer smoke test (headless Chromium)
+        run: |
+          npm ci --prefix apps/explorer/smoke
+          CHROME="$(command -v google-chrome)" node apps/explorer/smoke/smoke.mjs http://localhost:8080/
       - name: Install protoc
         run: sudo apt-get update -qq && sudo apt-get install -y -qq protobuf-compiler libprotobuf-dev
       - run: rustup toolchain install

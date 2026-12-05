@@ -1,0 +1,9 @@
+{
+  "name": "arbor-explorer-smoke",
+  "private": true,
+  "type": "module",
+  "description": "Headless Chromium smoke test for Arbor Explorer (see smoke.mjs)",
+  "dependencies": {
+    "puppeteer-core": "26.0.0"
+  }
+}

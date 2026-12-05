@@ -32,7 +32,10 @@ docker compose -f etc/docker/docker-compose.examples.yml up -d --wait explorer
   accept and reject.
 - `apps/explorer/server` (`arbor-explorer`): static files plus a relay for the
   log, witnesses, service (gRPC and metrics), proof files, and the verifier key.
-  A poller records each new checkpoint and attestation note (bounded history).
+  A poller records each new checkpoint and attestation note (at most 1,024),
+  saved to `--history-path` so a restart keeps what the log and witnesses no
+  longer serve. The saved file is replaced atomically and bounded on load; the
+  page verifies every note in it like a freshly fetched one.
 - `apps/explorer/web`: the page. `apps/explorer/build-wasm.sh` builds both
   modules (separately, so explorer.wasm does not pick up wasm-bindgen imports).
 - `apps/explorer/demo.sh`: proves two policy-checked bank batches onto a tile
@@ -65,10 +68,21 @@ docker compose -f etc/docker/docker-compose.examples.yml up -d --wait explorer
 `zk.wasm` uses about 28 MiB of wasm memory. Jolt builds for wasm32 with no
 upstream patches.
 
+## Smoke test
+
+`apps/explorer/smoke/smoke.mjs` drives the page in headless Chromium: one Jolt
+proof and one receipt (with its ZK step) must verify under the pinned key, and a
+tampered receipt must fail. The Docker workflow runs it against the stack:
+
+```sh
+npm ci --prefix apps/explorer/smoke
+CHROME=$(command -v google-chrome) node apps/explorer/smoke/smoke.mjs http://localhost:8080/
+```
+
 ## Limits
 
-- ML-DSA-44 cosignatures are shown but not checked in the browser (no wasm
-  build of the verifier yet), so they cannot count toward the quorum there.
+- ML-DSA-44 cosignatures are shown but not checked in the browser, and never
+  count toward the quorum there: Arbor verifies ML-DSA only with aws-lc, which
+  does not build for WebAssembly. The page says so where they appear.
 - Receipt lookup by job ID trusts the service to return the receipt; the
   browser then checks it like a pasted one.
-- History lives in the server's memory and restarts empty.
