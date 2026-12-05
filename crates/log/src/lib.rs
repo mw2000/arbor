@@ -126,6 +126,13 @@ pub trait LogWriter: Send + Sync {
     /// should deduplicate identical leaf values (Trillian does) or document that they do not.
     ///
     /// Callers pass at most [`LEAVES_PER_QUEUE_MAX`] leaves of at most [`LEAF_BYTES_MAX`] each.
+    ///
+    /// Order: the leaves of one call must be sequenced in the order given. A policed Arbor log
+    /// sends one call at a time and waits until its leaves are in the log before the next, so
+    /// log order equals admission order; a writer that reorders one call's leaves makes the
+    /// node halt that log (an out-of-order incident). A policed log also needs deduplication:
+    /// the node resends after crashes and timeouts, and a second copy of a leaf is a foreign
+    /// leaf there.
     fn queue_leaves(&self, leaves: &[Vec<u8>])
         -> impl Future<Output = Result<(), LogError>> + Send;
 }

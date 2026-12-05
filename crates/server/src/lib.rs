@@ -104,11 +104,18 @@ pub fn now_ms() -> u64 {
 pub struct Health {
     last_sync_ok_ms: AtomicU64,
     log_misbehaved: AtomicBool,
+    /// Why a policed log halted, if it did.
+    incident: std::sync::Mutex<Option<String>>,
 }
 
 impl Health {
     /// `Ok` when the last sync succeeded recently and the log never contradicted itself.
     pub fn check(&self, now_ms: u64) -> Result<(), String> {
+        if let Some(incident) = self.incident.lock().expect("health lock").as_ref() {
+            return Err(format!(
+                "policed log halted: {incident}; see incidents_total"
+            ));
+        }
         if self.log_misbehaved.load(Ordering::Relaxed) {
             return Err("log contradicted verified history; see root_mismatches_total".into());
         }
@@ -165,6 +172,9 @@ where
                 continue;
             }
             Ok(SyncOutcome::Mismatch(_)) => health.log_misbehaved.store(true, Ordering::Relaxed),
+            Ok(SyncOutcome::Halted(incident)) => {
+                *health.incident.lock().expect("health lock") = Some(format!("{incident:?}"));
+            }
             Ok(_) => health.last_sync_ok_ms.store(now_ms(), Ordering::Relaxed),
             Err(error) => step_failed("sync", &error),
         }
@@ -290,6 +300,10 @@ fn node_status(error: NodeError) -> Status {
     match error {
         NodeError::Invalid(message) => Status::invalid_argument(message),
         NodeError::NotReady(message) => Status::failed_precondition(message),
+        NodeError::PolicyRejected(message) => {
+            Status::invalid_argument(format!("policy rejects the submission: {message}"))
+        }
+        NodeError::Halted(message) => Status::unavailable(format!("log halted: {message}")),
         NodeError::Log(error) => log_status(error),
         NodeError::Store(error) => store_status(error),
     }

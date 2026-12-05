@@ -18,6 +18,15 @@
 //! Proofs cover what the log contains, read back from it, never what a client submitted:
 //! other writers may append concurrently.
 //!
+//! A policed log (configured with a policy) is exclusive and admission-controlled. The node is
+//! its only writer and its sequencer: [`Node::submit`] checks the full policy natively against
+//! the speculative state (the checkpoint's state plus every admitted, not-yet-synced entry, in
+//! admission order) and durably admits or rejects the whole submission before anything reaches
+//! the log. [`Node::requeue_step`] then sends admitted submissions one at a time, each only
+//! after everything admitted before it is in the log, so log order is admission order. Sync
+//! treats any other leaf, any reordering, and any policy rejection as an [`Incident`]: it halts
+//! without committing, so a policed log never has an unproven gap.
+//!
 //! Entries stay private. [`Node::submit`] stores each entry with a caller-supplied random nonce
 //! and sends only `commit_entry(nonce, entry)` to the log. A proof job never mixes our entries
 //! with other writers' leaves: a run of our commitments is proved in committed mode (the
@@ -32,7 +41,7 @@ use arbor_core::{
     EntriesNew, EntryReceipt, Hash, LeafMode, Nonce, PolicyWitness,
 };
 use arbor_log::{LogBackend, LogError, LogWriter, LEAF_BYTES_MAX, LEAVES_PER_FETCH_MAX};
-use arbor_policy::{Policy, Salt, State, Window};
+use arbor_policy::{check_batch, Policy, Salt, State, Window};
 use arbor_store::engine::SUBMISSION_LEAVES_MAX;
 use arbor_store::{
     Checkpoint, LeafMatch, PolicyCursor, ProofJob, ProofJobState, Store, StoreError, Submission,
@@ -122,7 +131,7 @@ impl NodeConfig {
 struct PolicyStep {
     witness: Option<PolicyWitness>,
     cursor_after: Option<PolicyCursor>,
-    /// Set when the policy rejects the job's entries; the job fails.
+    /// Set when the policy rejects the job's entries: an incident, since admission checked them.
     rejection: Option<String>,
 }
 
@@ -141,6 +150,38 @@ pub enum NodeError {
     Invalid(String),
     #[error("not ready: {0}")]
     NotReady(String),
+    /// The policy rejects the submission; nothing was stored or sent.
+    #[error("policy rejects the submission: {0}")]
+    PolicyRejected(String),
+    /// The log is halted after an incident; no submission is admitted until an operator acts.
+    #[error("log halted: {0}")]
+    Halted(String),
+}
+
+/// A policed log broke the node's exclusive, ordered ownership. The node halts that log: it
+/// commits nothing past the last verified checkpoint, so no proof chain ever has a gap.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Incident {
+    /// A leaf the node did not admit, from another writer.
+    ForeignLeaf { log_index: u64 },
+    /// One of our leaves, but not the one admitted next.
+    OutOfOrder { log_index: u64 },
+    /// The policy rejects admitted entries at sync time. Admission makes this impossible unless
+    /// the policy engine's admission and proving verdicts diverge, or the configuration changed.
+    PolicyRejected { size_old: u64, reason: String },
+    /// Stored admitted entries no longer pass the policy on restart (configuration changed).
+    AdmissionDiverged { reason: String },
+}
+
+impl Incident {
+    pub fn kind(&self) -> &'static str {
+        match self {
+            Incident::ForeignLeaf { .. } => "foreign_leaf",
+            Incident::OutOfOrder { .. } => "out_of_order",
+            Incident::PolicyRejected { .. } => "policy_rejected",
+            Incident::AdmissionDiverged { .. } => "admission_diverged",
+        }
+    }
 }
 
 /// How the log misbehaved. Each is a signed statement that contradicts verified history.
@@ -172,6 +213,8 @@ pub enum SyncOutcome {
     NoProgress,
     /// The log contradicted itself. Nothing changed; the checkpoint stays at verified history.
     Mismatch(Mismatch),
+    /// A policed log broke exclusivity, order, or policy. Nothing changed, and the node halts.
+    Halted(Incident),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -190,6 +233,13 @@ pub struct Node<L, W, S, P> {
     /// When each open submission was last sent to the log. Lost on restart, which makes the
     /// first requeue step resend everything unsequenced: at-least-once delivery.
     queued_ms: Mutex<BTreeMap<String, u64>>,
+    /// Policed logs: the speculative policy state. `None` until loaded from the store, and
+    /// again after a failed admission write, whose effect is then unknown. Sync holds this lock
+    /// while it commits, so a reload sees the checkpoint and submissions consistently.
+    speculative: Mutex<Option<State>>,
+    /// Policed logs: the incident that halted the log. In memory only; the next sync after a
+    /// restart detects it again from the log's contents.
+    halted: Mutex<Option<Incident>>,
 }
 
 impl<L: LogBackend, W: LogWriter, S: Store, P: Prover> Node<L, W, S, P> {
@@ -202,7 +252,26 @@ impl<L: LogBackend, W: LogWriter, S: Store, P: Prover> Node<L, W, S, P> {
             prover,
             config,
             queued_ms: Mutex::new(BTreeMap::new()),
+            speculative: Mutex::new(None),
+            halted: Mutex::new(None),
         }
+    }
+
+    /// The incident that halted this log, if any.
+    pub fn incident(&self) -> Option<Incident> {
+        self.halted.lock().expect("halted lock").clone()
+    }
+
+    /// Policed logs: the policy state after every admitted entry (loading it if needed).
+    pub fn speculative_state(&self) -> Result<Option<State>, NodeError> {
+        let Some(config) = &self.config.policy else {
+            return Ok(None);
+        };
+        let mut speculative = self.speculative.lock().expect("speculative lock");
+        if speculative.is_none() {
+            *speculative = Some(self.speculative_rebuild(config)?);
+        }
+        Ok(speculative.clone())
     }
 
     pub fn log(&self) -> &L {
@@ -221,6 +290,10 @@ impl<L: LogBackend, W: LogWriter, S: Store, P: Prover> Node<L, W, S, P> {
     /// Durably record a submission, then send its commitments to the log. `nonces` must be
     /// fresh uniform randomness, one per entry (the service reads the OS CSPRNG; the simulator
     /// a seeded PRNG). A failed send is not an error: [`Node::requeue_step`] retries.
+    ///
+    /// On a policed log the submission is first checked against the speculative state and
+    /// rejected whole with [`NodeError::PolicyRejected`], or admitted; it is not sent here but
+    /// by [`Node::requeue_step`], in admission order.
     #[instrument(skip_all, fields(job_id = id, entries = entries.len()))]
     pub async fn submit(
         &self,
@@ -246,10 +319,89 @@ impl<L: LogBackend, W: LogWriter, S: Store, P: Prover> Node<L, W, S, P> {
             created_ms: now_ms,
             state: SubmissionState::Pending,
         };
+        if let Some(config) = &self.config.policy {
+            self.admit(config, &submission, &entries)?;
+            metrics::JOBS_SUBMITTED.inc();
+            return Ok(());
+        }
         self.store.submission_create(&submission, &entries)?;
         metrics::JOBS_SUBMITTED.inc();
         self.send(id, &submission.leaves, now_ms).await;
         Ok(())
+    }
+
+    /// Check a submission against the speculative state and durably admit it, under the
+    /// admission lock so admission order is total.
+    fn admit(
+        &self,
+        config: &PolicyConfig,
+        submission: &Submission,
+        entries: &[CommittedEntry],
+    ) -> Result<(), NodeError> {
+        if let Some(incident) = self.incident() {
+            return Err(NodeError::Halted(format!("{incident:?}")));
+        }
+        let mut speculative = self.speculative.lock().expect("speculative lock");
+        if speculative.is_none() {
+            *speculative = Some(self.speculative_rebuild(config)?);
+        }
+        let state = speculative.clone().expect("loaded above");
+        let state_after = match policy_apply(config, state, entries) {
+            Ok(state_after) => state_after,
+            Err(reason) => {
+                metrics::ADMISSION_REJECTIONS.inc();
+                return Err(NodeError::PolicyRejected(reason));
+            }
+        };
+        match self.store.submission_create(submission, entries) {
+            Ok(()) => {
+                *speculative = Some(state_after);
+                Ok(())
+            }
+            Err(error) => {
+                // The write may have applied before failing: reload from the store next time.
+                *speculative = None;
+                Err(error.into())
+            }
+        }
+    }
+
+    /// The checkpoint's policy state plus every admitted entry not yet synced, in admission
+    /// order. Callers hold the speculative lock, which sync also holds while committing.
+    fn speculative_rebuild(&self, config: &PolicyConfig) -> Result<State, NodeError> {
+        let checkpoint = self.checkpoint()?;
+        let mut state = match &checkpoint.policy {
+            Some(cursor) => State::decode(&cursor.state).expect("stored state decodes"),
+            None => State::default(),
+        };
+        for submission in self.store.submissions_open()? {
+            let stored = self.store.submission_entries(submission.index)?;
+            let unsynced: Vec<CommittedEntry> = stored
+                .into_iter()
+                .zip(&submission.log_indexes)
+                .filter(|(_, log_index)| log_index.is_none())
+                .map(|(entry, _)| entry)
+                .collect();
+            if unsynced.is_empty() {
+                continue;
+            }
+            state = policy_apply(config, state, &unsynced).map_err(|reason| {
+                let incident = Incident::AdmissionDiverged {
+                    reason: format!("job {}: {reason}", submission.id),
+                };
+                self.halt(incident.clone());
+                NodeError::Halted(format!("{incident:?}"))
+            })?;
+        }
+        Ok(state)
+    }
+
+    fn halt(&self, incident: Incident) {
+        metrics::INCIDENTS
+            .with_label_values(&[incident.kind()])
+            .inc();
+        error!(?incident, "policed log halted");
+        *self.halted.lock().expect("halted lock") = Some(incident);
     }
 
     async fn send(&self, id: &str, leaves: &[Vec<u8>], now_ms: u64) {
@@ -306,6 +458,12 @@ impl<L: LogBackend, W: LogWriter, S: Store, P: Prover> Node<L, W, S, P> {
             return Ok(SyncOutcome::NoProgress);
         }
         let mut owners = self.leaf_owners(&leaves)?;
+        if self.config.policy.is_some() {
+            if let Some(incident) = self.check_admission_order(local_size, &owners)? {
+                self.halt(incident.clone());
+                return Ok(SyncOutcome::Halted(incident));
+            }
+        }
         let job_leaves = self.job_prefix(&leaves, &owners)?;
         leaves.truncate(job_leaves);
         owners.truncate(job_leaves);
@@ -354,14 +512,14 @@ impl<L: LogBackend, W: LogWriter, S: Store, P: Prover> Node<L, W, S, P> {
             .collect();
         let entries_new = self.entries_new(leaves, &owners)?;
         let policy_step = self.policy_step(&checkpoint, &entries_new, salt_after);
-        let (job_state, job_error) = match &policy_step.rejection {
-            None => (ProofJobState::Pending, None),
-            Some(rejection) => {
-                metrics::POLICY_REJECTIONS.inc();
-                error!(size_old = local_size, size_new, %rejection, "policy rejects synced entries");
-                (ProofJobState::Failed, Some(rejection.clone()))
-            }
-        };
+        if let Some(reason) = policy_step.rejection {
+            let incident = Incident::PolicyRejected {
+                size_old: local_size,
+                reason,
+            };
+            self.halt(incident.clone());
+            return Ok(SyncOutcome::Halted(incident));
+        }
         let commit = SyncCommit {
             checkpoint_size_old: local_size,
             checkpoint: Checkpoint {
@@ -382,12 +540,15 @@ impl<L: LogBackend, W: LogWriter, S: Store, P: Prover> Node<L, W, S, P> {
                     entries_new,
                     policy: policy_step.witness,
                 },
-                state: job_state,
-                error: job_error,
+                state: ProofJobState::Pending,
+                error: None,
             },
             leaf_matches,
         };
-        self.store.commit_sync(&commit)?;
+        {
+            let _admission = self.speculative.lock().expect("speculative lock");
+            self.store.commit_sync(&commit)?;
+        }
         metrics::LOCAL_TREE_SIZE.set(size_new as i64);
         info!(size_old = local_size, size_new, "synced and verified");
         Ok(SyncOutcome::Advanced {
@@ -396,9 +557,8 @@ impl<L: LogBackend, W: LogWriter, S: Store, P: Prover> Node<L, W, S, P> {
         })
     }
 
-    /// The policy witness for a job and the cursor after it. Only our own committed entries are
-    /// checked: foreign leaves are opaque to us, so their jobs carry no policy and leave the
-    /// state where it was. A rejected job keeps the state too, and fails.
+    /// The policy witness for a job and the cursor after it. On a policed log every job is our
+    /// own committed entries (sync halts on anything else).
     fn policy_step(
         &self,
         checkpoint: &Checkpoint,
@@ -413,9 +573,11 @@ impl<L: LogBackend, W: LogWriter, S: Store, P: Prover> Node<L, W, S, P> {
         let Some(config) = &self.config.policy else {
             return unchanged;
         };
-        if entries_new.leaf_mode() == LeafMode::Plain {
-            return unchanged;
-        }
+        assert_eq!(
+            entries_new.leaf_mode(),
+            LeafMode::Committed,
+            "policed jobs are ours"
+        );
         let carry = match &checkpoint.policy {
             Some(cursor) => PolicyCarry {
                 policy_bytes: config.policy_bytes.clone(),
@@ -700,6 +862,11 @@ impl<L: LogBackend, W: LogWriter, S: Store, P: Prover> Node<L, W, S, P> {
     ) -> Result<Option<SubmissionState>, NodeError> {
         assert!(!submission.state.is_terminal());
         if !submission.is_sequenced() {
+            if self.config.policy.is_some() {
+                // Later admissions were checked against this one's entries, so it cannot be
+                // dropped: the sequencer keeps resending it until it is in the log.
+                return Ok(None);
+            }
             let age_ms = now_ms.saturating_sub(submission.created_ms);
             if age_ms < SUBMISSION_DEADLINE_MS {
                 return Ok(None);
@@ -742,10 +909,14 @@ impl<L: LogBackend, W: LogWriter, S: Store, P: Prover> Node<L, W, S, P> {
         }))
     }
 
-    /// Resend unsequenced leaves of submissions last sent at least [`REQUEUE_INTERVAL_MS`] ago
-    /// (or never, since this process started).
+    /// Send leaves the log has not sequenced. Unpoliced logs: resend each submission last sent
+    /// at least [`REQUEUE_INTERVAL_MS`] ago (or never, since this process started). Policed
+    /// logs: see [`Node::sequence_step`].
     #[instrument(skip_all)]
     pub async fn requeue_step(&self, now_ms: u64) -> Result<u64, NodeError> {
+        if self.config.policy.is_some() {
+            return self.sequence_step(now_ms).await;
+        }
         let mut sent_count = 0;
         for submission in self.store.submissions_open()? {
             let last_ms = self
@@ -772,6 +943,83 @@ impl<L: LogBackend, W: LogWriter, S: Store, P: Prover> Node<L, W, S, P> {
         }
         Ok(sent_count)
     }
+
+    /// Policed logs: check that fetched leaves are exactly the next admitted leaves, in
+    /// admission order. `owners` comes from [`Node::leaf_owners`].
+    fn check_admission_order(
+        &self,
+        start: u64,
+        owners: &[Option<(u64, u32)>],
+    ) -> Result<Option<Incident>, NodeError> {
+        let mut expected: Vec<(u64, u32)> = Vec::with_capacity(owners.len());
+        for submission in self.store.submissions_open()? {
+            for (ordinal, log_index) in submission.log_indexes.iter().enumerate() {
+                if expected.len() == owners.len() {
+                    break;
+                }
+                if log_index.is_none() {
+                    expected.push((submission.index, ordinal as u32));
+                }
+            }
+        }
+        for (offset, owner) in owners.iter().enumerate() {
+            let log_index = start + offset as u64;
+            let Some(owner) = owner else {
+                return Ok(Some(Incident::ForeignLeaf { log_index }));
+            };
+            if expected.get(offset) != Some(owner) {
+                return Ok(Some(Incident::OutOfOrder { log_index }));
+            }
+        }
+        Ok(None)
+    }
+
+    /// Policed logs: send the next admitted submission once everything admitted before it is
+    /// in the log, and resend it every [`REQUEUE_INTERVAL_MS`] until it is. Sending one
+    /// submission at a time makes log order equal admission order with any writer that keeps
+    /// one call's leaves in order (see `arbor_log::LogWriter`). Returns 1 if it sent.
+    pub async fn sequence_step(&self, now_ms: u64) -> Result<u64, NodeError> {
+        assert!(self.config.policy.is_some());
+        if self.incident().is_some() {
+            return Ok(0);
+        }
+        let checkpoint = self.checkpoint()?;
+        let signed = self.log.latest_root().await?;
+        if signed.tree_size < checkpoint.tree_size {
+            return Ok(0);
+        }
+        // Leaves past the checkpoint are, in order, the earliest admitted unsynced leaves; sync
+        // halts if they are not.
+        let mut in_log = signed.tree_size - checkpoint.tree_size;
+        for submission in self.store.submissions_open()? {
+            let unsynced: Vec<Vec<u8>> = submission
+                .leaves
+                .iter()
+                .zip(&submission.log_indexes)
+                .filter(|(_, log_index)| log_index.is_none())
+                .map(|(leaf, _)| leaf.clone())
+                .collect();
+            let count = unsynced.len() as u64;
+            if count <= in_log {
+                in_log -= count;
+                continue;
+            }
+            let last_ms = self
+                .queued_ms
+                .lock()
+                .expect("queued lock")
+                .get(&submission.id)
+                .copied();
+            if last_ms.is_some_and(|last_ms| now_ms.saturating_sub(last_ms) < REQUEUE_INTERVAL_MS) {
+                return Ok(0);
+            }
+            let remaining = &unsynced[in_log as usize..];
+            assert!(!remaining.is_empty());
+            self.send(&submission.id, remaining, now_ms).await;
+            return Ok(1);
+        }
+        Ok(0)
+    }
 }
 
 fn validate_submission(id: &str, entries: &[Vec<u8>], nonces: &[Nonce]) -> Result<(), NodeError> {
@@ -795,6 +1043,28 @@ fn validate_submission(id: &str, entries: &[Vec<u8>], nonces: &[Nonce]) -> Resul
     // A programming error, not bad input: the caller draws the nonces.
     assert_eq!(entries.len(), nonces.len(), "one nonce per entry");
     Ok(())
+}
+
+/// Apply a whole submission to the policy state, or explain the first violation.
+/// TODO(policy): switch to `arbor_policy::Checker::apply` once it lands; verdicts are identical.
+fn policy_apply(
+    config: &PolicyConfig,
+    state: State,
+    entries: &[CommittedEntry],
+) -> Result<State, String> {
+    // Salts only shape the commitment, which admission does not need.
+    let salt = [0u8; 32];
+    match check_batch(
+        &config.policy_bytes,
+        state,
+        &salt,
+        &salt,
+        config.window,
+        entries,
+    ) {
+        Ok((_, state_after)) => Ok(state_after),
+        Err(rejection) => Err(format!("{rejection:?}")),
+    }
 }
 
 /// A proof is stored only if its statement is exactly the job's verified log transition.

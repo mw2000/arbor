@@ -46,7 +46,15 @@ impl MemLog {
 
 impl LogWriter for &MemLog {
     async fn queue_leaves(&self, leaves: &[Vec<u8>]) -> Result<(), LogError> {
-        self.queued.lock().unwrap().extend_from_slice(leaves);
+        // Like Trillian, drop leaves identical to one already queued or sequenced.
+        let sequenced = self.leaves.lock().unwrap().clone();
+        let mut queued = self.queued.lock().unwrap();
+        for leaf in leaves {
+            if !sequenced.contains(leaf) && !queued.contains(leaf) {
+                queued.push(leaf.clone());
+            }
+        }
+        drop(queued);
         self.written.lock().unwrap().extend_from_slice(leaves);
         Ok(())
     }
@@ -373,7 +381,7 @@ mod policy {
     use arbor_chain::{check_links, ChainHead, ChainRules, PolicyRequirement};
     use arbor_policy::rules::ledger::{encode_postings, Posting, Side};
     use arbor_policy::{EntryBuilder, LedgerRule, Policy, SignerKey, SignerRule, TimeRule, Window};
-    use arbor_server::node::PolicyConfig;
+    use arbor_server::node::{Incident, NodeError, PolicyConfig};
     use ed25519_dalek::{Signer, SigningKey};
 
     const TAG_POSTINGS: u16 = 1;
@@ -433,65 +441,126 @@ mod policy {
         }
     }
 
+    fn open<'a>(path: &std::path::Path, policy: &Policy, log: &'a MemLog) -> PolicedNode<'a> {
+        Node::new(
+            log,
+            log,
+            SqliteStore::open(path).unwrap(),
+            StubProver,
+            config(policy),
+        )
+    }
+
+    type PolicedNode<'a> = Node<&'a MemLog, &'a MemLog, SqliteStore, StubProver>;
+
+    /// Sequence, integrate, and sync until the log and the node are caught up.
+    async fn drain(node: &PolicedNode<'_>, log: &MemLog, now_ms: u64) {
+        for round in 0..32u8 {
+            node.requeue_step(now_ms).await.unwrap();
+            log.integrate();
+            let outcome = node.sync_step([round + 1; 32]).await.unwrap();
+            while node.prove_step().unwrap() != ProveOutcome::Idle {}
+            if matches!(outcome, SyncOutcome::UpToDate { .. })
+                && log.queued.lock().unwrap().is_empty()
+            {
+                let open = node.store().submissions_open().unwrap();
+                if open.iter().all(|s| s.is_sequenced()) {
+                    break;
+                }
+            }
+        }
+        node.settle_step(now_ms).unwrap();
+    }
+
+    fn statements(node: &PolicedNode<'_>) -> Vec<arbor_core::AppendStatement> {
+        let listings = node.store().proofs().unwrap();
+        listings
+            .iter()
+            .map(|l| {
+                node.store()
+                    .proof(l.size_old, l.size_new)
+                    .unwrap()
+                    .unwrap()
+                    .statement
+            })
+            .collect()
+    }
+
     #[tokio::test]
-    async fn policy_state_chains_across_jobs_and_restarts() {
+    async fn admission_counts_pending_entries_and_survives_restarts() {
         let key = SigningKey::from_bytes(&[1; 32]);
         let policy = policy(&key);
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("arbor.db");
         let log = MemLog::default();
-        // Job 2..4 spends balances job 0..2 created, so it only passes with the chained state.
-        let entries = vec![
-            transfer(&key, 100, ISSUER, 1),
-            transfer(&key, 101, ISSUER, 1),
-            transfer(&key, 102, 1, 2),
-            transfer(&key, 103, 1, 2),
-        ];
 
         {
-            let store = SqliteStore::open(&path).unwrap();
-            let node = Node::new(&log, &log, store, StubProver, config(&policy));
-            node.submit("job-p", entries, nonces(9, 4), 0)
+            let node = open(&path, &policy, &log);
+            // Account 1 has money only once "fund" is admitted; nothing is synced yet.
+            let fund = vec![
+                transfer(&key, 100, ISSUER, 1),
+                transfer(&key, 101, ISSUER, 1),
+            ];
+            node.submit("fund", fund, nonces(1, 2), 0).await.unwrap();
+            // Spending it is admitted against the speculative state: no false rejection.
+            node.submit("spend", vec![transfer(&key, 102, 1, 2)], nonces(2, 1), 0)
                 .await
                 .unwrap();
-            log.integrate();
-            let advanced = node.sync_step([1; 32]).await.unwrap();
+            // Overdrawing is rejected precisely, and nothing is written for it.
+            let error = node
+                .submit("over", vec![transfer(&key, 103, 3, 1)], nonces(3, 1), 0)
+                .await
+                .unwrap_err();
+            assert!(matches!(error, NodeError::PolicyRejected(_)), "{error:?}");
+            assert!(node.store().submission("over").unwrap().is_none());
+            // Admission does not send: the sequencer does, one submission at a time.
+            assert!(log.written.lock().unwrap().is_empty());
+            assert_eq!(node.requeue_step(0).await.unwrap(), 1);
             assert_eq!(
-                advanced,
-                SyncOutcome::Advanced {
-                    size_old: 0,
-                    size_new: 2
-                }
+                log.written.lock().unwrap().len(),
+                2,
+                "only \"fund\" was sent"
             );
-            assert!(node.checkpoint().unwrap().policy.is_some());
-        } // crash: everything not in the store is gone
+            assert_eq!(
+                node.requeue_step(1).await.unwrap(),
+                0,
+                "\"spend\" waits for \"fund\""
+            );
+        } // crash after admission, before anything is synced
 
-        let store = SqliteStore::open(&path).unwrap();
-        let node = Node::new(&log, &log, store, StubProver, config(&policy));
-        let advanced = node.sync_step([2; 32]).await.unwrap();
-        assert_eq!(
-            advanced,
-            SyncOutcome::Advanced {
-                size_old: 2,
-                size_new: 4
-            }
-        );
-        for _ in 0..2 {
-            assert!(matches!(
-                node.prove_step().unwrap(),
-                ProveOutcome::Completed { .. }
-            ));
+        let node = open(&path, &policy, &log);
+        // The rebuilt speculative state still counts both admitted submissions: spending the
+        // rest of account 1 passes; spending more than it has does not.
+        node.submit("spend-2", vec![transfer(&key, 103, 1, 2)], nonces(4, 1), 0)
+            .await
+            .unwrap();
+        let error = node
+            .submit("spend-3", vec![transfer(&key, 104, 1, 2)], nonces(5, 1), 0)
+            .await
+            .unwrap_err();
+        assert!(matches!(error, NodeError::PolicyRejected(_)), "{error:?}");
+
+        drain(&node, &log, 1).await;
+        for id in ["fund", "spend", "spend-2"] {
+            let state = node.store().submission(id).unwrap().unwrap().state;
+            assert!(
+                matches!(state, SubmissionState::Completed { .. }),
+                "{id}: {state:?}"
+            );
         }
-        assert_eq!(node.settle_step(1).unwrap(), 1);
+        log.assert_no_plaintext(&[]);
 
-        let statements: Vec<_> = [(0, 2), (2, 4)]
-            .iter()
-            .map(|&(old, new)| node.store().proof(old, new).unwrap().unwrap().statement)
-            .collect();
-        let head = check_links(&ChainHead::genesis(), &rules(&policy), &statements)
+        // Speculative state equals proven state once everything settles.
+        let checkpoint = node.checkpoint().unwrap();
+        assert_eq!(checkpoint.tree_size, 4);
+        let proven =
+            arbor_policy::State::decode(&checkpoint.policy.as_ref().unwrap().state).unwrap();
+        assert_eq!(node.speculative_state().unwrap(), Some(proven));
+
+        // An auditor accepts the whole chain, across the restart.
+        let head = check_links(&ChainHead::genesis(), &rules(&policy), &statements(&node))
             .expect("an auditor accepts the chain");
         assert_eq!(head.tree_size, 4);
-        let checkpoint = node.checkpoint().unwrap();
         assert_eq!(head.root, checkpoint.root);
         assert_eq!(
             head.policy_state,
@@ -500,11 +569,12 @@ mod policy {
     }
 
     #[tokio::test]
-    async fn policy_violation_fails_the_job_and_keeps_the_state() {
+    async fn foreign_leaf_halts_a_policed_log() {
         let key = SigningKey::from_bytes(&[2; 32]);
         let policy = policy(&key);
+        let directory = tempfile::tempdir().unwrap();
         let log = MemLog::default();
-        let node = Node::new(&log, &log, MemoryStore::new(), StubProver, config(&policy));
+        let node = open(&directory.path().join("arbor.db"), &policy, &log);
         node.submit(
             "good",
             vec![transfer(&key, 100, ISSUER, 1)],
@@ -513,38 +583,51 @@ mod policy {
         )
         .await
         .unwrap();
-        log.integrate();
-        node.sync_step([1; 32]).await.unwrap();
-        let state_good = node.checkpoint().unwrap().policy.unwrap();
+        drain(&node, &log, 0).await;
 
-        // Spends money account 3 never had.
-        node.submit("bad", vec![transfer(&key, 101, 3, 1)], nonces(2, 1), 0)
+        log.append_foreign(b"not admitted");
+        let outcome = node.sync_step([9; 32]).await.unwrap();
+        assert_eq!(
+            outcome,
+            SyncOutcome::Halted(Incident::ForeignLeaf { log_index: 1 })
+        );
+        assert_eq!(
+            node.checkpoint().unwrap().tree_size,
+            1,
+            "nothing past the incident"
+        );
+        let error = node
+            .submit(
+                "next",
+                vec![transfer(&key, 101, ISSUER, 1)],
+                nonces(2, 1),
+                0,
+            )
             .await
-            .unwrap();
+            .unwrap_err();
+        assert!(matches!(error, NodeError::Halted(_)), "{error:?}");
+    }
+
+    #[tokio::test]
+    async fn reordered_leaves_halt_a_policed_log() {
+        let key = SigningKey::from_bytes(&[3; 32]);
+        let policy = policy(&key);
+        let directory = tempfile::tempdir().unwrap();
+        let log = MemLog::default();
+        let node = open(&directory.path().join("arbor.db"), &policy, &log);
+        let entries = vec![
+            transfer(&key, 100, ISSUER, 1),
+            transfer(&key, 101, ISSUER, 1),
+        ];
+        node.submit("pair", entries, nonces(1, 2), 0).await.unwrap();
+        node.requeue_step(0).await.unwrap();
+        log.queued.lock().unwrap().reverse(); // a writer that reorders one call's leaves
         log.integrate();
-        let advanced = node.sync_step([2; 32]).await.unwrap();
+        let outcome = node.sync_step([9; 32]).await.unwrap();
         assert_eq!(
-            advanced,
-            SyncOutcome::Advanced {
-                size_old: 1,
-                size_new: 2
-            }
+            outcome,
+            SyncOutcome::Halted(Incident::OutOfOrder { log_index: 0 })
         );
-        assert_eq!(node.checkpoint().unwrap().policy.unwrap(), state_good);
-        assert_eq!(
-            node.prove_step().unwrap(),
-            ProveOutcome::Completed { job_id: 0 }
-        );
-        assert_eq!(
-            node.prove_step().unwrap(),
-            ProveOutcome::Idle,
-            "nothing to prove"
-        );
-        assert_eq!(node.settle_step(1).unwrap(), 2);
-        let bad = node.store().submission("bad").unwrap().unwrap().state;
-        assert!(
-            matches!(&bad, SubmissionState::Failed { error } if error.contains("policy")),
-            "{bad:?}"
-        );
+        assert_eq!(node.checkpoint().unwrap().tree_size, 0);
     }
 }
