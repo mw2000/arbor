@@ -286,6 +286,7 @@ crates/
   trillian/    Trillian backend
   tiles/       C2SP tlog-tiles backend: checkpoints, witnesses, tiles
   witness/     C2SP tlog-witness
+  auth/        TLS, tokens, mTLS, and roles for the service and witness
   server/      gRPC service and engine; store/ and metrics/ support it
   bench/       benchmarks
 bin/

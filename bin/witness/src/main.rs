@@ -98,6 +98,12 @@ struct Attest {
     /// Directory of `arbor-proof` files (what `arbor prove --out-dir` writes).
     #[arg(long)]
     proofs: PathBuf,
+    /// Bearer token file for a witness that requires `submit` (see `serve --auth-config`).
+    #[arg(long)]
+    witness_token_file: Option<PathBuf>,
+    /// CA (PEM) for an https:// witness URL with a private CA.
+    #[arg(long)]
+    witness_ca: Option<PathBuf>,
 }
 
 #[derive(Parser)]
@@ -137,10 +143,36 @@ struct Serve {
     /// A log whose growth is cosigned only with a valid append proof.
     #[arg(long = "require-proof")]
     require_proof: Vec<String>,
+    /// TLS certificate chain (PEM). Without it, the witness serves plaintext HTTP.
+    #[arg(long, requires = "tls_key")]
+    tls_cert: Option<PathBuf>,
+    /// TLS private key (PEM) for --tls-cert.
+    #[arg(long, requires = "tls_cert")]
+    tls_key: Option<PathBuf>,
+    /// Who may call which endpoint (crates/auth): POSTs need `submit`, checkpoint and
+    /// attestation reads need `read`; /metrics stays open. Without it, all are open.
+    #[arg(long)]
+    auth_config: Option<PathBuf>,
+    /// Allow bearer tokens over plaintext HTTP, behind a TLS-terminating proxy.
+    #[arg(long, default_value_t = false)]
+    auth_allow_plaintext: bool,
+}
+
+/// The role each witness endpoint needs.
+fn witness_roles(method: &axum::http::Method, path: &str) -> Option<arbor_auth::Role> {
+    if path == "/metrics" {
+        return None;
+    }
+    Some(if method == axum::http::Method::POST {
+        arbor_auth::Role::Submit
+    } else {
+        arbor_auth::Role::Read
+    })
 }
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    arbor_auth::tls::install_crypto_provider();
     tracing_subscriber::fmt()
         .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
         .init();
@@ -287,9 +319,38 @@ async fn run(serve: Serve) -> Result<(), Box<dyn std::error::Error>> {
             ATTEST_REQUEST_BYTES_MAX.max(ADD_CHECKPOINT_BYTES_MAX),
         ))
         .with_state(witness);
-    let listener = tokio::net::TcpListener::bind(&serve.listen).await?;
-    info!(listen = serve.listen, "witness serving");
-    axum::serve(listener, app).await?;
+    let app = match &serve.auth_config {
+        Some(path) => {
+            let policy = arbor_auth::Policy::load(path)?;
+            arbor_auth::tls::check_transport(
+                &policy,
+                serve.tls_cert.is_some(),
+                serve.auth_allow_plaintext,
+            )?;
+            let auth = arbor_auth::http::HttpAuth::new(policy, witness_roles);
+            app.layer(axum::middleware::from_fn_with_state(
+                auth,
+                arbor_auth::http::middleware,
+            ))
+        }
+        None => app,
+    };
+    let addr: std::net::SocketAddr = serve.listen.parse()?;
+    info!(
+        listen = serve.listen,
+        tls = serve.tls_cert.is_some(),
+        auth = serve.auth_config.is_some(),
+        "witness serving"
+    );
+    match (&serve.tls_cert, &serve.tls_key) {
+        (Some(cert), Some(key)) => {
+            let tls = axum_server::tls_rustls::RustlsConfig::from_pem_file(cert, key).await?;
+            axum_server::bind_rustls(addr, tls)
+                .serve(app.into_make_service())
+                .await?;
+        }
+        _ => axum::serve(tokio::net::TcpListener::bind(addr).await?, app).await?,
+    }
     Ok(())
 }
 
@@ -331,7 +392,7 @@ async fn send_attestations(attest: Attest) -> Result<(), Box<dyn std::error::Err
     let head = log.checkpoint().await?;
     let files = read_proof_files(&attest.proofs)?;
     let witness = attest.witness_url.trim_end_matches('/');
-    let http = reqwest::Client::new();
+    let http = attest_client(&attest)?;
     let origin_hash: String = {
         use sha2::{Digest, Sha256};
         Sha256::digest(origin.as_bytes())
@@ -490,4 +551,23 @@ fn serve_note(note: Result<Option<Vec<u8>>, arbor_witness::StoreError>) -> Respo
         Ok(None) => StatusCode::NOT_FOUND.into_response(),
         Err(error) => (StatusCode::INTERNAL_SERVER_ERROR, format!("{error}\n")).into_response(),
     }
+}
+
+/// The HTTP client `attest` uses: the witness's private CA, and its bearer token.
+fn attest_client(attest: &Attest) -> Result<reqwest::Client, Box<dyn std::error::Error>> {
+    let mut builder = reqwest::Client::builder();
+    if let Some(ca) = &attest.witness_ca {
+        let pem = arbor_auth::tls::read_pem(ca)?;
+        builder = builder.add_root_certificate(reqwest::Certificate::from_pem(&pem)?);
+    }
+    if let Some(path) = &attest.witness_token_file {
+        let token = String::from_utf8(arbor_auth::tls::read_pem(path)?)?;
+        let mut value =
+            reqwest::header::HeaderValue::from_str(&format!("Bearer {}", token.trim()))?;
+        value.set_sensitive(true);
+        let mut headers = reqwest::header::HeaderMap::new();
+        headers.insert(reqwest::header::AUTHORIZATION, value);
+        builder = builder.default_headers(headers);
+    }
+    Ok(builder.build()?)
 }

@@ -27,6 +27,8 @@ use tonic::{Request, Response, Status};
 use tracing::{error, info, info_span, warn, Instrument};
 use uuid::Uuid;
 
+pub use arbor_auth::JobOwner;
+
 // Generated code; Rust 1.99 clippy flags tonic's async_trait output.
 #[allow(clippy::double_must_use)]
 pub mod proto {
@@ -289,8 +291,19 @@ impl<L, W, S, P> ArborService<L, W, S, P> {
 }
 
 impl<L: LogBackend, W: LogWriter, S: Store, P: Prover> ArborService<L, W, S, P> {
-    async fn submit(&self, leaves: Vec<Vec<u8>>) -> Result<String, Status> {
-        let id = Uuid::new_v4().to_string();
+    /// Submit leaves as a new job. With an owner (set by the auth layer, `arbor_auth`)
+    /// the job ID is `{owner}~{uuid}`, which is how job access is authorized; the
+    /// server alone chooses IDs, so a client can never pick another owner's.
+    async fn submit(
+        &self,
+        owner: Option<JobOwner>,
+        leaves: Vec<Vec<u8>>,
+    ) -> Result<String, Status> {
+        let uuid = Uuid::new_v4().to_string();
+        let id = match owner {
+            Some(owner) => owner.job_id(&uuid),
+            None => uuid,
+        };
         let nonces = os_nonces(leaves.len())?;
         self.node
             .submit(&id, leaves, nonces, now_ms())
@@ -430,7 +443,12 @@ where
         request: Request<QueueLeavesRequest>,
     ) -> Result<Response<QueueLeavesResponse>, Status> {
         rpc("QueueLeaves", async {
-            let id = self.submit(request.into_inner().leaves).await?;
+            let id = self
+                .submit(
+                    request.extensions().get::<JobOwner>().cloned(),
+                    request.into_inner().leaves,
+                )
+                .await?;
             let submission = self.wait_for(&id, |s| s.is_sequenced()).await?;
             let checkpoint = self.node.checkpoint().map_err(store_status)?;
             let last_index = submission.log_indexes.iter().flatten().max().copied();
@@ -448,7 +466,12 @@ where
         request: Request<ProveAppendRequest>,
     ) -> Result<Response<ProveAppendResponse>, Status> {
         rpc("ProveAppend", async {
-            let id = self.submit(request.into_inner().leaves).await?;
+            let id = self
+                .submit(
+                    request.extensions().get::<JobOwner>().cloned(),
+                    request.into_inner().leaves,
+                )
+                .await?;
             let submission = self.wait_for(&id, |s| s.state.is_terminal()).await?;
             let SubmissionState::Completed {
                 proof_size_old,
@@ -474,7 +497,12 @@ where
         request: Request<SubmitAppendRequest>,
     ) -> Result<Response<SubmitAppendResponse>, Status> {
         rpc("SubmitAppend", async {
-            let job_id = self.submit(request.into_inner().leaves).await?;
+            let job_id = self
+                .submit(
+                    request.extensions().get::<JobOwner>().cloned(),
+                    request.into_inner().leaves,
+                )
+                .await?;
             info!(job_id, "SubmitAppend accepted");
             Ok(SubmitAppendResponse { job_id })
         })

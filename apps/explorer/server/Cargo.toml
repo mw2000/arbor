@@ -9,6 +9,7 @@ name = "arbor-explorer"
 path = "src/main.rs"
 
 [dependencies]
+arbor-auth = { path = "../../../crates/auth" }
 arbor-core = { path = "../../../crates/core" }
 arbor-log = { path = "../../../crates/log" }
 arbor-proof-file = { path = "../../../crates/proof-file" }

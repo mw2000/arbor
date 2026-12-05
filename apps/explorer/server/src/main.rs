@@ -73,6 +73,13 @@ pub struct Args {
     /// The Arbor service's gRPC endpoint, for jobs, stored proofs, and receipts.
     #[arg(long)]
     service_grpc: Option<String>,
+    /// CA (PEM) for an https:// --service-grpc.
+    #[arg(long)]
+    service_ca: Option<PathBuf>,
+    /// Bearer token file for the service (a principal with `read`, plus `audit` and
+    /// `disclose` over the jobs whose receipts this explorer may relay).
+    #[arg(long)]
+    service_token_file: Option<PathBuf>,
     /// The Arbor service's HTTP endpoint, for /metrics and /healthz.
     #[arg(long)]
     service_http: Option<String>,
@@ -114,7 +121,7 @@ pub struct App {
     pub tiles: TileLog<HttpFetcher>,
     pub witnesses: Vec<Witness>,
     pub history: history::History,
-    pub service: Option<tonic::transport::Channel>,
+    pub service: Option<(tonic::transport::Channel, arbor_auth::client::Bearer)>,
     pub service_http: Option<HttpFetcher>,
     /// SHA-256 of the verifier key file: the page's default pin.
     pub verifier_key_id: Option<String>,
@@ -124,6 +131,7 @@ pub type AppState = Arc<App>;
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    arbor_auth::tls::install_crypto_provider();
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
@@ -172,7 +180,10 @@ async fn build(args: Args) -> Result<App, Box<dyn std::error::Error>> {
         });
     }
     let service = match &args.service_grpc {
-        Some(url) => Some(tonic::transport::Endpoint::from_shared(url.clone())?.connect_lazy()),
+        Some(url) => Some((
+            arbor_auth::client::endpoint(url, args.service_ca.as_deref(), None)?.connect_lazy(),
+            arbor_auth::client::Bearer::from_file(args.service_token_file.as_deref())?,
+        )),
         None => None,
     };
     let service_http = args

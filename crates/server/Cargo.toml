@@ -4,6 +4,7 @@ version = "0.1.0"
 edition = "2021"
 
 [dependencies]
+arbor-auth = { path = "../auth" }
 arbor-chain = { path = "../chain" }
 arbor-core = { path = "../core" }
 arbor-log = { path = "../log" }

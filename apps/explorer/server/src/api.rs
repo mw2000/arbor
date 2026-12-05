@@ -61,12 +61,16 @@ fn upstream(error: impl std::fmt::Display) -> (StatusCode, String) {
     (StatusCode::BAD_GATEWAY, error.to_string())
 }
 
-fn client(app: &AppState) -> Result<ArborClient<tonic::transport::Channel>, (StatusCode, String)> {
-    let channel = app.service.clone().ok_or((
+type Service = ArborClient<
+    tonic::codegen::InterceptedService<tonic::transport::Channel, arbor_auth::client::Bearer>,
+>;
+
+fn client(app: &AppState) -> Result<Service, (StatusCode, String)> {
+    let (channel, bearer) = app.service.clone().ok_or((
         StatusCode::NOT_FOUND,
         "no --service-grpc configured".to_string(),
     ))?;
-    Ok(ArborClient::new(channel).max_decoding_message_size(FILE_BYTES_MAX))
+    Ok(ArborClient::with_interceptor(channel, bearer).max_decoding_message_size(FILE_BYTES_MAX))
 }
 
 async fn config(State(app): State<AppState>) -> Json<Value> {
@@ -252,7 +256,7 @@ async fn proof_file(State(app): State<AppState>, UrlPath(name): UrlPath<String>)
 }
 
 async fn stored_proof(
-    service: &mut ArborClient<tonic::transport::Channel>,
+    service: &mut Service,
     size_old: u64,
     size_new: u64,
 ) -> Result<(arbor_core::AppendStatement, Vec<u8>), (StatusCode, String)> {

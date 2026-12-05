@@ -9,6 +9,8 @@ name = "arbor-witness"
 path = "src/main.rs"
 
 [dependencies]
+arbor-auth = { path = "../../crates/auth" }
+axum-server = { version = "0.7", features = ["tls-rustls"] }
 arbor-tiles = { path = "../../crates/tiles" }
 arbor-log = { path = "../../crates/log" }
 arbor-metrics = { path = "../../crates/metrics" }

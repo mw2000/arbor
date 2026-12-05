@@ -8,6 +8,8 @@ name = "arbor-service-bin"
 path = "src/main.rs"
 
 [dependencies]
+arbor-auth = { path = "../../crates/auth" }
+tower = "0.4"
 arbor-log = { path = "../../crates/log" }
 arbor-metrics = { path = "../../crates/metrics" }
 arbor-policy = { path = "../../crates/policy" }

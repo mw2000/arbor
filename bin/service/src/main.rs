@@ -58,6 +58,22 @@ struct Args {
     #[arg(long, default_value = "[::1]:50051")]
     listen: String,
 
+    /// TLS certificate chain (PEM) for the gRPC listener. Without it, gRPC is plaintext.
+    #[arg(long, requires = "tls_key")]
+    tls_cert: Option<PathBuf>,
+    /// TLS private key (PEM) for --tls-cert.
+    #[arg(long, requires = "tls_cert")]
+    tls_key: Option<PathBuf>,
+    /// CA (PEM) for mTLS client certificates; callers may still use tokens instead.
+    #[arg(long)]
+    tls_client_ca: Option<PathBuf>,
+    /// Who may call which RPCs (crates/auth). Without it, every caller may call everything.
+    #[arg(long)]
+    auth_config: Option<PathBuf>,
+    /// Allow bearer tokens over plaintext gRPC, for a TLS-terminating proxy or mesh.
+    #[arg(long, default_value_t = false)]
+    auth_allow_plaintext: bool,
+
     /// HTTP listen address for /healthz and /metrics.
     #[arg(long, default_value = "[::1]:9090")]
     http_listen: String,
@@ -157,6 +173,7 @@ struct Args {
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    arbor_auth::tls::install_crypto_provider();
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
@@ -256,8 +273,28 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     tokio::spawn(async move { axum::serve(http_listener, router).await });
 
     let addr = args.listen.parse()?;
-    info!(%addr, "starting Arbor gRPC server");
-    Server::builder()
+    let tls = arbor_auth::tls::server_tls(
+        args.tls_cert.as_deref(),
+        args.tls_key.as_deref(),
+        args.tls_client_ca.as_deref(),
+    )?;
+    let policy = match &args.auth_config {
+        Some(path) => {
+            let policy = arbor_auth::Policy::load(path)?;
+            arbor_auth::tls::check_transport(&policy, tls.is_some(), args.auth_allow_plaintext)?;
+            Some(policy)
+        }
+        None => None,
+    };
+    info!(%addr, tls = tls.is_some(), auth = policy.is_some(), "starting Arbor gRPC server");
+    let mut server = Server::builder();
+    if let Some(tls) = tls {
+        server = server.tls_config(tls)?;
+    }
+    // No --auth-config: an identity layer, so every caller may call everything (as before).
+    let auth = tower::util::option_layer(policy.map(arbor_auth::grpc::AuthLayer::new));
+    server
+        .layer(auth)
         .add_service(ArborServer::new(ArborService::new(node, verifier)))
         .serve(addr)
         .await?;
