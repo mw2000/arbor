@@ -97,8 +97,9 @@ pub struct SyncCommit {
     /// [`StoreError::Conflict`] if the stored checkpoint moved since.
     pub checkpoint_size_old: u64,
     pub checkpoint: Checkpoint,
-    /// The proof job for `checkpoint_size_old..checkpoint.tree_size`; its `id` and `state` are
-    /// assigned by the store.
+    /// The proof job for `checkpoint_size_old..checkpoint.tree_size`; its `id` is assigned by
+    /// the store. Its `state` is `Pending`, or `Failed` with an `error` when it can never be
+    /// proved (the policy rejects its entries).
     pub proof_job: ProofJob,
     pub leaf_matches: Vec<LeafMatch>,
 }
@@ -225,6 +226,12 @@ pub fn check_sync_commit(stored: &Checkpoint, commit: &SyncCommit) -> Result<(),
     assert_eq!(job.size_new, commit.checkpoint.tree_size);
     assert_eq!(job.root_old, stored.root);
     assert_eq!(job.root_new, commit.checkpoint.root);
+    assert_ne!(
+        job.state,
+        ProofJobState::Completed,
+        "sync creates unproven jobs"
+    );
+    assert_eq!(job.state == ProofJobState::Failed, job.error.is_some());
     for leaf_match in &commit.leaf_matches {
         assert!(leaf_match.log_index >= job.size_old);
         assert!(leaf_match.log_index < job.size_new);
@@ -307,8 +314,6 @@ impl Store for MemoryStore {
         }
         let mut job = commit.proof_job.clone();
         job.id = state.proof_jobs.len() as u64;
-        job.state = ProofJobState::Pending;
-        job.error = None;
         state.proof_jobs.push(job);
         state.checkpoint = Some(commit.checkpoint.clone());
         Ok(())

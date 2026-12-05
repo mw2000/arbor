@@ -116,10 +116,23 @@ struct Args {
     #[arg(long, default_value = "arbor.db")]
     store_path: String,
 
-    /// Most leaves one proof job covers. A 2^24-cycle proof holds about 990 committed 128-byte
-    /// entries, or about 35 policy-signed ones; jobs above the limit become chained proofs.
-    #[arg(long, default_value_t = node::PROOF_JOB_LEAVES_DEFAULT)]
-    proof_job_leaves_max: u64,
+    /// Most leaves one proof job covers; larger batches become chained proofs. Default: 256,
+    /// or 35 with --policy (35 P-256-signed entries fit a 2^24-cycle proof; 36 need 2^25).
+    #[arg(long)]
+    proof_job_leaves_max: Option<u64>,
+
+    /// Policy file (from `arbor policy create`). Every entry this service submits is checked
+    /// against it, and each proof of our entries proves it, chaining the private state.
+    #[arg(long)]
+    policy: Option<PathBuf>,
+
+    /// Earliest entry timestamp the policy accepts (public in every statement).
+    #[arg(long, default_value_t = 0, requires = "policy")]
+    policy_not_before: u64,
+
+    /// Latest entry timestamp the policy accepts (public in every statement).
+    #[arg(long, default_value_t = u64::MAX, requires = "policy")]
+    policy_not_after: u64,
 
     /// Most witness bytes one proof job holds (the guest's private input is 1 MiB).
     #[arg(long, default_value_t = node::PROOF_JOB_WITNESS_BYTES_DEFAULT)]
@@ -162,7 +175,19 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     };
     info!("Jolt prover and verifier ready");
 
-    if args.proof_job_leaves_max == 0 || args.proof_job_leaves_max > node::PROOF_JOB_LEAVES_MAX {
+    let policy = match &args.policy {
+        Some(path) => Some(load_policy(
+            path,
+            args.policy_not_before,
+            args.policy_not_after,
+        )?),
+        None => None,
+    };
+    let proof_job_leaves_max = args.proof_job_leaves_max.unwrap_or(match policy {
+        Some(_) => node::POLICY_PROOF_JOB_LEAVES_DEFAULT,
+        None => node::PROOF_JOB_LEAVES_DEFAULT,
+    });
+    if proof_job_leaves_max == 0 || proof_job_leaves_max > node::PROOF_JOB_LEAVES_MAX {
         return Err(format!(
             "--proof-job-leaves-max must be 1..={}",
             node::PROOF_JOB_LEAVES_MAX
@@ -180,8 +205,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .into());
     }
     let config = NodeConfig {
-        proof_job_leaves_max: args.proof_job_leaves_max,
+        proof_job_leaves_max,
         proof_job_witness_bytes_max: args.proof_job_witness_bytes_max,
+        policy,
     };
     info!(?config, "engine limits");
 
@@ -276,6 +302,40 @@ fn connect_tiles(args: &Args, url: &str) -> Result<(Backend, Writer), Box<dyn st
         "following tile log"
     );
     Ok((Backend::Tiles(std::sync::Arc::new(log)), writer))
+}
+
+/// Largest policy file the service reads.
+const POLICY_FILE_BYTES_MAX: u64 = 64 * 1024;
+
+fn load_policy(
+    path: &std::path::Path,
+    not_before: u64,
+    not_after: u64,
+) -> Result<node::PolicyConfig, Box<dyn std::error::Error>> {
+    let length = std::fs::metadata(path)
+        .map_err(|e| format!("{}: {e}", path.display()))?
+        .len();
+    if length > POLICY_FILE_BYTES_MAX {
+        return Err(format!("{} is too large for a policy", path.display()).into());
+    }
+    let policy_bytes = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let policy = arbor_policy::Policy::decode(&policy_bytes)
+        .map_err(|e| format!("{}: not a canonical policy: {e:?}", path.display()))?;
+    if not_before > not_after {
+        return Err("--policy-not-before is after --policy-not-after".into());
+    }
+    info!(policy_id = %hex(&policy.id().0), not_before, not_after, "policy loaded");
+    Ok(node::PolicyConfig {
+        policy_bytes,
+        window: arbor_policy::Window {
+            not_before,
+            not_after,
+        },
+    })
+}
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
 async fn healthz(State(health): State<Arc<Health>>) -> (StatusCode, String) {

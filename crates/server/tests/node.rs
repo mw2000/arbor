@@ -4,8 +4,8 @@
 use std::sync::Mutex;
 
 use arbor_core::{
-    apply_append, hash_node, hash_rfc6962_leaf, verify_receipt, AppendProof, AppendWitness,
-    CompactRange, Hash, LeafMode, Nonce,
+    hash_node, hash_rfc6962_leaf, verify_receipt, AppendProof, AppendWitness, CompactRange, Hash,
+    LeafMode, Nonce,
 };
 use arbor_log::{ConsistencyProof, InclusionProof, LogBackend, LogError, LogWriter, SignedRoot};
 use arbor_server::node::{Mismatch, Node, NodeConfig, ProveOutcome, Prover, SyncOutcome};
@@ -124,11 +124,14 @@ fn root(hashes: &[Hash]) -> Hash {
     hash_node(&root(&hashes[..k]), &root(&hashes[k..]))
 }
 
+const SALT: [u8; 32] = [0x5a; 32];
+
 struct StubProver;
 
 impl Prover for StubProver {
     fn prove(&self, witness: &AppendWitness) -> Result<AppendProof, String> {
-        let statement = apply_append(witness).map_err(|e| format!("{e:?}"))?;
+        // The exact computation the guest proves, policy check included.
+        let statement = guest::append_checked(witness).map_err(|e| format!("{e:?}"))?;
         Ok(AppendProof::new(statement, vec![0xAB]))
     }
 }
@@ -158,14 +161,14 @@ async fn submit_sync_prove_settle<S: Store>(store: S) {
     log.integrate();
 
     assert_eq!(
-        node.sync_step().await.unwrap(),
+        node.sync_step(SALT).await.unwrap(),
         SyncOutcome::Advanced {
             size_old: 0,
             size_new: 1
         }
     );
     assert_eq!(
-        node.sync_step().await.unwrap(),
+        node.sync_step(SALT).await.unwrap(),
         SyncOutcome::Advanced {
             size_old: 1,
             size_new: 3
@@ -209,7 +212,7 @@ async fn submit_sync_prove_settle<S: Store>(store: S) {
     assert!(!verify_receipt(&receipt, b"a0"));
 
     assert_eq!(
-        node.sync_step().await.unwrap(),
+        node.sync_step(SALT).await.unwrap(),
         SyncOutcome::UpToDate { tree_size: 3 }
     );
 }
@@ -246,7 +249,7 @@ async fn large_jobs_split_into_chained_proofs() {
 
     let mut ranges = Vec::new();
     for _ in 0..3 {
-        match node.sync_step().await.unwrap() {
+        match node.sync_step(SALT).await.unwrap() {
             SyncOutcome::Advanced { size_old, size_new } => ranges.push((size_old, size_new)),
             other => panic!("{other:?}"),
         }
@@ -292,7 +295,7 @@ async fn receipt_waits_for_the_proof() {
         .unwrap();
     assert!(node.receipt("job-d", 0).is_err(), "not in the log yet");
     log.integrate();
-    node.sync_step().await.unwrap();
+    node.sync_step(SALT).await.unwrap();
     assert!(node.receipt("job-d", 0).is_err(), "not proven yet");
     node.prove_step().unwrap();
     assert!(verify_receipt(&node.receipt("job-d", 0).unwrap(), b"d"));
@@ -313,7 +316,7 @@ async fn forged_root_is_detected_and_not_committed() {
     *log.forged_root.lock().unwrap() = Some([7; 32]);
 
     assert_eq!(
-        node.sync_step().await.unwrap(),
+        node.sync_step(SALT).await.unwrap(),
         SyncOutcome::Mismatch(Mismatch::RootDiffers { tree_size: 1 })
     );
     assert_eq!(node.checkpoint().unwrap().tree_size, 0);
@@ -322,12 +325,12 @@ async fn forged_root_is_detected_and_not_committed() {
     // Honest again: the same leaf syncs. Then a fork at the same size is equivocation.
     *log.forged_root.lock().unwrap() = None;
     assert!(matches!(
-        node.sync_step().await.unwrap(),
+        node.sync_step(SALT).await.unwrap(),
         SyncOutcome::Advanced { .. }
     ));
     *log.forged_root.lock().unwrap() = Some([9; 32]);
     assert_eq!(
-        node.sync_step().await.unwrap(),
+        node.sync_step(SALT).await.unwrap(),
         SyncOutcome::Mismatch(Mismatch::Equivocation { tree_size: 1 })
     );
 }
@@ -359,4 +362,189 @@ async fn unsequenced_job_fails_at_deadline_and_requeues_before() {
     assert_eq!(node.settle_step(deadline).unwrap(), 1);
     let state = node.store().submission("job-b").unwrap().unwrap().state;
     assert!(matches!(state, SubmissionState::Failed { .. }), "{state:?}");
+}
+
+// ---------------------------------------------------------------------------
+// Policy: state chains across jobs and restarts, and an auditor accepts the chain.
+// ---------------------------------------------------------------------------
+
+mod policy {
+    use super::*;
+    use arbor_chain::{check_links, ChainHead, ChainRules, PolicyRequirement};
+    use arbor_policy::rules::ledger::{encode_postings, Posting, Side};
+    use arbor_policy::{EntryBuilder, LedgerRule, Policy, SignerKey, SignerRule, TimeRule, Window};
+    use arbor_server::node::PolicyConfig;
+    use ed25519_dalek::{Signer, SigningKey};
+
+    const TAG_POSTINGS: u16 = 1;
+    const ISSUER: u64 = 0;
+    const WINDOW: Window = Window {
+        not_before: 0,
+        not_after: 10_000,
+    };
+
+    fn policy(key: &SigningKey) -> Policy {
+        Policy {
+            signer: Some(SignerRule::new(vec![SignerKey::Ed25519(
+                key.verifying_key().to_bytes(),
+            )])),
+            schema: None,
+            time: Some(TimeRule { strict: true }),
+            ledger: Some(LedgerRule {
+                postings_tag: TAG_POSTINGS,
+                issuers: vec![ISSUER],
+            }),
+        }
+    }
+
+    /// Entry i moves 10 from `from` to `to` at timestamp `timestamp`.
+    fn transfer(key: &SigningKey, timestamp: u64, from: u64, to: u64) -> Vec<u8> {
+        let posting = |account, side| Posting {
+            account,
+            side,
+            amount: 10,
+        };
+        EntryBuilder::new(timestamp)
+            .field(
+                TAG_POSTINGS,
+                encode_postings(&[posting(from, Side::Debit), posting(to, Side::Credit)]),
+            )
+            .build(&key.verifying_key().to_bytes(), |m| key.sign(m).to_bytes())
+    }
+
+    fn config(policy: &Policy) -> NodeConfig {
+        NodeConfig {
+            proof_job_leaves_max: 2,
+            policy: Some(PolicyConfig {
+                policy_bytes: policy.encode(),
+                window: WINDOW,
+            }),
+            ..NodeConfig::default()
+        }
+    }
+
+    fn rules(policy: &Policy) -> ChainRules {
+        ChainRules {
+            leaf_mode: LeafMode::Committed,
+            policy: Some(PolicyRequirement {
+                policy_id: policy.id(),
+                window: WINDOW,
+            }),
+        }
+    }
+
+    #[tokio::test]
+    async fn policy_state_chains_across_jobs_and_restarts() {
+        let key = SigningKey::from_bytes(&[1; 32]);
+        let policy = policy(&key);
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("arbor.db");
+        let log = MemLog::default();
+        // Job 2..4 spends balances job 0..2 created, so it only passes with the chained state.
+        let entries = vec![
+            transfer(&key, 100, ISSUER, 1),
+            transfer(&key, 101, ISSUER, 1),
+            transfer(&key, 102, 1, 2),
+            transfer(&key, 103, 1, 2),
+        ];
+
+        {
+            let store = SqliteStore::open(&path).unwrap();
+            let node = Node::new(&log, &log, store, StubProver, config(&policy));
+            node.submit("job-p", entries, nonces(9, 4), 0)
+                .await
+                .unwrap();
+            log.integrate();
+            let advanced = node.sync_step([1; 32]).await.unwrap();
+            assert_eq!(
+                advanced,
+                SyncOutcome::Advanced {
+                    size_old: 0,
+                    size_new: 2
+                }
+            );
+            assert!(node.checkpoint().unwrap().policy.is_some());
+        } // crash: everything not in the store is gone
+
+        let store = SqliteStore::open(&path).unwrap();
+        let node = Node::new(&log, &log, store, StubProver, config(&policy));
+        let advanced = node.sync_step([2; 32]).await.unwrap();
+        assert_eq!(
+            advanced,
+            SyncOutcome::Advanced {
+                size_old: 2,
+                size_new: 4
+            }
+        );
+        for _ in 0..2 {
+            assert!(matches!(
+                node.prove_step().unwrap(),
+                ProveOutcome::Completed { .. }
+            ));
+        }
+        assert_eq!(node.settle_step(1).unwrap(), 1);
+
+        let statements: Vec<_> = [(0, 2), (2, 4)]
+            .iter()
+            .map(|&(old, new)| node.store().proof(old, new).unwrap().unwrap().statement)
+            .collect();
+        let head = check_links(&ChainHead::genesis(), &rules(&policy), &statements)
+            .expect("an auditor accepts the chain");
+        assert_eq!(head.tree_size, 4);
+        let checkpoint = node.checkpoint().unwrap();
+        assert_eq!(head.root, checkpoint.root);
+        assert_eq!(
+            head.policy_state,
+            Some(checkpoint.policy.unwrap().commitment)
+        );
+    }
+
+    #[tokio::test]
+    async fn policy_violation_fails_the_job_and_keeps_the_state() {
+        let key = SigningKey::from_bytes(&[2; 32]);
+        let policy = policy(&key);
+        let log = MemLog::default();
+        let node = Node::new(&log, &log, MemoryStore::new(), StubProver, config(&policy));
+        node.submit(
+            "good",
+            vec![transfer(&key, 100, ISSUER, 1)],
+            nonces(1, 1),
+            0,
+        )
+        .await
+        .unwrap();
+        log.integrate();
+        node.sync_step([1; 32]).await.unwrap();
+        let state_good = node.checkpoint().unwrap().policy.unwrap();
+
+        // Spends money account 3 never had.
+        node.submit("bad", vec![transfer(&key, 101, 3, 1)], nonces(2, 1), 0)
+            .await
+            .unwrap();
+        log.integrate();
+        let advanced = node.sync_step([2; 32]).await.unwrap();
+        assert_eq!(
+            advanced,
+            SyncOutcome::Advanced {
+                size_old: 1,
+                size_new: 2
+            }
+        );
+        assert_eq!(node.checkpoint().unwrap().policy.unwrap(), state_good);
+        assert_eq!(
+            node.prove_step().unwrap(),
+            ProveOutcome::Completed { job_id: 0 }
+        );
+        assert_eq!(
+            node.prove_step().unwrap(),
+            ProveOutcome::Idle,
+            "nothing to prove"
+        );
+        assert_eq!(node.settle_step(1).unwrap(), 2);
+        let bad = node.store().submission("bad").unwrap().unwrap().state;
+        assert!(
+            matches!(&bad, SubmissionState::Failed { error } if error.contains("policy")),
+            "{bad:?}"
+        );
+    }
 }

@@ -4,9 +4,11 @@ version = "0.1.0"
 edition = "2021"
 
 [dependencies]
+arbor-chain = { path = "../chain" }
 arbor-core = { path = "../core" }
 arbor-log = { path = "../log" }
 arbor-metrics = { path = "../metrics" }
+arbor-policy = { path = "../policy" }
 arbor-store = { path = "../store" }
 arbor-verify = { path = "../verify" }
 jolt-sdk = { workspace = true, features = ["host", "zk"] }
@@ -21,6 +23,8 @@ thiserror = "2"
 getrandom = "0.2"
 
 [dev-dependencies]
+ed25519-dalek = { version = "2.1", default-features = false, features = ["fast"] }
+tempfile = "3"
 arbor-trillian = { path = "../trillian" }
 guest = { package = "arbor-guest", path = "../guest" }
 jolt-inlines-sha2 = { workspace = true, features = ["host"] }

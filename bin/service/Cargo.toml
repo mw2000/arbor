@@ -10,6 +10,7 @@ path = "src/main.rs"
 [dependencies]
 arbor-log = { path = "../../crates/log" }
 arbor-metrics = { path = "../../crates/metrics" }
+arbor-policy = { path = "../../crates/policy" }
 arbor-server = { path = "../../crates/server" }
 arbor-tiles = { path = "../../crates/tiles" }
 arbor-trillian = { path = "../../crates/trillian" }

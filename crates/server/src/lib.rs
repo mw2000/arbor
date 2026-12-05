@@ -152,7 +152,14 @@ where
     P: Prover + 'static,
 {
     for _ in 0..SYNC_STEPS_PER_TICK_MAX {
-        match node.sync_step().await {
+        let salt = match os_random() {
+            Ok(salt) => salt,
+            Err(status) => {
+                error!(%status, "no OS randomness for the policy salt; skipping sync");
+                break;
+            }
+        };
+        match node.sync_step(salt).await {
             Ok(SyncOutcome::Advanced { .. }) => {
                 health.last_sync_ok_ms.store(now_ms(), Ordering::Relaxed);
                 continue;
@@ -266,14 +273,17 @@ async fn rpc<T>(
     result.map(Response::new)
 }
 
-/// Fresh entry nonces from the OS CSPRNG. Never derived or reused: a nonce hides its entry.
+/// 32 fresh bytes from the OS CSPRNG: an entry nonce or a policy-state salt. Never derived
+/// or reused: each hides an entry or a state.
+fn os_random() -> Result<[u8; 32], Status> {
+    let mut bytes = [0u8; 32];
+    getrandom::getrandom(&mut bytes)
+        .map_err(|e| Status::internal(format!("OS randomness unavailable: {e}")))?;
+    Ok(bytes)
+}
+
 fn os_nonces(count: usize) -> Result<Vec<Nonce>, Status> {
-    let mut nonces = vec![[0u8; 32]; count];
-    for nonce in &mut nonces {
-        getrandom::getrandom(nonce)
-            .map_err(|e| Status::internal(format!("OS randomness unavailable: {e}")))?;
-    }
-    Ok(nonces)
+    (0..count).map(|_| os_random()).collect()
 }
 
 fn node_status(error: NodeError) -> Status {

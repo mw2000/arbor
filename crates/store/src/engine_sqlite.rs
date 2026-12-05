@@ -366,14 +366,17 @@ impl Store for SqliteStore {
             )?;
             let job = &commit.proof_job;
             tx.execute(
-                "INSERT INTO proof_jobs (id, size_old, size_new, root_old, root_new, witness, state)
-                 VALUES ((SELECT COUNT(*) FROM proof_jobs), ?1, ?2, ?3, ?4, ?5, 'pending')",
+                "INSERT INTO proof_jobs
+                    (id, size_old, size_new, root_old, root_new, witness, state, error)
+                 VALUES ((SELECT COUNT(*) FROM proof_jobs), ?1, ?2, ?3, ?4, ?5, ?6, ?7)",
                 params![
                     job.size_old as i64,
                     job.size_new as i64,
                     job.root_old.as_slice(),
                     job.root_new.as_slice(),
-                    encode(&job.witness)?
+                    encode(&job.witness)?,
+                    job_state_str(job.state),
+                    job.error
                 ],
             )?;
             Ok(())

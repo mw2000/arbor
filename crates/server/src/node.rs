@@ -26,15 +26,17 @@
 use std::collections::BTreeMap;
 use std::sync::Mutex;
 
+use arbor_chain::{plan_chunks, PlanError, PolicyCarry};
 use arbor_core::{
     hash_rfc6962_leaf, AppendProof, AppendWitness, BatchTree, CommittedEntry, CompactRange,
-    EntriesNew, EntryReceipt, Hash, LeafMode, Nonce,
+    EntriesNew, EntryReceipt, Hash, LeafMode, Nonce, PolicyWitness,
 };
 use arbor_log::{LogBackend, LogError, LogWriter, LEAF_BYTES_MAX, LEAVES_PER_FETCH_MAX};
+use arbor_policy::{Policy, Salt, State, Window};
 use arbor_store::engine::SUBMISSION_LEAVES_MAX;
 use arbor_store::{
-    Checkpoint, LeafMatch, ProofJob, ProofJobState, Store, StoreError, Submission, SubmissionState,
-    SyncCommit,
+    Checkpoint, LeafMatch, PolicyCursor, ProofJob, ProofJobState, Store, StoreError, Submission,
+    SubmissionState, SyncCommit,
 };
 use tracing::{debug, error, info, instrument, warn};
 
@@ -45,6 +47,9 @@ pub const PROOF_JOB_LEAVES_MAX: u64 = 4096;
 /// Default leaves per proof job. A 2^24-cycle proof holds about 990 committed 128-byte
 /// entries, or about 35 policy-signed ones; the service sets this per deployment.
 pub const PROOF_JOB_LEAVES_DEFAULT: u64 = 256;
+/// Default leaves per proof job under a policy: 35 P-256-signed committed entries fit a
+/// 2^24-cycle proof; 36 need 2^25.
+pub const POLICY_PROOF_JOB_LEAVES_DEFAULT: u64 = 35;
 /// Default witness size bound per proof job: the guest's 1 MiB private input, less slack.
 pub const PROOF_JOB_WITNESS_BYTES_DEFAULT: u64 = (1 << 20) - WITNESS_OVERHEAD_BYTES;
 /// Smallest witness budget: one maximal leaf with its framing.
@@ -66,13 +71,25 @@ pub const JOB_ID_BYTES_MAX: usize = 64;
 const _: () = assert!(PROOF_JOB_LEAVES_MAX <= arbor_core::APPEND_BATCH_LEAVES_MAX);
 const _: () = assert!(SUBMISSION_LEAVES_MAX <= arbor_log::LEAVES_PER_QUEUE_MAX);
 
-/// Per-deployment limits.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// The policy every entry this node submits must follow.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PolicyConfig {
+    /// Canonical policy encoding (`arbor_policy::Policy::encode`).
+    pub policy_bytes: Vec<u8>,
+    /// Timestamp window every entry is checked against; public in each statement.
+    pub window: Window,
+}
+
+/// Per-deployment limits and policy.
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct NodeConfig {
     /// Most leaves one proof job covers, at most [`PROOF_JOB_LEAVES_MAX`].
     pub proof_job_leaves_max: u64,
     /// Most estimated witness bytes one proof job holds. Must fit one maximal leaf.
     pub proof_job_witness_bytes_max: u64,
+    /// When set, every job of this node's own entries proves this policy, and the private
+    /// policy state chains from job to job through the checkpoint.
+    pub policy: Option<PolicyConfig>,
 }
 
 impl Default for NodeConfig {
@@ -80,6 +97,7 @@ impl Default for NodeConfig {
         Self {
             proof_job_leaves_max: PROOF_JOB_LEAVES_DEFAULT,
             proof_job_witness_bytes_max: PROOF_JOB_WITNESS_BYTES_DEFAULT,
+            policy: None,
         }
     }
 }
@@ -89,7 +107,23 @@ impl NodeConfig {
         assert!(self.proof_job_leaves_max > 0);
         assert!(self.proof_job_leaves_max <= PROOF_JOB_LEAVES_MAX);
         assert!(self.proof_job_witness_bytes_max >= PROOF_JOB_WITNESS_BYTES_MIN);
+        if let Some(policy) = &self.policy {
+            // The service validates operator input; here a bad policy is a programming error.
+            assert!(
+                Policy::decode(&policy.policy_bytes).is_ok(),
+                "canonical policy"
+            );
+            assert!(policy.window.not_before <= policy.window.not_after);
+        }
     }
+}
+
+/// What [`Node::policy_step`] decided for one job.
+struct PolicyStep {
+    witness: Option<PolicyWitness>,
+    cursor_after: Option<PolicyCursor>,
+    /// Set when the policy rejects the job's entries; the job fails.
+    rejection: Option<String>,
 }
 
 /// Generates the append proof for a witness.
@@ -234,9 +268,10 @@ impl<L: LogBackend, W: LogWriter, S: Store, P: Prover> Node<L, W, S, P> {
         }
     }
 
-    /// Fetch, verify, and commit at most [`PROOF_JOB_LEAVES_MAX`] new leaves.
+    /// Fetch, verify, and commit at most one proof job of new leaves. `salt_after` must be
+    /// fresh uniform randomness; it hides the policy state after the job when one is checked.
     #[instrument(skip_all)]
-    pub async fn sync_step(&self) -> Result<SyncOutcome, NodeError> {
+    pub async fn sync_step(&self, salt_after: Salt) -> Result<SyncOutcome, NodeError> {
         let checkpoint = self.checkpoint()?;
         let signed = self.log.latest_root().await?;
         let local_size = checkpoint.tree_size;
@@ -318,13 +353,22 @@ impl<L: LogBackend, W: LogWriter, S: Store, P: Prover> Node<L, W, S, P> {
             })
             .collect();
         let entries_new = self.entries_new(leaves, &owners)?;
+        let policy_step = self.policy_step(&checkpoint, &entries_new, salt_after);
+        let (job_state, job_error) = match &policy_step.rejection {
+            None => (ProofJobState::Pending, None),
+            Some(rejection) => {
+                metrics::POLICY_REJECTIONS.inc();
+                error!(size_old = local_size, size_new, %rejection, "policy rejects synced entries");
+                (ProofJobState::Failed, Some(rejection.clone()))
+            }
+        };
         let commit = SyncCommit {
             checkpoint_size_old: local_size,
             checkpoint: Checkpoint {
                 tree_size: size_new,
                 root: root_new,
                 frontier: compact.frontier().to_vec(),
-                policy: None,
+                policy: policy_step.cursor_after,
             },
             proof_job: ProofJob {
                 id: 0,
@@ -335,13 +379,11 @@ impl<L: LogBackend, W: LogWriter, S: Store, P: Prover> Node<L, W, S, P> {
                 witness: AppendWitness {
                     frontier_old: checkpoint.frontier,
                     tree_size_old: local_size,
-                    // Leaves read back from the log; the commitment flow
-                    // (submission_entries) will prove openings instead.
                     entries_new,
-                    policy: None,
+                    policy: policy_step.witness,
                 },
-                state: ProofJobState::Pending,
-                error: None,
+                state: job_state,
+                error: job_error,
             },
             leaf_matches,
         };
@@ -352,6 +394,77 @@ impl<L: LogBackend, W: LogWriter, S: Store, P: Prover> Node<L, W, S, P> {
             size_old: local_size,
             size_new,
         })
+    }
+
+    /// The policy witness for a job and the cursor after it. Only our own committed entries are
+    /// checked: foreign leaves are opaque to us, so their jobs carry no policy and leave the
+    /// state where it was. A rejected job keeps the state too, and fails.
+    fn policy_step(
+        &self,
+        checkpoint: &Checkpoint,
+        entries_new: &EntriesNew,
+        salt_after: Salt,
+    ) -> PolicyStep {
+        let unchanged = PolicyStep {
+            witness: None,
+            cursor_after: checkpoint.policy.clone(),
+            rejection: None,
+        };
+        let Some(config) = &self.config.policy else {
+            return unchanged;
+        };
+        if entries_new.leaf_mode() == LeafMode::Plain {
+            return unchanged;
+        }
+        let carry = match &checkpoint.policy {
+            Some(cursor) => PolicyCarry {
+                policy_bytes: config.policy_bytes.clone(),
+                state: State::decode(&cursor.state).expect("stored state decodes"),
+                salt: cursor.salt,
+                window: config.window,
+            },
+            // The chain starts at the empty state under the all-zero salt, which any verifier
+            // recomputes as `State::genesis_commitment()`.
+            None => PolicyCarry {
+                policy_bytes: config.policy_bytes.clone(),
+                state: State::default(),
+                salt: [0; 32],
+                window: config.window,
+            },
+        };
+        let tree = CompactRange::from_parts(checkpoint.frontier.clone(), checkpoint.tree_size);
+        let mut salts = std::iter::once(salt_after);
+        let salt_fresh = || salts.next().expect("one chunk takes one salt");
+        match plan_chunks(
+            &tree,
+            Some(carry),
+            entries_new,
+            entries_new.len(),
+            salt_fresh,
+        ) {
+            Ok(mut plan) => {
+                assert_eq!(plan.witnesses.len(), 1, "a job is one chunk");
+                let witness = plan.witnesses.pop().expect("one witness").policy;
+                let after = plan.policy_after.expect("planned with a policy");
+                assert_eq!(after.salt, salt_after);
+                PolicyStep {
+                    witness: Some(witness.expect("planned with a policy")),
+                    cursor_after: Some(PolicyCursor {
+                        commitment: after.state.commit(&after.salt).0,
+                        state: after.state.encode(),
+                        salt: after.salt,
+                    }),
+                    rejection: None,
+                }
+            }
+            Err(PlanError::Policy { index, rejection }) => PolicyStep {
+                rejection: Some(format!(
+                    "policy rejects entry {index} of the job: {rejection:?}"
+                )),
+                ..unchanged
+            },
+            Err(PlanError::ChunkSize) => unreachable!("a job has 1..=PROOF_JOB_LEAVES_MAX leaves"),
+        }
     }
 
     fn mismatch(&self, mismatch: Mismatch) -> SyncOutcome {

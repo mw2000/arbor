@@ -60,6 +60,13 @@ pub static ROOT_MISMATCHES: LazyLock<IntCounter> = LazyLock::new(|| {
     )
 });
 
+pub static POLICY_REJECTIONS: LazyLock<IntCounter> = LazyLock::new(|| {
+    counter(
+        "policy_rejections_total",
+        "Synced jobs of our own entries the policy rejected (they can never be proved)",
+    )
+});
+
 pub static STALE_ROOTS: LazyLock<IntCounter> = LazyLock::new(|| {
     counter(
         "stale_roots_total",
@@ -104,6 +111,7 @@ pub fn init() {
     LazyLock::force(&LOCAL_TREE_SIZE);
     LazyLock::force(&ROOT_MISMATCHES);
     LazyLock::force(&STALE_ROOTS);
+    LazyLock::force(&POLICY_REJECTIONS);
     LazyLock::force(&LOG_ERRORS);
     LazyLock::force(&STEP_ERRORS);
     LazyLock::force(&RPC_SECONDS);
