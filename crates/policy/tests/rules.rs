@@ -963,3 +963,96 @@ fn ledger_matches_reference_model() {
         "accepted {accepted}, rejected {rejected}"
     );
 }
+
+// ---------------------------------------------------------------- signer, secp256k1
+
+use arbor_policy::rules::secp256k1 as k1_rule;
+
+fn k1_key(seed: u8) -> k256::ecdsa::SigningKey {
+    let mut secret = [0u8; 32];
+    secret[31] = seed;
+    secret[0] = 0x22;
+    k256::ecdsa::SigningKey::from_bytes(&secret.into()).unwrap()
+}
+
+fn k1_public(key: &k256::ecdsa::SigningKey) -> SignerKey {
+    let point = key.verifying_key().to_encoded_point(false);
+    let mut xy = [0u8; 64];
+    xy.copy_from_slice(&point.as_bytes()[1..]);
+    SignerKey::Secp256k1(xy)
+}
+
+fn k1_sign(key: &k256::ecdsa::SigningKey, builder: &EntryBuilder) -> Vec<u8> {
+    use k256::ecdsa::signature::Signer as _;
+    builder.build(&k1_public(key).id(), |message| {
+        let signature: k256::ecdsa::Signature = key.sign(message);
+        k1_rule::normalize_s(&signature.to_bytes().into())
+    })
+}
+
+#[test]
+fn secp256k1_signer_rejects_forgeries_and_high_s() {
+    // Catches: accepting (r, n - s); verifying under the wrong key; the
+    // P-256 key ID or curve standing in for secp256k1 on the same 64 bytes.
+    let (wallet, other) = (k1_key(1), k1_key(2));
+    let policy =
+        only(|p| p.signer = Some(SignerRule::new(vec![k1_public(&wallet), k1_public(&other)])));
+    let builder = EntryBuilder::new(3).field(TAG_MEMO, b"pay 5 BTC".to_vec());
+    let good = k1_sign(&wallet, &builder);
+    let at = good.len() - 64;
+    assert!(run(
+        &policy,
+        State::default(),
+        Window::ANY,
+        std::slice::from_ref(&good)
+    )
+    .is_ok());
+
+    let signature: [u8; 64] = good[at..].try_into().unwrap();
+    let mut high_s = good.clone();
+    high_s[at..].copy_from_slice(&k1_rule::negate_s(&signature));
+    let mut flipped_body = good.clone();
+    flipped_body[at - 1] ^= 1;
+    let mut flipped_s = good.clone();
+    flipped_s[at + 63] ^= 1;
+    let mut swapped = builder.message(&k1_public(&other).id());
+    swapped.extend_from_slice(&good[at..]);
+    let mut zero_r = good.clone();
+    zero_r[at..at + 32].fill(0);
+    for forged in [high_s, flipped_body, flipped_s, swapped, zero_r] {
+        assert_eq!(
+            run(&policy, State::default(), Window::ANY, &[forged]).unwrap_err(),
+            Violation::SignatureInvalid
+        );
+    }
+
+    // The same x || y bytes allowlisted as a P-256 key do not accept it:
+    // the ID differs, so the entry's signer is not on that list.
+    let SignerKey::Secp256k1(xy) = k1_public(&wallet) else {
+        unreachable!()
+    };
+    let as_p256 = only(|p| p.signer = Some(SignerRule::new(vec![SignerKey::P256(xy)])));
+    assert_eq!(
+        run(&as_p256, State::default(), Window::ANY, &[good]).unwrap_err(),
+        Violation::SignerNotAllowed
+    );
+}
+
+#[test]
+fn secp256k1_rejects_off_curve_keys() {
+    // Catches: skipping the on-curve check, which admits invalid-curve keys.
+    let wallet = k1_key(1);
+    let SignerKey::Secp256k1(mut xy) = k1_public(&wallet) else {
+        unreachable!()
+    };
+    xy[63] ^= 1;
+    let bad = SignerKey::Secp256k1(xy);
+    let policy = only(|p| p.signer = Some(SignerRule::new(vec![bad])));
+    let entry = EntryBuilder::new(1)
+        .field(TAG_MEMO, b"x".to_vec())
+        .build(&bad.id(), |_| [1; 64]);
+    assert_eq!(
+        run(&policy, State::default(), Window::ANY, &[entry]).unwrap_err(),
+        Violation::SignerKeyInvalid
+    );
+}

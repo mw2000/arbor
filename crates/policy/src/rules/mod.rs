@@ -3,9 +3,11 @@
 //! Rules are evaluated in a fixed order (signer or manifest coverage, schema,
 //! time, ledger) by [`crate::Checker`]. They are public so benchmarks can time each one.
 
+mod ecdsa;
 pub mod ledger;
 pub mod p256;
 pub mod schema;
+pub mod secp256k1;
 pub mod signer;
 pub mod time;
 

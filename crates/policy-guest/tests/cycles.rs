@@ -11,8 +11,9 @@
 //! accepted batches must produce the native statement, and forged entries
 //! must make the guest panic.
 
-// Link the inline registrations the tracer needs for SHA-256 and P-256.
+// Link the inline registrations the tracer needs for SHA-256, P-256, and secp256k1.
 extern crate jolt_inlines_p256;
+extern crate jolt_inlines_secp256k1;
 extern crate jolt_inlines_sha2;
 
 use std::collections::BTreeMap;
@@ -23,6 +24,7 @@ use common::{marker_totals, Captured};
 use arbor_core::CompactRange;
 use arbor_policy::rules::ledger::{encode_postings, Posting, Side};
 use arbor_policy::rules::p256 as p256_rule;
+use arbor_policy::rules::secp256k1 as k1_rule;
 use arbor_policy::{
     check_batch, EntryBuilder, FieldKind, FieldRule, LedgerRule, Policy, SchemaRule, SignerKey,
     SignerRule, State, TimeRule, Window,
@@ -37,9 +39,17 @@ const TAG_MEMO: u16 = 1;
 const TAG_REFERENCE: u16 = 2;
 const TAG_POSTINGS: u16 = 3;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Alg {
+    Ed25519,
+    P256,
+    Secp256k1,
+}
+
 struct Keys {
     ed25519: ed25519_dalek::SigningKey,
     p256: p256::ecdsa::SigningKey,
+    secp256k1: k256::ecdsa::SigningKey,
 }
 
 impl Keys {
@@ -49,6 +59,7 @@ impl Keys {
         Self {
             ed25519: ed25519_dalek::SigningKey::from_bytes(&[3; 32]),
             p256: p256::ecdsa::SigningKey::from_bytes(&secret.into()).unwrap(),
+            secp256k1: k256::ecdsa::SigningKey::from_bytes(&secret.into()).unwrap(),
         }
     }
 
@@ -61,17 +72,30 @@ impl Keys {
         SignerKey::P256(point.as_bytes()[1..].try_into().unwrap())
     }
 
-    fn sign(&self, p256: bool, builder: &EntryBuilder) -> Vec<u8> {
-        if p256 {
-            use p256::ecdsa::signature::Signer as _;
-            builder.build(&self.p256_key().id(), |message| {
-                let signature: p256::ecdsa::Signature = self.p256.sign(message);
-                p256_rule::normalize_s(&signature.to_bytes().into())
-            })
-        } else {
-            builder.build(&self.ed25519.verifying_key().to_bytes(), |message| {
+    fn secp256k1_key(&self) -> SignerKey {
+        let point = self.secp256k1.verifying_key().to_encoded_point(false);
+        SignerKey::Secp256k1(point.as_bytes()[1..].try_into().unwrap())
+    }
+
+    fn sign(&self, alg: Alg, builder: &EntryBuilder) -> Vec<u8> {
+        match alg {
+            Alg::P256 => {
+                use p256::ecdsa::signature::Signer as _;
+                builder.build(&self.p256_key().id(), |message| {
+                    let signature: p256::ecdsa::Signature = self.p256.sign(message);
+                    p256_rule::normalize_s(&signature.to_bytes().into())
+                })
+            }
+            Alg::Secp256k1 => {
+                use k256::ecdsa::signature::Signer as _;
+                builder.build(&self.secp256k1_key().id(), |message| {
+                    let signature: k256::ecdsa::Signature = self.secp256k1.sign(message);
+                    k1_rule::normalize_s(&signature.to_bytes().into())
+                })
+            }
+            Alg::Ed25519 => builder.build(&self.ed25519.verifying_key().to_bytes(), |message| {
                 self.ed25519.sign(message).to_bytes()
-            })
+            }),
         }
     }
 }
@@ -130,12 +154,13 @@ fn schema() -> SchemaRule {
 struct Scenario {
     name: &'static str,
     policy: Policy,
-    p256: bool,
+    alg: Alg,
 }
 
 fn scenarios(keys: &Keys) -> Vec<Scenario> {
     let ed = SignerRule::new(vec![keys.ed25519_key()]);
     let p2 = SignerRule::new(vec![keys.p256_key()]);
+    let k1 = SignerRule::new(vec![keys.secp256k1_key()]);
     let ledger = LedgerRule {
         postings_tag: TAG_POSTINGS,
         issuers: vec![ISSUER],
@@ -157,32 +182,32 @@ fn scenarios(keys: &Keys) -> Vec<Scenario> {
         Scenario {
             name: "envelope only",
             policy: Policy::default(),
-            p256: false,
+            alg: Alg::Ed25519,
         },
         Scenario {
             name: "signer ed25519",
             policy: only(&|p| p.signer = Some(ed.clone())),
-            p256: false,
+            alg: Alg::Ed25519,
         },
         Scenario {
             name: "signer p256",
             policy: only(&|p| p.signer = Some(p2.clone())),
-            p256: true,
+            alg: Alg::P256,
         },
         Scenario {
             name: "schema",
             policy: only(&|p| p.schema = Some(schema())),
-            p256: false,
+            alg: Alg::Ed25519,
         },
         Scenario {
             name: "time",
             policy: only(&|p| p.time = Some(time)),
-            p256: false,
+            alg: Alg::Ed25519,
         },
         Scenario {
             name: "ledger",
             policy: only(&|p| p.ledger = Some(ledger.clone())),
-            p256: false,
+            alg: Alg::Ed25519,
         },
         Scenario {
             name: "schema time ledger",
@@ -190,17 +215,27 @@ fn scenarios(keys: &Keys) -> Vec<Scenario> {
                 signer: None,
                 ..full(ed.clone())
             },
-            p256: false,
+            alg: Alg::Ed25519,
         },
         Scenario {
             name: "full ed25519",
             policy: full(ed.clone()),
-            p256: false,
+            alg: Alg::Ed25519,
         },
         Scenario {
             name: "full p256",
             policy: full(p2.clone()),
-            p256: true,
+            alg: Alg::P256,
+        },
+        Scenario {
+            name: "signer secp256k1",
+            policy: only(&|p| p.signer = Some(k1.clone())),
+            alg: Alg::Secp256k1,
+        },
+        Scenario {
+            name: "full secp256k1",
+            policy: full(k1.clone()),
+            alg: Alg::Secp256k1,
         },
     ]
 }
@@ -253,7 +288,7 @@ fn cycles_per_rule() {
     for scenario in scenarios(&keys) {
         let entries = |count: u64| -> Vec<Vec<u8>> {
             (0..count)
-                .map(|i| keys.sign(scenario.p256, &transfer(i)))
+                .map(|i| keys.sign(scenario.alg, &transfer(i)))
                 .collect()
         };
         let mut lengths = vec![];
@@ -309,10 +344,11 @@ fn guest_rejects_forgeries_like_native() {
     let keys = Keys::new();
     let full_p256 = scenarios(&keys).into_iter().nth(8).unwrap().policy;
     let full_ed = scenarios(&keys).into_iter().nth(7).unwrap().policy;
+    let full_k1 = scenarios(&keys).into_iter().nth(10).unwrap().policy;
 
     let mut cases: Vec<(&str, &Policy, Vec<u8>)> = vec![];
-    let good_p = keys.sign(true, &transfer(0));
-    let good_e = keys.sign(false, &transfer(0));
+    let good_p = keys.sign(Alg::P256, &transfer(0));
+    let good_e = keys.sign(Alg::Ed25519, &transfer(0));
     let at = good_p.len() - 64;
     let mut high_s = good_p.clone();
     let signature: [u8; 64] = good_p[at..].try_into().unwrap();
@@ -322,7 +358,7 @@ fn guest_rejects_forgeries_like_native() {
     let mut e_sig = good_e.clone();
     e_sig[at + 5] ^= 1;
     let unbalanced = keys.sign(
-        true,
+        Alg::P256,
         &transfer(0).field(
             TAG_POSTINGS,
             encode_postings(&[
@@ -350,6 +386,18 @@ fn guest_rejects_forgeries_like_native() {
     cases.push(("p256 body flipped", &full_p256, p_body));
     cases.push(("ed25519 signature flipped", &full_ed, e_sig));
     cases.push(("ledger wraps to balance", &full_p256, unbalanced));
+    let good_k = keys.sign(Alg::Secp256k1, &transfer(0));
+    let signature_k: [u8; 64] = good_k[at..].try_into().unwrap();
+    let mut k_high_s = good_k.clone();
+    k_high_s[at..].copy_from_slice(&k1_rule::negate_s(&signature_k));
+    let mut k_body = good_k.clone();
+    k_body[at - 1] ^= 1;
+    let mut k_r = good_k.clone();
+    k_r[at + 31] ^= 1;
+    cases.push(("secp256k1 valid", &full_k1, good_k));
+    cases.push(("secp256k1 high s", &full_k1, k_high_s));
+    cases.push(("secp256k1 body flipped", &full_k1, k_body));
+    cases.push(("secp256k1 r flipped", &full_k1, k_r));
 
     for (name, policy, entry) in cases {
         let input = input(policy, vec![entry]);

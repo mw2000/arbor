@@ -8,7 +8,8 @@
 //! rules       rule_count x { kind: u8, body }, kinds strictly increasing
 //!
 //! kind 1, signer:  key_count u16, keys x { scheme u8, key }, key IDs strictly increasing
-//!                  scheme 1 = Ed25519 (key 32 bytes), scheme 2 = ECDSA P-256 (key 64 bytes, x || y)
+//!                  scheme 1 = Ed25519 (key 32 bytes), scheme 2 = ECDSA P-256 (key 64 bytes, x || y),
+//!                  scheme 3 = ECDSA secp256k1 (key 64 bytes, x || y)
 //! kind 2, schema:  max_entry_bytes u32, allow_unknown bool, field_count u8,
 //!                  fields x { tag u16, required bool, kind u8, min_len u16, max_len u16 } (tags strictly increasing)
 //! kind 3, time:    strict bool
@@ -45,18 +46,22 @@ const KIND_MANIFEST: u8 = 5;
 pub struct PolicyId(pub Hash);
 
 const P256_KEY_ID_DOMAIN: &[u8] = b"arbor/p256-key/v1";
+const SECP256K1_KEY_ID_DOMAIN: &[u8] = b"arbor/secp256k1-key/v1";
 
 /// An allowlisted public key.
 ///
 /// Entries name their signer by a 32-byte key ID: the public key itself for
-/// Ed25519, and `SHA-256("arbor/p256-key/v1" || x || y)` for P-256, whose
-/// keys do not fit 32 bytes.
+/// Ed25519, `SHA-256("arbor/p256-key/v1" || x || y)` for P-256, and
+/// `SHA-256("arbor/secp256k1-key/v1" || x || y)` for secp256k1. The domains
+/// differ, so the same 64 bytes under two schemes are two distinct keys.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SignerKey {
     /// Ed25519 with strict verification (canonical `s`, no small-order keys or `R`).
     Ed25519([u8; 32]),
     /// ECDSA P-256 over SHA-256 with low `s`; the key is `x || y`, big-endian.
     P256([u8; 64]),
+    /// ECDSA secp256k1 over SHA-256 with low `s`; the key is `x || y`, big-endian.
+    Secp256k1([u8; 64]),
 }
 
 impl SignerKey {
@@ -65,6 +70,7 @@ impl SignerKey {
         match self {
             SignerKey::Ed25519(key) => *key,
             SignerKey::P256(key) => sha256(&[P256_KEY_ID_DOMAIN, key]),
+            SignerKey::Secp256k1(key) => sha256(&[SECP256K1_KEY_ID_DOMAIN, key]),
         }
     }
 }
@@ -297,6 +303,7 @@ fn check_list<T, K: Ord>(items: &[T], max: u32, key: impl Fn(&T) -> K) -> Result
 
 const SCHEME_ED25519: u8 = 1;
 const SCHEME_P256: u8 = 2;
+const SCHEME_SECP256K1: u8 = 3;
 
 fn encode_signer(out: &mut Vec<u8>, rule: &SignerRule) {
     let key_count = u16::try_from(rule.keys.len()).expect("bounded by SIGNER_KEYS_MAX");
@@ -309,6 +316,10 @@ fn encode_signer(out: &mut Vec<u8>, rule: &SignerRule) {
             }
             SignerKey::P256(bytes) => {
                 put_u8(out, SCHEME_P256);
+                out.extend_from_slice(bytes);
+            }
+            SignerKey::Secp256k1(bytes) => {
+                put_u8(out, SCHEME_SECP256K1);
                 out.extend_from_slice(bytes);
             }
         }
@@ -325,6 +336,7 @@ fn decode_signer(reader: &mut Reader<'_>) -> Result<SignerRule, DecodeError> {
         let key = match reader.u8()? {
             SCHEME_ED25519 => SignerKey::Ed25519(reader.array()?),
             SCHEME_P256 => SignerKey::P256(reader.array()?),
+            SCHEME_SECP256K1 => SignerKey::Secp256k1(reader.array()?),
             _ => return Err(DecodeError::BadTag),
         };
         keys.push(key);
@@ -458,6 +470,13 @@ mod tests {
         let mut q = base.clone();
         q.signer = Some(SignerRule::new(vec![SignerKey::P256([2; 64])]));
         assert_ne!(p.id(), q.id());
+        let mut k = base.clone();
+        k.signer = Some(SignerRule::new(vec![SignerKey::Secp256k1([2; 64])]));
+        assert_ne!(k.id(), q.id());
+        assert_ne!(
+            SignerKey::Secp256k1([2; 64]).id(),
+            SignerKey::P256([2; 64]).id()
+        );
         variants.push(p);
         let mut p = base.clone();
         p.schema.as_mut().unwrap().fields[0].max_len = 33;

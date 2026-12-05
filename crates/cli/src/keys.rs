@@ -155,10 +155,11 @@ impl EntrySigner {
     }
 }
 
-/// `p256:<128 hex>` or `ed25519:<64 hex>`.
+/// `p256:<128 hex>`, `secp256k1:<128 hex>`, or `ed25519:<64 hex>`.
 pub fn format_public_key(key: &SignerKey) -> String {
     match key {
         SignerKey::P256(xy) => format!("p256:{}", hex(xy)),
+        SignerKey::Secp256k1(xy) => format!("secp256k1:{}", hex(xy)),
         SignerKey::Ed25519(key) => format!("ed25519:{}", hex(key)),
     }
 }
@@ -201,6 +202,15 @@ pub fn parse_public_key(text: &str) -> Result<SignerKey, String> {
             let key = p256::ecdsa::VerifyingKey::from_sec1_bytes(&sec1)
                 .map_err(|_| "not a valid P-256 public key")?;
             Ok(p256_key(&key))
+        }
+        // Allowlist only: the CLI does not generate or sign with secp256k1 keys.
+        "secp256k1" => {
+            let xy: [u8; 64] = bytes
+                .try_into()
+                .map_err(|_| "secp256k1 keys are 64 bytes, x || y")?;
+            arbor_policy::rules::secp256k1::Key::parse(&xy)
+                .ok_or("not a valid secp256k1 public key")?;
+            Ok(SignerKey::Secp256k1(xy))
         }
         other => Err(format!("unknown key scheme {other:?}")),
     }

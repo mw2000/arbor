@@ -492,6 +492,7 @@ dependencies = [
  "arbor-core",
  "arbor-policy",
  "jolt-inlines-p256",
+ "jolt-inlines-secp256k1",
  "jolt-sdk",
  "serde",
 ]
@@ -517,7 +518,9 @@ version = "0.1.0"
 dependencies = [
  "ed25519-dalek",
  "jolt-inlines-p256",
+ "jolt-inlines-secp256k1",
  "jolt-inlines-sha2",
+ "k256",
  "p256",
  "serde",
  "sha2",

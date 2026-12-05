@@ -13,10 +13,11 @@ arbor-core = { path = "../core", default-features = false }
 arbor-policy = { path = "../policy", default-features = false }
 serde = { version = "1", default-features = false, features = ["derive", "alloc"] }
 
-# The policy engine's P-256 signer rule emits Jolt P-256 inlines, which every
+# The policy engine's P-256 and secp256k1 signer rules emit Jolt inlines, which every
 # host must register to preprocess, prove, or verify this guest.
 [target.'cfg(not(any(target_arch = "riscv32", target_arch = "riscv64")))'.dependencies]
 jolt-inlines-p256 = { git = "https://github.com/a16z/jolt", rev = "00df7b6712cb5a79ecbdb4fb4c52ae9f4b050b8d", features = ["host"] }
+jolt-inlines-secp256k1 = { git = "https://github.com/a16z/jolt", rev = "00df7b6712cb5a79ecbdb4fb4c52ae9f4b050b8d", features = ["host"] }
 
 [dev-dependencies]
 arbor-policy = { path = "../policy" }

@@ -14,7 +14,8 @@ tree, so the policy check and the root cover the same data.
 | `policy_id` | SHA-256 of the policy's canonical bytes. The verifier hashes the policy it expects and compares. |
 | `state_before`, `state_after` | Salted commitments to the private state (last timestamp, ledger balances). |
 | `window` | Every timestamp in the batch is inside `[not_before, not_after]`. The verifier decides whether that window is acceptable. |
-| `entry_count` | Number of entries checked. |
+| `entry_count` | Number of leaves checked (entries and manifests). |
+| `entries_pending` | Entries under a signed manifest that is still open after the batch, so not yet proven signed. Must be 0 at any head an auditor reports as fully signed. |
 
 To accept batch k+1, a verifier also checks that its `state_before` equals batch k's
 `state_after`. The chain starts at `State::genesis_commitment()`, the empty state under the
@@ -33,7 +34,23 @@ violation rejects the batch (the guest panics, so no valid proof exists):
     keys.
   - ECDSA P-256 over SHA-256 requires low `s`. Operators must normalize KMS output with
     `rules::p256::normalize_s`.
-  - Allowlists can mix both schemes.
+  - ECDSA secp256k1 over SHA-256 (not Keccak) requires low `s`
+    (`rules::secp256k1::normalize_s`). It is the cheapest scheme in the guest.
+  - Allowlists can mix schemes. Key IDs are domain-separated per scheme, so the same 64 bytes
+    under P-256 and secp256k1 are two different keys.
+- **Manifest** (optional, needs a signer rule). An allowlisted signer signs one manifest leaf
+  (`"arbor/m1"`) over `(policy_id, signer, seq, time, count, digest)` instead of signing each
+  entry. The next `count` leaves are its entries; `digest` chains them in order
+  (`link_i = SHA-256(link_{i-1} || entry_i)`). The rules:
+  - `seq` is exactly the signer's previous sequence number plus 1, tracked in the committed
+    state, so replayed, reordered, or withheld manifests fail.
+  - Coverage is positional, so no entry is covered twice and a manifest cannot vouch for part
+    of its list; a new manifest cannot start while one is open.
+  - Covered entries name the manifest's signer, carry an all-zero signature, are not
+    timestamped after the manifest, and still pass every other rule.
+  - A manifest may span proof batches. The open manifest lives in the committed state, and the
+    statement's `entries_pending` says how many of its entries are not yet proven signed.
+  - Entries outside a manifest still need their own signature.
 - **Schema.** Required fields are present and unknown fields are rejected unless allowed.
   Length bounds are inclusive. Field kinds are bytes or printable ASCII. There is a maximum
   envelope size.
@@ -49,6 +66,15 @@ The byte formats (entry envelope, policy, state, postings) are documented at the
 `entry.rs`, `policy.rs`, `state.rs`, and `rules/ledger.rs`. Decoders accept only canonical
 bytes, so each policy has exactly one ID.
 
+## Incremental checking
+
+`Checker::new(policy_bytes, window)` then `checker.apply(&mut state, leaf)` checks one leaf at a
+time; on error the state is unchanged. `checker.apply_all(&mut state, leaves)` admits a whole
+submission or none of it. `check_batch` is exactly `Checker` over each leaf, so batches compose:
+checking A then B from the carried state gives the same verdict and final state as checking
+A ++ B, at any split point, including inside an open manifest. `tests/compose.rs` checks this,
+and that leaves admitted one at a time always form a batch the prover accepts.
+
 ## Cost inside the guest
 
 Measured with `crates/policy-guest`, which appends the batch and then checks it, as the
@@ -60,6 +86,7 @@ instructions), which is what `max_trace_length` limits. Jolt rev `00df7b6`.
 | --- | ---: |
 | Signer, Ed25519 (software; Jolt has no Ed25519 or SHA-512 inline) | 741,577 |
 | Signer, ECDSA P-256 (Jolt P-256 and SHA-256 inlines) | 450,656 |
+| Signer, ECDSA secp256k1 (Jolt secp256k1 and SHA-256 inlines) | 182,702 |
 | Ledger (2 postings, balance update) | 2,676 |
 | Schema (3 fields) | 440 |
 | Time | 35 |
@@ -70,6 +97,7 @@ instructions), which is what `max_trace_length` limits. Jolt rev `00df7b6`.
 | --- | ---: | ---: |
 | No rules (append and parse only) | 21,215 | 789 |
 | Schema, time, and ledger | 24,407 | 685 |
+| All rules, secp256k1 signer | 208,599 | 80 |
 | All rules, P-256 signer | 474,490 | 35 |
 | All rules, Ed25519 signer | 763,024 | 21 |
 
@@ -87,31 +115,51 @@ Cycles for one verification of a 190-byte message, inside the guest at Jolt `00d
 
 | Scheme | Cycles | Entries per 2^24 proof under a full policy (estimated) |
 | --- | ---: | ---: |
-| secp256k1 ECDSA (Jolt `ecdsa_verify`, GLV) | 183,397 | about 80 |
+| secp256k1 ECDSA (the signer rule, Jolt `ecdsa_verify`, GLV) | 183,397 | 80 (measured) |
 | BIP-340 Schnorr on secp256k1 (prototype on Jolt's inlines) | 188,318 | about 79 |
 | ECDSA P-256 (the signer rule) | 453,227 | 35 (measured) |
 | Ed25519 (the signer rule, software) | 787,904 | 21 (measured) |
 
 secp256k1 is 2.5 times cheaper than P-256 because its endomorphism (GLV) halves the scalar
 multiplications, where P-256 relies on prover-supplied fake-GLV advice that the guest must
-check. P-256 stays the default because HSMs, cloud KMSs, and passkeys sign with it. A
-secp256k1 signer rule would suit wallets and Bitcoin or Ethereum signers. The BIP-340 code is
+check. P-256 stays the default because HSMs, cloud KMSs, and passkeys sign with it; the
+secp256k1 rule suits wallets and Bitcoin or Ethereum signers. The BIP-340 code is
 a measurement prototype in `policy-guest`, not a rule: it takes the key's full point (x and
 even y) so the guest needs no square root.
+
+### Signed manifests
+
+The same bank transfers under the full policy with a P-256 signer, signed per entry or in
+manifests, cut into guest batches as the prover would (`tests/manifests.rs`):
+
+| Signing | Cycles per entry | Entries per 2^24 proof | Gain |
+| --- | ---: | ---: | ---: |
+| One P-256 signature per entry | 478,674 | 35 | 1.0x |
+| Manifest of 10 | 84,049 | 199 | 5.7x |
+| Manifest of 100 | 41,100 | 408 | 11.6x |
+| Manifest of 1,000 | 36,802 | 455 | 13.0x |
+
+At 1,000 entries per manifest the signature costs 454 cycles per entry. What remains is the
+append (14,531), the manifest digest link (8,587, one SHA-256 over the entry), ledger (2,597),
+envelope parse (2,478), and schema (440). The gain levels off near 13x, not 20x, because the
+append and the digest link both hash every entry. Against a secp256k1 signer per entry
+(211,707), manifests of 1,000 are 5.8x cheaper.
 
 Reproduce the measurements (needs the `jolt` CLI):
 
 ```sh
 cargo test --release -p arbor-policy-guest --test cycles -- --ignored --nocapture --test-threads 1
 cargo test --release -p arbor-policy-guest --test signatures -- --ignored --nocapture
+cargo test --release -p arbor-policy-guest --test manifests -- --ignored --nocapture
 ```
 
 The same command also runs a differential check: the guest must accept and reject the same
-vectors as the native code (valid signatures, high-s and tampered P-256, tampered Ed25519, and
-a ledger that balances only by wrapping).
+vectors as the native code (valid signatures, high-s and tampered P-256 and secp256k1,
+tampered Ed25519, and a ledger that balances only by wrapping).
 
 ## Host requirements
 
 A prover or verifier host that runs a guest using this crate must link the inline
-registrations: `extern crate jolt_inlines_sha2; extern crate jolt_inlines_p256;`, with their
-`host` features.
+registrations: `extern crate jolt_inlines_sha2; extern crate jolt_inlines_p256;
+extern crate jolt_inlines_secp256k1;`, with their `host` features. `arbor-guest` already links
+them, so hosts that depend on it need nothing more.

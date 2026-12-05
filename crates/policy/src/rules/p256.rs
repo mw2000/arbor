@@ -26,32 +26,17 @@ const ORDER_HALF_BE: [u8; 32] = [
 
 /// True when `s` is in `[1, floor(n / 2)]`.
 pub fn s_is_low(signature: &[u8; 64]) -> bool {
-    let s = &signature[32..];
-    let zero = s.iter().all(|byte| *byte == 0);
-    // Big-endian byte arrays of equal length compare like the integers.
-    !zero && s <= &ORDER_HALF_BE[..]
+    super::ecdsa::s_is_low(signature, &ORDER_HALF_BE)
 }
 
 /// The low-`s` form of a valid signature, as the signer rule requires.
 pub fn normalize_s(signature: &[u8; 64]) -> [u8; 64] {
-    if s_is_low(signature) {
-        *signature
-    } else {
-        negate_s(signature)
-    }
+    super::ecdsa::normalize_s(signature, &ORDER_BE, &ORDER_HALF_BE)
 }
 
 /// Returns `n - s` for an `s` in `[1, n)`: the other valid encoding of a signature.
 pub fn negate_s(signature: &[u8; 64]) -> [u8; 64] {
-    let mut out = *signature;
-    let mut borrow = 0i16;
-    for index in (0..32).rev() {
-        let difference = i16::from(ORDER_BE[index]) - i16::from(signature[32 + index]) - borrow;
-        borrow = i16::from(difference < 0);
-        out[32 + index] = (difference + (borrow << 8)) as u8;
-    }
-    assert_eq!(borrow, 0, "s must be below n");
-    out
+    super::ecdsa::negate_s(signature, &ORDER_BE)
 }
 
 #[cfg(any(target_arch = "riscv32", target_arch = "riscv64"))]
