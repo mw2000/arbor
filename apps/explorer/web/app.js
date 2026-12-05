@@ -18,7 +18,11 @@ const ICON = { pass: "✓", fail: "✗", skip: "–", run: "…" };
 
 async function api(path) {
   const response = await fetch(`api/${path}`);
-  if (!response.ok) throw new Error(`${path}: HTTP ${response.status} ${await response.text()}`);
+  if (!response.ok) {
+    const error = new Error(`${path}: HTTP ${response.status} ${await response.text()}`);
+    error.status = response.status;
+    throw error;
+  }
   return response.json();
 }
 
@@ -521,7 +525,16 @@ pages.trust = async () => {
 
 // ---------------------------------------------------------------------------
 
-async function route() {
+// The explorer answers 502/503/504 while an upstream (the service, log, or a witness) is
+// down or still starting, so a page that hits one retries with backoff instead of showing
+// the error forever. Each navigation starts over; a retry for a page you left never runs.
+const RETRY_STATUSES = [502, 503, 504];
+const RETRY_DELAY_MS_MIN = 1_000;
+const RETRY_DELAY_MS_MAX = 30_000;
+let routeRun = 0;
+
+async function route(attempt = 0) {
+  const run = ++routeRun;
   const name = location.hash.replace(/^#\/?/, "") || "overview";
   const page = pages[name] ? name : "overview";
   document.querySelectorAll("nav a").forEach((a) => a.classList.toggle("active", a.dataset.page === page));
@@ -529,11 +542,16 @@ async function route() {
   try {
     await pages[page]();
   } catch (error) {
-    $("#page").innerHTML = `<div class="verdict fail">✗ ${esc(error.message)}</div>`;
+    if (run !== routeRun) return;
+    const retry = RETRY_STATUSES.includes(error.status);
+    const delay = Math.min(RETRY_DELAY_MS_MIN * 2 ** Math.min(attempt, 5), RETRY_DELAY_MS_MAX);
+    $("#page").innerHTML = `<div class="verdict fail">✗ ${esc(error.message)}</div>` +
+      (retry ? `<p class="muted retrying">Upstream unavailable; retrying in ${delay / 1000} s (attempt ${attempt + 1}).</p>` : "");
+    if (retry) setTimeout(() => run === routeRun && route(attempt + 1), delay);
   }
 }
 
 config = await api("config");
 $("#origin").textContent = config.origin;
-window.addEventListener("hashchange", route);
+window.addEventListener("hashchange", () => route());
 route();

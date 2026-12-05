@@ -123,6 +123,12 @@ COPY --from=builder /app/apps/explorer/demo.sh /usr/local/bin/arbor-explorer-dem
 # Copy the pre-compiled guest ELF.
 COPY --from=builder /app/guest-elf /opt/arbor/guest-elf
 
+# The Dory setups `arbor setup` derived above (deterministic, pinned by SHA-256 in
+# arbor-verify). Startup only checks their hashes instead of deriving them again, which
+# takes about 80 s on a 4-core machine; a file that fails its pin is re-derived.
+COPY --from=builder --chown=arbor:arbor /root/.cache/dory/dory_28.urs /root/.cache/dory/dory_34.urs \
+    /home/arbor/.cache/dory/
+
 # Engine store (checkpoint, jobs, proofs) lives under /data.
 RUN mkdir -p /data && chown arbor:arbor /data
 VOLUME ["/data"]

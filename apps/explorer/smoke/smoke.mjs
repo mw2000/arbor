@@ -30,12 +30,19 @@ page.on("response", (response) => {
   if (response.status() >= 400) consoleLines.push(`http ${response.status()}: ${response.url()}`);
 });
 try {
-  // One ZK proof, from the proof chain page. A page that failed to load shows its error in
-  // a .verdict.fail and never retries, so stop on that at once with its text.
+  // One ZK proof, from the proof chain page. The page retries an unavailable upstream on its
+  // own (shown as .retrying); any other load error is final, so stop on it with its text.
   await page.goto(`${base}#/proofs`);
-  await page.waitForSelector(".zk-one, #page > .verdict.fail", { timeout: STEP_MS });
-  const loadError = await page.$eval("#page", (p) => p.querySelector(":scope > .verdict.fail")?.innerText ?? null);
-  if (loadError) throw new Error(`proofs page failed to load: ${loadError}`);
+  const loaded = await page.waitForFunction(
+    () => {
+      if (document.querySelector(".zk-one")) return "ok";
+      const error = document.querySelector("#page > .verdict.fail");
+      return error && !document.querySelector("#page .retrying") && error.innerText;
+    },
+    { timeout: STEP_MS },
+  );
+  const loadError = await loaded.jsonValue();
+  if (loadError !== "ok") throw new Error(`proofs page failed to load: ${loadError}`);
   const id = await page.$eval(".zk-one", (button) => button.dataset.id);
   const started = Date.now();
   await page.click(".zk-one");
