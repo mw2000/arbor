@@ -98,6 +98,24 @@ they are in the domain (leaf, root, checkpoint, job), not after their type.
 sizes and IDs. Every new failure mode gets a Prometheus counter, registered in `arbor_metrics::REGISTRY`
 (see that crate's docs for naming). The service serves `/metrics` and `/healthz`.
 
+## Pinned guest builds
+
+Auditors verify proofs against pinned values in `crates/verify/src/lib.rs`:
+`APPEND_VERIFIER_KEY_ID`, `DISCLOSURE_VERIFIER_KEY_ID`, `APPEND_GUEST_ELF_SHA256`, and
+`DISCLOSURE_GUEST_ELF_SHA256`. The service and `arbor-prover` refuse to start when their key is
+not the pin. **Any commit that changes what a guest compiles (`crates/guest`, `crates/disclosure`,
+`crates/core`, `crates/policy`, their dependencies, the toolchain, or the Jolt rev) must update
+those pins in the same commit.** Regenerate them with the jolt CLI at the workspace's Jolt rev:
+
+```sh
+cargo install --locked --git https://github.com/a16z/jolt --rev <rev in Cargo.toml> --bin jolt jolt
+rm -rf ~/.cache/dory          # keys must come from the public Dory seed alone
+cargo test --release -p arbor-verify --test reproducible_keys -- --ignored --nocapture
+```
+
+The test prints the four values to paste and fails while any differs. CI's "Verifier keys
+reproduce from public data" job runs it on a fresh machine; a red run there means a missing repin.
+
 ## Workflow
 
 - Push to `main` directly. Rebase on `origin/main` first and run the checks above. Never
