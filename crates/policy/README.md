@@ -196,6 +196,23 @@ kind-5 machinery:
   initiator. Sequence numbers would need their own space per role, so an approver that also
   signs kind-5 manifests cannot replay one kind as the other.
 
+### Policy transitions
+
+One transition leaf in a batch of 8 Ed25519-signed entries, with 2-of-3 governance and a
+224-byte new policy (`tests/transitions.rs`):
+
+| Transition | Cycles over the same batch without it | In `rule_transition` |
+| --- | ---: | ---: |
+| Revocation, 2 of 3 admins (immediate) | 1,681,803 | 1,603,686 |
+| Revocation, 3 of 3 admins | 2,464,182 | 2,381,853 |
+| Announcement, 2 of 3 admins (pending) | 1,654,288 | 1,616,474 |
+| Activation (unsigned, matches the pending policy) | 97,099 | 24,768 |
+
+Each admin signature costs one Ed25519 verification, about 780k cycles; the rest is parsing and
+hashing the carried policy. Activation needs no signature, and most of its cost is decoding the
+new policy for the entries after it. A transition is rare, so one per batch fits easily in a
+2^24 trace.
+
 Reproduce the measurements (needs the `jolt` CLI):
 
 ```sh
@@ -203,6 +220,7 @@ cargo test --release -p arbor-policy-guest --test cycles -- --ignored --nocaptur
 cargo test --release -p arbor-policy-guest --test signatures -- --ignored --nocapture
 cargo test --release -p arbor-policy-guest --test manifests -- --ignored --nocapture
 cargo test --release -p arbor-policy-guest --test controls -- --ignored --nocapture --test-threads 1
+cargo test --release -p arbor-policy-guest --test transitions -- --ignored --nocapture --test-threads 1
 ```
 
 The same command also runs a differential check: the guest must accept and reject the same
