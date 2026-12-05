@@ -242,6 +242,7 @@ fn tampered_statement_does_not_verify() {
                 window_not_before: 0,
                 window_not_after: u64::MAX,
                 entry_count: 3,
+                entries_pending: 0,
             }),
             ..real
         },

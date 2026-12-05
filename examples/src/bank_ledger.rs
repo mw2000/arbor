@@ -77,6 +77,7 @@ fn policy(signers: &[&EntrySigner]) -> Policy {
             postings_tag: TAG_POSTINGS,
             issuers: vec![EXTERNAL],
         }),
+        manifest: None,
     }
 }
 

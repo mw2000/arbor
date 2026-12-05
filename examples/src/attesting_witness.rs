@@ -51,6 +51,7 @@ fn policy(signer: &EntrySigner, max_entry_bytes: u32) -> Policy {
         }),
         time: Some(TimeRule { strict: true }),
         ledger: None,
+        manifest: None,
     }
 }
 

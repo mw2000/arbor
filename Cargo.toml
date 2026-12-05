@@ -15,6 +15,10 @@ lto = "fat"
 strip = false
 codegen-units = 1
 
+# Signature checks dominate debug test time (policy property tests, node tests).
+[profile.dev.package.curve25519-dalek]
+opt-level = 3
+
 [patch.crates-io]
 ark-bn254 = { git = "https://github.com/a16z/arkworks-algebra", branch = "dev/twist-shout" }
 ark-ff = { git = "https://github.com/a16z/arkworks-algebra", branch = "dev/twist-shout" }

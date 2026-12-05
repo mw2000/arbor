@@ -213,6 +213,8 @@ pub fn audit_chain(
         root: config.start.head.root,
         tree_size: config.start.head.size,
         policy_state: config.start.state,
+        // Bound by the trusted state commitment; the first proof sets it.
+        entries_pending: 0,
     };
     for path in &ordered {
         let (batch, file, head_new) = match check_batch(path, checker, config, &expect, &head) {

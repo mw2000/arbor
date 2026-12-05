@@ -146,6 +146,7 @@ fn scenarios(keys: &Keys) -> Vec<Scenario> {
         schema: Some(schema()),
         time: Some(time),
         ledger: Some(ledger.clone()),
+        manifest: None,
     };
     let only = |f: &dyn Fn(&mut Policy)| {
         let mut policy = Policy::default();

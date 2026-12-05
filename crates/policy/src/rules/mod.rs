@@ -1,7 +1,7 @@
 //! The rules. Each module checks one rule against one entry.
 //!
-//! Rules are evaluated in a fixed order (signer, schema, time, ledger) by
-//! [`crate::check_batch`]. They are public so benchmarks can time each one.
+//! Rules are evaluated in a fixed order (signer or manifest coverage, schema,
+//! time, ledger) by [`crate::Checker`]. They are public so benchmarks can time each one.
 
 pub mod ledger;
 pub mod p256;
@@ -46,4 +46,25 @@ pub enum Violation {
     BalanceOverflow { account: u64 },
     /// The state would exceed `STATE_ACCOUNTS_MAX` accounts.
     AccountsTooMany,
+    /// A manifest leaf is malformed.
+    ManifestMalformed(DecodeError),
+    /// A manifest was signed for another policy, or an open manifest's
+    /// entries arrive under another policy.
+    ManifestPolicyMismatch,
+    /// A manifest covers no entries or more than the policy's `entries_max`.
+    ManifestCount,
+    /// A manifest's sequence number is not exactly its signer's previous one plus 1.
+    ManifestSequence,
+    /// A manifest's time is outside the batch window.
+    ManifestTimeOutsideWindow,
+    /// A covered entry names a signer other than its manifest's.
+    ManifestSignerMismatch,
+    /// A covered entry carries a signature of its own; covered entries carry zeros.
+    ManifestEntrySigned,
+    /// A covered entry is timestamped after its manifest was signed.
+    ManifestEntryLate,
+    /// The covered entries do not hash to the manifest's digest.
+    ManifestDigest,
+    /// The state would exceed `STATE_SIGNERS_MAX` manifest signers.
+    SignersTooMany,
 }

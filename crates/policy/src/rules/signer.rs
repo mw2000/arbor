@@ -24,14 +24,14 @@ enum Parsed {
 }
 
 /// An allowlist with key IDs computed once and keys parsed on first use.
-pub struct SignerKeys<'a> {
-    rule: &'a SignerRule,
+pub struct SignerKeys {
+    keys: Vec<SignerKey>,
     ids: Vec<[u8; 32]>,
     parsed: Vec<Option<Parsed>>,
 }
 
-impl<'a> SignerKeys<'a> {
-    pub fn new(rule: &'a SignerRule) -> Self {
+impl SignerKeys {
+    pub fn new(rule: &SignerRule) -> Self {
         assert!(!rule.keys.is_empty());
         let ids: Vec<[u8; 32]> = rule.keys.iter().map(SignerKey::id).collect();
         assert!(
@@ -40,13 +40,17 @@ impl<'a> SignerKeys<'a> {
         );
         let mut parsed = Vec::with_capacity(ids.len());
         parsed.resize_with(ids.len(), || None);
-        Self { rule, ids, parsed }
+        Self {
+            keys: rule.keys.clone(),
+            ids,
+            parsed,
+        }
     }
 
     fn parsed(&mut self, index: usize) -> Result<&Parsed, Violation> {
         assert!(index < self.parsed.len());
         if self.parsed[index].is_none() {
-            let parsed = match &self.rule.keys[index] {
+            let parsed = match &self.keys[index] {
                 SignerKey::Ed25519(bytes) => VerifyingKey::from_bytes(bytes)
                     .map(Parsed::Ed25519)
                     .map_err(|_| Violation::SignerKeyInvalid)?,
@@ -65,22 +69,34 @@ impl<'a> SignerKeys<'a> {
 /// Ed25519 uses strict verification: it rejects non-canonical `s`,
 /// small-order `R`, and small-order (weak) keys, so a signature cannot be
 /// mauled into another valid one. P-256 rejects high `s` for the same reason.
-pub fn check(keys: &mut SignerKeys<'_>, entry: &Entry<'_>) -> Result<(), Violation> {
+pub fn check(keys: &mut SignerKeys, entry: &Entry<'_>) -> Result<(), Violation> {
+    verify(
+        keys,
+        &entry.signer,
+        entry.signed_message(),
+        &entry.signature,
+    )
+}
+
+/// Checks that `signer` is allowlisted and `signature` over `message` verifies
+/// under its key. Entries and manifests share it.
+pub fn verify(
+    keys: &mut SignerKeys,
+    signer: &[u8; 32],
+    message: &[u8],
+    signature: &[u8; 64],
+) -> Result<(), Violation> {
     let index = keys
         .ids
-        .binary_search(&entry.signer)
+        .binary_search(signer)
         .map_err(|_| Violation::SignerNotAllowed)?;
-    assert_eq!(keys.ids[index], entry.signer);
+    assert_eq!(&keys.ids[index], signer);
 
     let valid = match keys.parsed(index)? {
-        Parsed::Ed25519(key) => {
-            let signature = Signature::from_bytes(&entry.signature);
-            key.verify_strict(entry.signed_message(), &signature)
-                .is_ok()
-        }
-        Parsed::P256(key) => {
-            p256::s_is_low(&entry.signature) && key.verify(entry.signed_message(), &entry.signature)
-        }
+        Parsed::Ed25519(key) => key
+            .verify_strict(message, &Signature::from_bytes(signature))
+            .is_ok(),
+        Parsed::P256(key) => p256::s_is_low(signature) && key.verify(message, signature),
     };
     if valid {
         Ok(())

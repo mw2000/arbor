@@ -4,7 +4,7 @@
 //!
 //! ```text
 //! magic       8 bytes  "arbor/p1"
-//! rule_count  u8       at most 4
+//! rule_count  u8       at most 5
 //! rules       rule_count x { kind: u8, body }, kinds strictly increasing
 //!
 //! kind 1, signer:  key_count u16, keys x { scheme u8, key }, key IDs strictly increasing
@@ -13,6 +13,7 @@
 //!                  fields x { tag u16, required bool, kind u8, min_len u16, max_len u16 } (tags strictly increasing)
 //! kind 3, time:    strict bool
 //! kind 4, ledger:  postings_tag u16, issuer_count u8, issuers u64 x issuer_count (strictly increasing)
+//! kind 5, manifest: entries_max u16 (1 through MANIFEST_ENTRIES_MAX); needs a signer rule
 //! ```
 //!
 //! Decoding accepts only canonical bytes, so `encode(decode(b)) == b` and the
@@ -25,7 +26,9 @@ use crate::codec::{
     put_count_u8, put_u16, put_u32, put_u64, put_u8, strictly_increasing, DecodeError, Reader,
 };
 use crate::hash::{sha256, Hash};
-use crate::{ENTRY_BYTES_MAX, LEDGER_ISSUERS_MAX, SCHEMA_FIELDS_MAX, SIGNER_KEYS_MAX};
+use crate::{
+    ENTRY_BYTES_MAX, LEDGER_ISSUERS_MAX, MANIFEST_ENTRIES_MAX, SCHEMA_FIELDS_MAX, SIGNER_KEYS_MAX,
+};
 
 /// First bytes of every policy encoding.
 pub const POLICY_MAGIC: [u8; 8] = *b"arbor/p1";
@@ -35,6 +38,7 @@ const KIND_SIGNER: u8 = 1;
 const KIND_SCHEMA: u8 = 2;
 const KIND_TIME: u8 = 3;
 const KIND_LEDGER: u8 = 4;
+const KIND_MANIFEST: u8 = 5;
 
 /// The hash that names a policy in the public statement.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -128,6 +132,17 @@ pub struct LedgerRule {
     pub issuers: Vec<u64>,
 }
 
+/// Allowlisted signers may vouch for many entries with one signed manifest
+/// instead of signing each entry. See [`crate::manifest`].
+///
+/// Entries outside any manifest still need their own signature, so a policy
+/// with this rule accepts both forms.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ManifestRule {
+    /// Most entries one manifest may cover, at most `MANIFEST_ENTRIES_MAX`.
+    pub entries_max: u16,
+}
+
 /// A policy: each rule is optional and appears at most once.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Policy {
@@ -135,6 +150,7 @@ pub struct Policy {
     pub schema: Option<SchemaRule>,
     pub time: Option<TimeRule>,
     pub ledger: Option<LedgerRule>,
+    pub manifest: Option<ManifestRule>,
 }
 
 impl PolicyId {
@@ -161,6 +177,7 @@ impl Policy {
             self.schema.is_some(),
             self.time.is_some(),
             self.ledger.is_some(),
+            self.manifest.is_some(),
         ]
         .iter()
         .filter(|present| **present)
@@ -186,6 +203,10 @@ impl Policy {
                 put_u64(&mut out, *issuer);
             }
         }
+        if let Some(rule) = &self.manifest {
+            put_u8(&mut out, KIND_MANIFEST);
+            put_u16(&mut out, rule.entries_max);
+        }
         out
     }
 
@@ -195,7 +216,7 @@ impl Policy {
         if reader.array::<8>()? != POLICY_MAGIC {
             return Err(DecodeError::BadHeader);
         }
-        let rule_count = reader.count_u8(4)?;
+        let rule_count = reader.count_u8(5)?;
         let mut policy = Policy::default();
         let mut kind_previous = 0u8;
         for _ in 0..rule_count {
@@ -213,6 +234,11 @@ impl Policy {
                     })
                 }
                 KIND_LEDGER => policy.ledger = Some(decode_ledger(&mut reader)?),
+                KIND_MANIFEST => {
+                    policy.manifest = Some(ManifestRule {
+                        entries_max: reader.u16()?,
+                    })
+                }
                 _ => return Err(DecodeError::BadTag),
             }
         }
@@ -244,6 +270,16 @@ impl Policy {
         }
         if let Some(rule) = &self.ledger {
             check_list(&rule.issuers, LEDGER_ISSUERS_MAX, |issuer| *issuer)?;
+        }
+        if let Some(rule) = &self.manifest {
+            if u32::from(rule.entries_max) > MANIFEST_ENTRIES_MAX {
+                return Err(DecodeError::TooLarge);
+            }
+            // A manifest is verified against the signer allowlist, and one
+            // that covers nothing is pointless.
+            if self.signer.is_none() || rule.entries_max == 0 {
+                return Err(DecodeError::Invalid);
+            }
         }
         Ok(())
     }
@@ -394,6 +430,7 @@ mod tests {
                 postings_tag: 2,
                 issuers: vec![0],
             }),
+            manifest: Some(ManifestRule { entries_max: 100 }),
         }
     }
 
@@ -433,6 +470,12 @@ mod tests {
         variants.push(p);
         let mut p = base.clone();
         p.ledger.as_mut().unwrap().issuers = vec![];
+        variants.push(p);
+        let mut p = base.clone();
+        p.manifest = Some(ManifestRule { entries_max: 101 });
+        variants.push(p);
+        let mut p = base.clone();
+        p.manifest = None;
         variants.push(p);
         for variant in variants {
             assert_ne!(variant.id(), base.id());
@@ -474,6 +517,22 @@ mod tests {
         let mut p = full_policy();
         p.schema.as_mut().unwrap().max_entry_bytes = ENTRY_BYTES_MAX + 1;
         assert_eq!(p.validate(), Err(DecodeError::TooLarge));
+        // Manifest bounds are inclusive at MANIFEST_ENTRIES_MAX and exclude 0.
+        let mut p = full_policy();
+        p.manifest = Some(ManifestRule {
+            entries_max: MANIFEST_ENTRIES_MAX as u16,
+        });
+        assert_eq!(p.validate(), Ok(()));
+        p.manifest = Some(ManifestRule {
+            entries_max: MANIFEST_ENTRIES_MAX as u16 + 1,
+        });
+        assert_eq!(p.validate(), Err(DecodeError::TooLarge));
+        p.manifest = Some(ManifestRule { entries_max: 0 });
+        assert_eq!(p.validate(), Err(DecodeError::Invalid));
+        // Manifests need an allowlist to verify against.
+        let mut p = full_policy();
+        p.signer = None;
+        assert_eq!(p.validate(), Err(DecodeError::Invalid));
     }
 
     #[test]

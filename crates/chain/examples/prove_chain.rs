@@ -101,6 +101,7 @@ fn policy(key: &SignerKey) -> Policy {
             postings_tag: 3,
             issuers: vec![ISSUER],
         }),
+        manifest: None,
     }
 }
 

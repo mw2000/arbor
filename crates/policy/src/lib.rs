@@ -16,8 +16,12 @@
 //! - [`State`]: the private state that rules carry between batches (the last
 //!   timestamp and ledger balances). Proofs expose only salted commitments to
 //!   it, and verifiers chain them from batch to batch.
+//! - [`manifest`]: signed batch manifests, where one signature covers up to
+//!   `MANIFEST_ENTRIES_MAX` entries instead of one signature per entry.
+//! - [`Checker`]: applies a policy one leaf at a time, for admission control.
 //! - [`check_batch`]: evaluates a policy over a batch and returns the public
-//!   [`Statement`], or the first [`Violation`].
+//!   [`Statement`], or the first [`Violation`]. It is `Checker` over each leaf,
+//!   so batches compose at any split point.
 //!
 //! The crate is `no_std` and allocation-light so it runs unchanged in the guest.
 //! Every input is bounded by the limits below; nothing loops on unbounded data.
@@ -30,19 +34,24 @@ mod batch;
 mod codec;
 mod entry;
 mod hash;
+pub mod manifest;
 mod policy;
 pub mod rules;
 mod state;
 
-pub use batch::{check_batch, check_batch_metered, Meter, NoMeter, Rejection, Statement, Window};
+pub use batch::{
+    check_batch, check_batch_metered, Checker, Meter, NoMeter, Rejection, Statement, Window,
+};
 pub use codec::DecodeError;
 pub use entry::{Entry, EntryBuilder, Field};
 pub use hash::{sha256, Hash};
+pub use manifest::{build_manifest, Manifest, MANIFEST_MAGIC};
 pub use policy::{
-    FieldKind, FieldRule, LedgerRule, Policy, PolicyId, SchemaRule, SignerKey, SignerRule, TimeRule,
+    FieldKind, FieldRule, LedgerRule, ManifestRule, Policy, PolicyId, SchemaRule, SignerKey,
+    SignerRule, TimeRule,
 };
 pub use rules::Violation;
-pub use state::{Salt, State, StateCommitment};
+pub use state::{OpenManifest, Salt, State, StateCommitment};
 
 /// Largest entry envelope, in bytes. Bounds guest memory per entry.
 pub const ENTRY_BYTES_MAX: u32 = 16 * 1024;
@@ -61,3 +70,7 @@ pub const LEDGER_POSTINGS_MAX: u32 = 16;
 pub const LEDGER_ISSUERS_MAX: u32 = 16;
 /// Most accounts with a non-zero balance in the committed state.
 pub const STATE_ACCOUNTS_MAX: u32 = 65_536;
+/// Most entries one signed manifest may cover.
+pub const MANIFEST_ENTRIES_MAX: u32 = 1024;
+/// Most signers with a manifest sequence number in the committed state.
+pub const STATE_SIGNERS_MAX: u32 = 1024;

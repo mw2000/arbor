@@ -80,6 +80,7 @@ pub fn append_checked(witness: &AppendWitness) -> Result<AppendStatement, GuestE
         window_not_before: checked.window.not_before,
         window_not_after: checked.window.not_after,
         entry_count: checked.entry_count,
+        entries_pending: checked.entries_pending,
     });
     Ok(statement)
 }

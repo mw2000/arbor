@@ -22,7 +22,7 @@ use super::Violation;
 use crate::entry::Entry;
 use crate::policy::LedgerRule;
 use crate::state::State;
-use crate::LEDGER_POSTINGS_MAX;
+use crate::{LEDGER_POSTINGS_MAX, STATE_ACCOUNTS_MAX};
 
 /// Bytes of one encoded posting.
 pub const POSTING_BYTES: usize = 8 + 1 + 8;
@@ -93,8 +93,45 @@ pub fn parse_postings(value: &[u8]) -> Result<(Postings, usize), Violation> {
     Ok((postings, count))
 }
 
-/// Checks the entry's transaction and applies it to `state`.
+/// Checks the entry's transaction and applies it to `state`. On error the
+/// state is unchanged.
 pub fn check(rule: &LedgerRule, state: &mut State, entry: &Entry<'_>) -> Result<(), Violation> {
+    plan(rule, state, entry)?.apply(state);
+    Ok(())
+}
+
+/// The balances a valid transaction sets, computed without touching the state.
+pub struct Changes {
+    balances: [(u64, i64); LEDGER_POSTINGS_MAX as usize],
+    count: usize,
+}
+
+impl Changes {
+    /// The accounts this transaction changes, each once.
+    pub fn accounts(&self) -> impl Iterator<Item = u64> + '_ {
+        self.balances[..self.count]
+            .iter()
+            .map(|(account, _)| *account)
+    }
+
+    /// Sets every planned balance. Cannot fail: [`plan`] checked the limits.
+    pub fn apply(&self, state: &mut State) {
+        assert!(self.count <= LEDGER_POSTINGS_MAX as usize);
+        // Zeros first, so a removal frees room before an insertion needs it.
+        for zeros in [true, false] {
+            for &(account, balance) in &self.balances[..self.count] {
+                if (balance == 0) == zeros {
+                    state
+                        .set_balance(account, balance)
+                        .expect("plan checked STATE_ACCOUNTS_MAX");
+                }
+            }
+        }
+    }
+}
+
+/// Checks the entry's transaction against `state` and returns the balances it sets.
+pub fn plan(rule: &LedgerRule, state: &State, entry: &Entry<'_>) -> Result<Changes, Violation> {
     let value = entry
         .field(rule.postings_tag)
         .ok_or(Violation::PostingsMalformed)?;
@@ -119,10 +156,22 @@ pub fn check(rule: &LedgerRule, state: &mut State, entry: &Entry<'_>) -> Result<
     );
 
     let (nets, net_count) = net_by_account(postings);
-    for &(account, net) in &nets[..net_count] {
-        apply(rule, state, account, net)?;
+    let mut changes = Changes {
+        balances: [(0, 0); LEDGER_POSTINGS_MAX as usize],
+        count: net_count,
+    };
+    let (mut added, mut removed) = (0usize, 0usize);
+    for (slot, &(account, net)) in changes.balances.iter_mut().zip(&nets[..net_count]) {
+        let before = state.balance(account);
+        let after = next_balance(rule, before, account, net)?;
+        added += usize::from(before == 0 && after != 0);
+        removed += usize::from(before != 0 && after == 0);
+        *slot = (account, after);
     }
-    Ok(())
+    if state.balances().len() - removed + added > STATE_ACCOUNTS_MAX as usize {
+        return Err(Violation::AccountsTooMany);
+    }
+    Ok(changes)
 }
 
 /// Sums each account's postings into one signed change, in first-seen order.
@@ -150,15 +199,11 @@ fn net_by_account(postings: &[Posting]) -> ([(u64, i128); LEDGER_POSTINGS_MAX as
     (nets, count)
 }
 
-fn apply(rule: &LedgerRule, state: &mut State, account: u64, net: i128) -> Result<(), Violation> {
-    let balance = i128::from(state.balance(account)) + net;
+fn next_balance(rule: &LedgerRule, before: i64, account: u64, net: i128) -> Result<i64, Violation> {
+    let balance = i128::from(before) + net;
     let balance = i64::try_from(balance).map_err(|_| Violation::BalanceOverflow { account })?;
     if balance < 0 && rule.issuers.binary_search(&account).is_err() {
         return Err(Violation::Overdraft { account });
     }
-    state
-        .set_balance(account, balance)
-        .map_err(|_| Violation::AccountsTooMany)?;
-    assert_eq!(state.balance(account), balance);
-    Ok(())
+    Ok(balance)
 }

@@ -1,4 +1,4 @@
-//! Append proof format v3: a public statement, a private witness, and the
+//! Append proof format v4: a public statement, a private witness, and the
 //! proof bundle a verifier receives.
 //!
 //! The guest program reads an [`AppendWitness`] as a Jolt private input and
@@ -23,8 +23,9 @@ use crate::Hash;
 /// Version of the public statement and proof format. Version 1 shipped the
 /// frontier and every new leaf in plain text; version 2 hid both from the
 /// verifier; version 3 adds [`LeafMode`] so the log itself stores only
-/// commitments.
-pub const APPEND_STATEMENT_VERSION: u32 = 3;
+/// commitments; version 4 adds [`PolicyStatement::entries_pending`] for
+/// signed batch manifests.
+pub const APPEND_STATEMENT_VERSION: u32 = 4;
 
 /// What the log's leaves are. Public: auditors and receipt holders need it to
 /// interpret the tree.
@@ -146,6 +147,11 @@ pub struct PolicyStatement {
     pub window_not_after: u64,
     /// Leaves checked; always equals the statement's appended count.
     pub entry_count: u32,
+    /// Entries accepted under a signed manifest that is still open after the
+    /// batch: their signer signed a digest the guest has not yet checked, so
+    /// they are not yet proven signed. Verifiers must not treat a head with
+    /// `entries_pending > 0` as fully signed.
+    pub entries_pending: u32,
 }
 
 /// The public statement an append proof attests to.
@@ -464,6 +470,7 @@ mod tests {
             window_not_before: _,
             window_not_after: _,
             entry_count: _,
+            entries_pending: _,
         } = PolicyStatement {
             policy_id: [0; 32],
             state_before: [0; 32],
@@ -471,6 +478,7 @@ mod tests {
             window_not_before: 0,
             window_not_after: 0,
             entry_count: 0,
+            entries_pending: 0,
         };
 
         let proof = AppendProof::new(statement, vec![0xAA; 8]);

@@ -343,6 +343,10 @@ struct PolicyWire {
     window_not_before: u64,
     window_not_after: u64,
     entry_count: u32,
+    /// Absent before statement v4; a v3 file still parses and the verifier
+    /// rejects its version precisely.
+    #[serde(default)]
+    entries_pending: u32,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -376,6 +380,7 @@ impl From<&AppendStatement> for StatementWire {
                 window_not_before: policy.window_not_before,
                 window_not_after: policy.window_not_after,
                 entry_count: policy.entry_count,
+                entries_pending: policy.entries_pending,
             }),
         }
     }
@@ -394,6 +399,7 @@ impl StatementWire {
                 window_not_before: policy.window_not_before,
                 window_not_after: policy.window_not_after,
                 entry_count: policy.entry_count,
+                entries_pending: policy.entries_pending,
             }),
             None => None,
         };
@@ -549,6 +555,7 @@ mod tests {
                     window_not_before: 10,
                     window_not_after: 20,
                     entry_count: 2,
+                    entries_pending: 1,
                 }),
             },
             verifier_key_id: [6; 32],

@@ -49,7 +49,7 @@ see [What a verifier checks](#what-a-verifier-checks).
   "format": "arbor-proof",
   "version": 2,
   "statement": {
-    "version": 3,
+    "version": 4,
     "tree_size_old": 0,
     "tree_size_new": 3,
     "root_old": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
@@ -61,7 +61,8 @@ see [What a verifier checks](#what-a-verifier-checks).
       "state_after": "c2a4…",
       "window_not_before": 1796083200,
       "window_not_after": 1796169599,
-      "entry_count": 3
+      "entry_count": 3,
+      "entries_pending": 0
     }
   },
   "verifier_key_id": "8d3e…",
@@ -79,11 +80,11 @@ see [What a verifier checks](#what-a-verifier-checks).
 | Field | Meaning |
 | --- | --- |
 | `statement` | The public `arbor_core::AppendStatement`, exactly what the Jolt guest committed to. The zero-knowledge proof attests to it and nothing else. |
-| `statement.version` | Statement format version. Version 3 (current) hides the frontier and the entries and records `leaf_mode`. |
+| `statement.version` | Statement format version. Version 3 hides the frontier and the entries and records `leaf_mode`. Version 4 (current) adds `policy.entries_pending`. |
 | `statement.leaf_mode` | `"committed"`: each appended leaf is `SHA-256("arbor/leaf/v1" \|\| nonce \|\| entry)` for a random 32-byte nonce, and the policy ran over the entries. `"plain"`: each leaf is the entry itself, for logs whose leaves are public anyway. |
 | `statement.tree_size_old`, `root_old` | The tree the batch starts from. A verifier must compare these with a root it already trusts: the previous batch's `root_new`, or the empty tree at size 0. |
 | `statement.tree_size_new`, `root_new` | The tree after appending `tree_size_new - tree_size_old` leaves. |
-| `statement.policy` | `null` when no policy was checked. Otherwise: the policy ID; salted commitments to the private policy state before and after the batch; the public timestamp window; and the number of entries checked. |
+| `statement.policy` | `null` when no policy was checked. Otherwise: the policy ID; salted commitments to the private policy state before and after the batch; the public timestamp window; the number of leaves checked (`entry_count`); and `entries_pending`, the entries at the end of the batch covered by a signed manifest whose digest is not yet checked. Those entries are not yet proven signed: a later batch that completes the manifest proves them. |
 | `verifier_key_id` | SHA-256 of the verifier key (`arbor_verify::Verifier::key_id`) the prover used. Verifiers compare it with their own key's ID for a clear error. They still verify the proof under their own key, never under one the file names. |
 | `proof` | The Jolt proof (`jolt_sdk::serialize_verifier_object`), base64. |
 | `policy` | The canonical policy encoding (`arbor_policy::Policy::encode`), hex, or `null`. Its policy ID (`SHA-256("arbor/policy-id/v1" ‖ bytes)`) must equal `statement.policy.policy_id`, so an auditor can read the exact rules that were proven. |
@@ -134,7 +135,7 @@ receives it.
 {
   "format": "arbor-receipt",
   "version": 2,
-  "statement": { "version": 3, "leaf_mode": "committed", "...": "same as the proof file" },
+  "statement": { "version": 4, "leaf_mode": "committed", "...": "same as the proof file" },
   "leaf_index": 1,
   "inclusion": ["5d2c…", "ab31…"],
   "entry": "6172626f722f6531…",
@@ -160,14 +161,16 @@ entries' commitments and reveal nothing about those entries.
 order:
 
 1. The file parses (format, version, shapes, limits).
-2. `statement.version` is 3, and `tree_size_new ≥ tree_size_old`. An auditor
+2. `statement.version` is 4, and `tree_size_new ≥ tree_size_old`. An auditor
    that expects a private log also requires `leaf_mode` to be `"committed"`
    (`arbor` does unless given `--allow-plain-leaves`).
 3. `verifier_key_id` equals the ID of the auditor's verifier key.
 4. If there is a policy: `policy` decodes, and its policy ID equals
    `statement.policy.policy_id`. The policy ID also equals the one the
    auditor expects. `entry_count` equals `tree_size_new - tree_size_old`. The
-   window is well formed and inside the bounds the auditor accepts.
+   window is well formed and inside the bounds the auditor accepts. An auditor
+   that reports every entry as signed requires `entries_pending` to be 0 in
+   the last proof it accepts.
 5. The zero-knowledge proof verifies under the auditor's key. The proof must
    be a BlindFold proof, and the guest must not have panicked.
 6. Chain: `tree_size_old` and `root_old` equal the previous batch's

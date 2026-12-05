@@ -1,6 +1,8 @@
 //! The auditor's chain check.
 
-use arbor_core::{AppendProof, AppendStatement, Hash, LeafMode, APPEND_STATEMENT_VERSION};
+use arbor_core::{
+    AppendProof, AppendStatement, Hash, LeafMode, PolicyStatement, APPEND_STATEMENT_VERSION,
+};
 use arbor_policy::{PolicyId, State, Window};
 use arbor_verify::Verifier;
 
@@ -14,6 +16,11 @@ pub struct ChainHead {
     pub tree_size: u64,
     /// `None` for a log checked without a policy.
     pub policy_state: Option<Hash>,
+    /// Entries at the end of the log covered by a signed manifest whose
+    /// digest is not yet checked (the last proof's `entries_pending`). They
+    /// are not yet proven signed; an auditor claiming "every entry was
+    /// signed" must require 0 at the head it reports.
+    pub entries_pending: u32,
 }
 
 impl ChainHead {
@@ -23,6 +30,7 @@ impl ChainHead {
             root: arbor_core::empty_tree_root(),
             tree_size: 0,
             policy_state: Some(State::genesis_commitment().0),
+            entries_pending: 0,
         }
     }
 }
@@ -116,14 +124,18 @@ fn step(
     if statement.tree_size_new < statement.tree_size_old {
         return Err(ChainErrorKind::Shrinks);
     }
-    let policy_state = match &rules.policy {
-        None => head.policy_state,
-        Some(required) => Some(step_policy(head, required, statement)?),
+    let (policy_state, entries_pending) = match &rules.policy {
+        None => (head.policy_state, head.entries_pending),
+        Some(required) => {
+            let checked = step_policy(head, required, statement)?;
+            (Some(checked.state_after), checked.entries_pending)
+        }
     };
     Ok(ChainHead {
         root: statement.root_new,
         tree_size: statement.tree_size_new,
         policy_state,
+        entries_pending,
     })
 }
 
@@ -131,7 +143,7 @@ fn step_policy(
     head: &ChainHead,
     required: &PolicyRequirement,
     statement: &AppendStatement,
-) -> Result<Hash, ChainErrorKind> {
+) -> Result<PolicyStatement, ChainErrorKind> {
     let state = head.policy_state.ok_or(ChainErrorKind::PolicyMissing)?;
     let checked = statement.policy.ok_or(ChainErrorKind::PolicyMissing)?;
     if checked.policy_id != required.policy_id.0 {
@@ -149,7 +161,7 @@ fn step_policy(
     if u64::from(checked.entry_count) != statement.leaves_appended_count() {
         return Err(ChainErrorKind::EntryCount);
     }
-    Ok(checked.state_after)
+    Ok(checked)
 }
 
 /// Checks the links of `proofs` from `head`, then verifies every proof, and

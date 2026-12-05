@@ -324,6 +324,7 @@ mod attesting {
                     window_not_before: NOW_S - 100,
                     window_not_after: NOW_S - 1,
                     entry_count: (new - old) as u32,
+                    entries_pending: 0,
                 }),
             },
             verifier_key_id: KEY_ID,

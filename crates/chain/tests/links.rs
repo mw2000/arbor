@@ -27,6 +27,7 @@ fn policy(key: &SigningKey) -> Policy {
             postings_tag: TAG_POSTINGS,
             issuers: vec![ISSUER],
         }),
+        manifest: None,
     }
 }
 
