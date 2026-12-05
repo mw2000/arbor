@@ -72,9 +72,9 @@ impl fmt::Debug for CommittedEntry {
 /// The new entries of one batch, all in one [`LeafMode`].
 #[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub enum EntriesNew {
-    Committed(Vec<CommittedEntry>),
+    Committed(#[serde(with = "packed::committed")] Vec<CommittedEntry>),
     /// Leaf bytes as stored in the log.
-    Plain(#[serde(with = "leaves_as_bytes")] Vec<Vec<u8>>),
+    Plain(#[serde(with = "packed::plain")] Vec<Vec<u8>>),
 }
 
 impl EntriesNew {
@@ -248,25 +248,156 @@ impl fmt::Debug for AppendWitness {
     }
 }
 
-/// Serde for `Vec<Vec<u8>>` that encodes each leaf as a byte string.
+/// Serde for a batch's entries as one byte string: a `u32` count, then per
+/// entry its nonce (committed mode only), a `u32` length, and its bytes, all
+/// little-endian.
 ///
-/// Postcard writes a byte string and a `u8` sequence identically (length,
-/// then the bytes), and serde_json writes both as a number array, so this
-/// changes decoding speed, not the encoding.
-mod leaves_as_bytes {
+/// Inside the guest, serde costs about 1,400 cycles per element of a
+/// sequence; one byte string decodes with a single copy, and the hand parser
+/// below costs a few hundred cycles per entry.
+mod packed {
     use alloc::vec::Vec;
+    use serde::de::Error as _;
+    use serde::ser::Error as _;
     use serde::{Deserialize, Deserializer, Serializer};
-    use serde_bytes::{ByteBuf, Bytes};
+    use serde_bytes::ByteBuf;
 
-    pub fn serialize<S: Serializer>(leaves: &[Vec<u8>], serializer: S) -> Result<S::Ok, S::Error> {
-        serializer.collect_seq(leaves.iter().map(|leaf| Bytes::new(leaf)))
+    use super::{CommittedEntry, APPEND_BATCH_LEAVES_MAX};
+    use crate::hash::Nonce;
+
+    const COUNT_BYTES: usize = 4;
+    const LENGTH_BYTES: usize = 4;
+    const NONCE_BYTES: usize = core::mem::size_of::<Nonce>();
+
+    pub mod committed {
+        use super::*;
+
+        pub fn serialize<S: Serializer>(
+            entries: &[CommittedEntry],
+            serializer: S,
+        ) -> Result<S::Ok, S::Error> {
+            let body: usize = entries.iter().map(|e| e.entry.len()).sum();
+            let mut out = header(entries.len(), body + entries.len() * NONCE_BYTES)
+                .map_err(S::Error::custom)?;
+            for entry in entries {
+                out.extend_from_slice(&entry.nonce);
+                push_item(&mut out, &entry.entry).map_err(S::Error::custom)?;
+            }
+            serializer.serialize_bytes(&out)
+        }
+
+        pub fn deserialize<'de, D: Deserializer<'de>>(
+            deserializer: D,
+        ) -> Result<Vec<CommittedEntry>, D::Error> {
+            let blob = ByteBuf::deserialize(deserializer)?;
+            let mut reader = Reader::new(&blob).map_err(D::Error::custom)?;
+            let mut entries = Vec::with_capacity(reader.count);
+            for _ in 0..reader.count {
+                let nonce: Nonce = reader.take(NONCE_BYTES).map_err(D::Error::custom)?;
+                let entry = reader.take_item().map_err(D::Error::custom)?.to_vec();
+                entries.push(CommittedEntry { nonce, entry });
+            }
+            assert_eq!(entries.len(), reader.count);
+            reader.finish().map_err(D::Error::custom)?;
+            Ok(entries)
+        }
     }
 
-    pub fn deserialize<'de, D: Deserializer<'de>>(
-        deserializer: D,
-    ) -> Result<Vec<Vec<u8>>, D::Error> {
-        let leaves: Vec<ByteBuf> = Vec::deserialize(deserializer)?;
-        Ok(leaves.into_iter().map(ByteBuf::into_vec).collect())
+    pub mod plain {
+        use super::*;
+
+        pub fn serialize<S: Serializer>(
+            leaves: &[Vec<u8>],
+            serializer: S,
+        ) -> Result<S::Ok, S::Error> {
+            let body: usize = leaves.iter().map(Vec::len).sum();
+            let mut out = header(leaves.len(), body).map_err(S::Error::custom)?;
+            for leaf in leaves {
+                push_item(&mut out, leaf).map_err(S::Error::custom)?;
+            }
+            serializer.serialize_bytes(&out)
+        }
+
+        pub fn deserialize<'de, D: Deserializer<'de>>(
+            deserializer: D,
+        ) -> Result<Vec<Vec<u8>>, D::Error> {
+            let blob = ByteBuf::deserialize(deserializer)?;
+            let mut reader = Reader::new(&blob).map_err(D::Error::custom)?;
+            let mut leaves = Vec::with_capacity(reader.count);
+            for _ in 0..reader.count {
+                leaves.push(reader.take_item().map_err(D::Error::custom)?.to_vec());
+            }
+            assert_eq!(leaves.len(), reader.count);
+            reader.finish().map_err(D::Error::custom)?;
+            Ok(leaves)
+        }
+    }
+
+    /// A buffer holding the count, sized for `count` items of `body` bytes.
+    fn header(count: usize, body: usize) -> Result<Vec<u8>, &'static str> {
+        if count as u64 > APPEND_BATCH_LEAVES_MAX {
+            return Err("batch exceeds APPEND_BATCH_LEAVES_MAX");
+        }
+        let mut out = Vec::with_capacity(COUNT_BYTES + count * LENGTH_BYTES + body);
+        out.extend_from_slice(&(count as u32).to_le_bytes());
+        Ok(out)
+    }
+
+    fn push_item(out: &mut Vec<u8>, item: &[u8]) -> Result<(), &'static str> {
+        let length = u32::try_from(item.len()).map_err(|_| "entry exceeds u32::MAX bytes")?;
+        out.extend_from_slice(&length.to_le_bytes());
+        out.extend_from_slice(item);
+        Ok(())
+    }
+
+    /// Reads a packed batch front to back; every read is bounds-checked.
+    struct Reader<'a> {
+        rest: &'a [u8],
+        count: usize,
+    }
+
+    impl<'a> Reader<'a> {
+        fn new(blob: &'a [u8]) -> Result<Self, &'static str> {
+            let mut reader = Reader {
+                rest: blob,
+                count: 0,
+            };
+            let count = u32::from_le_bytes(reader.take(COUNT_BYTES)?);
+            if u64::from(count) > APPEND_BATCH_LEAVES_MAX {
+                return Err("batch exceeds APPEND_BATCH_LEAVES_MAX");
+            }
+            reader.count = count as usize;
+            Ok(reader)
+        }
+
+        fn take<const N: usize>(&mut self, n: usize) -> Result<[u8; N], &'static str> {
+            assert_eq!(n, N);
+            let bytes = self.take_slice(N)?;
+            Ok(bytes.try_into().expect("take_slice returns N bytes"))
+        }
+
+        fn take_item(&mut self) -> Result<&'a [u8], &'static str> {
+            let length = u32::from_le_bytes(self.take(LENGTH_BYTES)?);
+            self.take_slice(length as usize)
+        }
+
+        fn take_slice(&mut self, n: usize) -> Result<&'a [u8], &'static str> {
+            if n > self.rest.len() {
+                return Err("packed batch is truncated");
+            }
+            let (head, rest) = self.rest.split_at(n);
+            self.rest = rest;
+            assert_eq!(head.len(), n);
+            Ok(head)
+        }
+
+        fn finish(self) -> Result<(), &'static str> {
+            if self.rest.is_empty() {
+                Ok(())
+            } else {
+                Err("packed batch has trailing bytes")
+            }
+        }
     }
 }
 
@@ -584,12 +715,42 @@ mod tests {
                 witness
             );
         }
-        // Plain leaves keep the encoding of a plain Vec<Vec<u8>>.
+        // Plain leaves pack as count, then length and bytes per leaf.
         let leaves = vec![vec![1u8, 2], vec![3]];
         assert_eq!(
-            serde_json::to_value(plain(leaves.clone())).unwrap()["Plain"],
-            serde_json::to_value(&leaves).unwrap()
+            serde_json::to_value(plain(leaves)).unwrap()["Plain"],
+            serde_json::json!([2, 0, 0, 0, 2, 0, 0, 0, 1, 2, 1, 0, 0, 0, 3])
         );
+    }
+
+    #[test]
+    fn packed_entries_reject_truncation_trailing_bytes_and_huge_counts() {
+        let decode = |packed: serde_json::Value| {
+            serde_json::from_value::<EntriesNew>(serde_json::json!({ "Plain": packed }))
+        };
+        assert!(decode(serde_json::json!([1, 0, 0, 0, 2, 0, 0, 0, 9, 9])).is_ok());
+        // The length says 3 bytes, but only 2 follow.
+        assert!(decode(serde_json::json!([1, 0, 0, 0, 3, 0, 0, 0, 9, 9])).is_err());
+        assert!(decode(serde_json::json!([1, 0, 0, 0, 2, 0, 0, 0, 9, 9, 9])).is_err());
+        // APPEND_BATCH_LEAVES_MAX empty leaves decode; one more does not.
+        let empty_leaves = |count: u32| {
+            let mut bytes = count.to_le_bytes().to_vec();
+            bytes.resize(4 + 4 * count as usize, 0);
+            serde_json::json!(bytes)
+        };
+        assert!(decode(empty_leaves(1 << 16)).is_ok());
+        assert!(decode(empty_leaves((1 << 16) + 1)).is_err());
+        // A committed entry is a nonce, then a length and bytes.
+        let mut committed_bytes = vec![1u8, 0, 0, 0];
+        committed_bytes.extend_from_slice(&[5; 32]);
+        committed_bytes.extend_from_slice(&[1, 0, 0, 0, 42]);
+        let entries: EntriesNew =
+            serde_json::from_value(serde_json::json!({ "Committed": committed_bytes })).unwrap();
+        let expected = CommittedEntry {
+            nonce: [5; 32],
+            entry: vec![42],
+        };
+        assert!(entries == EntriesNew::Committed(vec![expected]));
     }
 
     #[test]

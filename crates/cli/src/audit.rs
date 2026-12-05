@@ -1,7 +1,7 @@
 //! `arbor audit`: verify a whole chain of proof files from a trusted start,
 //! and build the report.
 //!
-//! Chains can be long (a proof holds about 1,280 leaves, 35 signed entries),
+//! Chains can be long (a proof holds about 1,120 leaves, 35 signed entries),
 //! so the audit reads every file once to order them by `tree_size_old`,
 //! keeping only statements, then verifies them one at a time, holding one
 //! proof in memory.
@@ -20,7 +20,7 @@ use crate::check::{
 };
 use crate::witness::{AttestationReport, WitnessCheckpointReport};
 
-/// Most proof files one audit reads: about 1.3 billion leaves at 1,280 each.
+/// Most proof files one audit reads: about 1.2 billion leaves at 1,120 each.
 pub const AUDIT_FILES_MAX: usize = 1 << 20;
 /// Most files a directory argument may hold.
 const DIRECTORY_ENTRIES_MAX: usize = AUDIT_FILES_MAX;

@@ -6,17 +6,73 @@ measured on an 8-vCPU, 16 GB x86-64 Amp orb. Each row is a separate process
 are 128 bytes, appended onto a log of 1,000,003 leaves (9 frontier subtrees).
 No policy.
 
-## Committed leaves (default, statement v3)
+## Committed leaves (default)
 
 The log stores `SHA-256("arbor/leaf/v1" || nonce || entry)`; the guest
 recomputes each commitment from the private `(nonce, entry)`.
 
 | Entries | Trace (cycles) | Prove | Verify | Proof size | Peak RSS |
 | ---: | ---: | ---: | ---: | ---: | ---: |
-| 1 | 105,653 | 5.4 s | 0.30 s | 82.3 KB | 205 MiB |
-| 16 | 356,146 | 9.3 s | 0.32 s | 85.7 KB | 274 MiB |
-| 256 | 4,375,805 | 42.7 s | 0.34 s | 92.6 KB | 1,286 MiB |
-| 992 (largest that fits) | 16,699,389 | 120.4 s | 0.35 s | 93.0 KB | 4,488 MiB |
+| 1 | 94,856 | 5.4 s | 0.31 s | 82.4 KB | 299 MiB |
+| 16 | 319,668 | 9.1 s | 0.35 s | 85.8 KB | 365 MiB |
+| 256 | 3,885,184 | 41.6 s | 0.34 s | 89.7 KB | 1,189 MiB |
+| 1,123 (largest that fits) | 16,771,764 | 123.2 s | 0.36 s | 93.1 KB | 4,544 MiB |
+
+Measured after the append-path profile below (statement v6). Before it, at
+71af93e, the largest batch was 950 entries.
+
+## Append guest profile (statement v6)
+
+Cycle markers (`jolt::start_cycle_tracking`) around each phase of
+`append_checked`, 950 committed 128-byte entries, no policy. One SHA-256
+compression through Jolt's inline costs 2,105 cycles; a committed entry
+needs six (three for the commitment, one for its RFC 6962 leaf hash, and on
+average two for one internal node), a floor of 12,630 cycles.
+
+| Phase, cycles per entry | 71af93e | Now |
+| --- | ---: | ---: |
+| `commit_entry` (3 compressions) | 7,489 | 7,108 |
+| RFC 6962 appends and both roots (about 3 compressions) | 8,167 | 6,961 |
+| Witness decoding and the rest | 1,990 | about 900 |
+| Whole trace at 950 entries | 16,804,678 | 14,200,405 |
+
+Three changes, each checked against the `sha2` crate natively (every
+length to 199 bytes, every source alignment, every block offset):
+
+- **Word-wise SHA-256 buffer** (`crates/core/src/hash.rs`). The SDK hasher
+  copies input into its block one byte at a time, and each byte load or
+  store is several Jolt instructions. Arbor's hasher keeps the block as
+  eight little-endian `u64` words, reads the aligned middle of each input
+  as words, shifts them to the block's byte offset, and calls the
+  compression inline directly.
+- **Fixed-shape tree hashes.** An internal node (`0x01 || left || right`,
+  65 bytes) and a committed leaf (`0x00 || commitment`, 33 bytes) are
+  built word by word with their padding: a node hash went from 5,103 to
+  4,456 cycles (floor 4,210), a 32-byte leaf hash from 2,522 to 2,358
+  (floor 2,105). The commitment's 13-byte domain is two constant words.
+- **Packed entries.** postcard plus serde cost about 1,400 cycles per
+  element of the entry sequence, before copying any bytes. `EntriesNew`
+  now encodes as one byte string (a `u32` count, then per entry the nonce,
+  a `u32` length, and the bytes), which the guest copies once and splits by
+  hand. The witness grows by about 3 bytes per entry.
+
+What remains is the six compressions. The log tree must stay SHA-256
+(RFC 6962). A cheaper commitment (BLAKE3 `keyed_hash` costs 675 cycles a
+block) would remove about 5,000 cycles per entry, but it changes every
+committed leaf and receipt, so it would be a new leaf format, not a tuning.
+
+| Batch limit (2^24 trace cap) | 71af93e | Now |
+| --- | ---: | ---: |
+| Committed 128-byte entries, no policy | 950 | 1,123 |
+| Plain 128-byte leaves, no policy | 1,293 | 1,437 |
+| Range disclosure (152-byte ledger entries) | 750 | 846 |
+| Ledger rule, 1,024 accounts | 380 | 409 |
+| Ledger rule, 65,536 accounts | 195 | 200 |
+| Full signed-manifest policy, 1,024 accounts | 295 | 312 |
+| Full signed-manifest policy, 65,536 accounts | 175 | 180 |
+
+Policed batches gain less because the policy's account-tree walks
+(BLAKE3, about 28,000 cycles per transfer at 1,024 accounts) dominate.
 
 ### Cost of commitments
 
@@ -30,6 +86,7 @@ fourth argument `plain` or `committed`):
 | 256 | 3,342,079 | 4,375,805 | 4,038 |
 | 1024 | 13,100,287 | 17,235,197 (over the 2^24 cap) | 4,038 |
 
+Measured at statement v3, before the append-path profile below.
 Committed mode adds 4,038 cycles per entry (+31% for 128-byte entries), so
 one proof covers about 990 entries instead of about 1,280. Cycle markers in
 the guest split it: the commitment hash over `domain || nonce || entry` costs
@@ -90,8 +147,8 @@ inline itself. The wire format did not change.
 
 ## Batch limit
 
-`max_trace_length` is 2^24 cycles, so one proof covers about 990 committed
-entries of 128 bytes, or about 1,280 plain leaves (fewer for larger entries; for plain leaves the bound is roughly
+`max_trace_length` is 2^24 cycles, so one proof covers about 1,120 committed
+entries of 128 bytes, or about 1,430 plain leaves (fewer for larger entries; for plain leaves the bound is roughly
 `(2^24 - 100,000) / (2,200 x (blocks per leaf + 2))`). The private input is
 also capped at 1 MiB.
 
@@ -105,7 +162,7 @@ chain into one proof (Jolt recursion) is future work.
 ## Reproduce
 
 ```sh
-scripts/bench-prove.sh 128 1 16 256 992         # prove + verify, one JSON line per batch
+scripts/bench-prove.sh 128 1 16 256 1123        # prove + verify, one JSON line per batch
 ./target/release/prove_append 256 128 1000003 plain   # one batch, plain leaves
 ARBOR_BENCH_TRACE_ONLY=1 ./target/release/prove_append 256 128   # trace length and instruction mix
 ```
@@ -191,18 +248,19 @@ onto a log of 1,000,003 leaves. The filter selects one account's postings.
 | 256 | 5,740,687 | 51.8 s | 0.33 s | 92.2 KB | 1,572 MiB |
 | 750 (largest that fits) | 16,634,236 | 119.2 s | 0.35 s | 92.6 KB | 4,400 MiB |
 
-About 22,100 cycles per entry. The leaf work is the same as a committed
+About 22,100 cycles per entry at the time (about 19,800 after the
+append-path profile, which raised the largest range to 846 entries). The leaf work is the same as a committed
 append: the commitment over `domain || nonce || entry` is 4 compressions for
 a 152-byte entry, and the RFC 6962 leaf hash is 1. Parsing the envelope and
 postings and applying the filter adds about 3,000 cycles. Larger windows split
-into ranges of at most 750 entries, proved independently (in parallel if
+into ranges of at most 846 entries, proved independently (in parallel if
 there is memory) and summed with `RangeClaim::concat`.
 
 ```sh
 cargo build --release -p arbor-bench --bin prove_disclosure
 ./target/release/prove_disclosure balance 16384
 ./target/release/prove_disclosure range 256
-ARBOR_BENCH_TRACE_ONLY=1 ./target/release/prove_disclosure range 750   # trace length only
+ARBOR_BENCH_TRACE_ONLY=1 ./target/release/prove_disclosure range 846   # trace length only
 ```
 
 # Policed append benchmarks (state v3)
@@ -229,10 +287,10 @@ does (property-tested against it in `crates/policy`).
 
 | Policy | Accounts in state | State v2 (SHA-256) | State v3 (BLAKE3) |
 | --- | ---: | ---: | ---: |
-| Ledger rule | 1,024 | 112 | 380 |
-| Ledger rule | 65,536 | 52 | 195 |
-| Full signed-manifest policy | 1,024 | 105 entries + 1 manifest | 295 entries + 2 manifests |
-| Full signed-manifest policy | 65,536 | 51 entries + 1 manifest | 175 entries + 1 manifest |
+| Ledger rule | 1,024 | 112 | 380 (409 after the append-path profile) |
+| Ledger rule | 65,536 | 52 | 195 (200) |
+| Full signed-manifest policy | 1,024 | 105 entries + 1 manifest | 295 entries + 2 manifests (312 + 2) |
+| Full signed-manifest policy | 65,536 | 51 entries + 1 manifest | 175 entries + 1 manifest (180 + 1) |
 
 Both columns were measured with the same benchmark (`prove_ledger`, trace
 only, binary search on the entry count); v2 is commit 6deb127.

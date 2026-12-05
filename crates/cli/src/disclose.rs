@@ -31,7 +31,7 @@ use crate::prove::{self, GuestElf};
 pub const REPORT_FORMAT: &str = "arbor-disclosure-report";
 pub const REPORT_VERSION: u32 = 1;
 /// Most proof files one range disclosure spans; the disclosure guest's trace
-/// holds about 750 ledger entries, far fewer batches.
+/// holds about 840 ledger entries, far fewer batches.
 pub const RANGE_BATCHES_MAX: usize = 1024;
 
 type ProveFn = Box<

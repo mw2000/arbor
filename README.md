@@ -210,7 +210,7 @@ entry was read, which a zero count needs to prove absence. See
 ```text
 Arbor audit report
 ==================
-Verifier key   de2829eb84ddcebf62e5ae5e9e71643b87c41911ab0df211a7e632ed1d184e32
+Verifier key   f7a47071860fee3c63bb0a478a942cdafd616ebf4d63a00778c85493cda61349
 Policy         b119cf013ae3ed4468f66428ede3d884f4d43f42b5a3339d903f930ae1266bcb
 Trusted start  size 0, root e3b0c442…7852b855  [genesis (empty log, genesis policy state)]
 
@@ -260,7 +260,7 @@ formats are specified in [docs/proof-format.md](docs/proof-format.md).
 
 ## Limits
 
-- One proof covers about 1,280 committed leaves, or about 35 P-256-signed
+- One proof covers about 1,120 committed 128-byte leaves, or about 35 P-256-signed
   policy entries. Longer histories are chains of proof files, which
   `arbor audit` verifies one file at a time.
 - Proving 1 to 35 signed entries takes about 13 to 25 s, and proofs are about

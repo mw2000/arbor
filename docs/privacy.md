@@ -143,10 +143,10 @@ guest's `#[jolt::provable]` attributes and `--features guest`. The repo pins all
 
 | Pin | Value |
 | --- | --- |
-| `APPEND_GUEST_ELF_SHA256` | `e7f392bc8e2aa0c92d4d30e1f46bc5f98f15293ef244ef73ea8aca457c53ebf9` |
-| `APPEND_VERIFIER_KEY_ID` | `de2829eb84ddcebf62e5ae5e9e71643b87c41911ab0df211a7e632ed1d184e32` |
-| `DISCLOSURE_GUEST_ELF_SHA256` | `abbb4656a570ba95921024edc3fefd5a1be886e7241b26ee698b0d68d31f7733` |
-| `DISCLOSURE_VERIFIER_KEY_ID` | `f59ae7d09028a08bcf60f41b956716ba5a4b843b6e627f6db35834afc3b1df17` |
+| `APPEND_GUEST_ELF_SHA256` | `8bd2d024ad78f118f5b3c47a07effecca94fdfbd497eb86da1f179631bd09e8d` |
+| `APPEND_VERIFIER_KEY_ID` | `f7a47071860fee3c63bb0a478a942cdafd616ebf4d63a00778c85493cda61349` |
+| `DISCLOSURE_GUEST_ELF_SHA256` | `a73b51067767e30b21f59b10a2c56b5d9a0f7d6a6995315847004d406458cedb` |
+| `DISCLOSURE_VERIFIER_KEY_ID` | `5a59c4c1c4582c97275f89b254b38e7f93a20c4dd767de8d811f2d205e8e9341` |
 
 The CI job "Verifier keys reproduce from public data" deletes the Dory cache,
 rebuilds both guests in an empty directory, and compares all four.
@@ -311,14 +311,14 @@ manifests still supports absence claims.
   They mean wall-clock time only as far as the policy's time rule and window
   enforce it.
 - **One proof's capacity.** Under the 2^24 trace cap, one range disclosure
-  covers about 750 ledger entries (`docs/benchmarks.md`); longer ranges are
+  covers about 840 ledger entries (`docs/benchmarks.md`); longer ranges are
   split and concatenated. A balance disclosure opens one account of the
   state with a multiproof (`PartialState`), so it costs about 56,000
   cycles even at the 65,536-account maximum. A policed append opens only
-  the accounts its batch touches. One proof holds about 380 ledger
-  transfers over 1,024 accounts or 195 over 65,536, and under the full
+  the accounts its batch touches. One proof holds about 409 ledger
+  transfers over 1,024 accounts or 200 over 65,536, and under the full
   signed-manifest policy (Ed25519 signers, strict time, manifests, ledger)
-  about 295 entries over 1,024 accounts or 175 over 65,536. Larger batches
+  about 312 entries over 1,024 accounts or 180 over 65,536. Larger batches
   are split into several proofs, which chain.
 - **Membership of a specific entry** an owner holds is cheaper as an
   `EntryReceipt` (no proof at all). Range membership is for a third party who

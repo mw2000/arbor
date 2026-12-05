@@ -171,7 +171,7 @@ report names the failing file, and then each batch's proof.
 
 `audit` takes files and directories in any order. It orders them by
 `tree_size_old`, keeps only statements in memory, and verifies one proof at a
-time, so chains of thousands of batches are fine. A proof holds about 1,280
+time, so chains of thousands of batches are fine. A proof holds about 1,120
 leaves, or 35 signed entries. The audit stops at the first failure.
 
 Other options:
