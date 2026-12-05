@@ -383,6 +383,18 @@ async fn large_jobs_split_into_chained_proofs() {
             proof_size_new: 5
         }
     );
+    // GetJobStatus lists every chunk, not only the last one the state names.
+    let submission = node.store().submission("job-c").unwrap().unwrap();
+    let covering: Vec<(u64, u64, Vec<u64>)> = node
+        .covering_proofs(&submission)
+        .unwrap()
+        .into_iter()
+        .map(|proof| (proof.size_old, proof.size_new, proof.leaf_indexes))
+        .collect();
+    assert_eq!(
+        covering,
+        vec![(0, 2, vec![0, 1]), (2, 4, vec![2, 3]), (4, 5, vec![4])]
+    );
     // A receipt from the middle chunk is against that chunk's statement.
     let receipt = node.receipt("job-c", 3).unwrap();
     let sizes = (

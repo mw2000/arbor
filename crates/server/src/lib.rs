@@ -569,10 +569,28 @@ where
                     proof_size_new,
                 } => {
                     let proof = self.proof_for(proof_size_old, proof_size_new)?;
+                    let covering = self
+                        .node
+                        .covering_proofs(&submission)
+                        .map_err(node_status)?;
+                    // The scalars name the last batch, which the covering list ends with.
+                    let last = covering.last().expect("a completed job covers its entries");
+                    assert_eq!(
+                        (last.size_old, last.size_new),
+                        (proof_size_old, proof_size_new)
+                    );
                     response.status = "completed".into();
                     response.old_size = proof_size_old;
                     response.new_size = proof_size_new;
                     response.append_proof = proof_json(&proof)?;
+                    response.proofs = covering
+                        .into_iter()
+                        .map(|proof| proto::CoveringProof {
+                            old_size: proof.size_old,
+                            new_size: proof.size_new,
+                            leaf_indexes: proof.leaf_indexes,
+                        })
+                        .collect();
                 }
             }
             Ok(response)

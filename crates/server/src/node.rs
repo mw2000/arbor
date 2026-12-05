@@ -158,6 +158,15 @@ pub struct OpenManifest {
 }
 
 /// Generates the append proof for a witness.
+/// One proof job covering part of a submission: the batch `size_old..size_new` and the log
+/// indexes of the submission's entries in it, ascending.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CoveringProof {
+    pub size_old: u64,
+    pub size_new: u64,
+    pub leaf_indexes: Vec<u64>,
+}
+
 pub trait Prover: Send + Sync {
     fn prove(&self, witness: &AppendWitness) -> Result<AppendProof, String>;
 }
@@ -921,6 +930,45 @@ impl<L: LogBackend, W: LogWriter, S: Store, P: Prover> Node<L, W, S, P> {
             entries.push(entry);
         }
         Ok(EntriesNew::Committed(entries))
+    }
+
+    /// Every proof job covering a sequenced submission's entries, in log order. One submission
+    /// can be sequenced into several jobs, for example across sync batches.
+    pub fn covering_proofs(
+        &self,
+        submission: &Submission,
+    ) -> Result<Vec<CoveringProof>, NodeError> {
+        assert!(submission.is_sequenced());
+        assert!(submission.log_indexes.len() <= SUBMISSION_LEAVES_MAX);
+        let mut indexes: Vec<u64> = submission.log_indexes.iter().flatten().copied().collect();
+        indexes.sort_unstable();
+        let mut covering: Vec<CoveringProof> = Vec::with_capacity(indexes.len());
+        for index in indexes {
+            if let Some(last) = covering.last_mut() {
+                assert!(index >= last.size_old);
+                if index < last.size_new {
+                    last.leaf_indexes.push(index);
+                    continue;
+                }
+            }
+            let job = self
+                .store
+                .proof_job_covering(index)?
+                .expect("sync records a match only with the job covering it");
+            assert!(job.size_old <= index);
+            assert!(index < job.size_new);
+            covering.push(CoveringProof {
+                size_old: job.size_old,
+                size_new: job.size_new,
+                leaf_indexes: vec![index],
+            });
+        }
+        let leaves: usize = covering.iter().map(|proof| proof.leaf_indexes.len()).sum();
+        assert_eq!(leaves, submission.log_indexes.len());
+        assert!(covering
+            .windows(2)
+            .all(|pair| pair[0].size_new <= pair[1].size_old));
+        Ok(covering)
     }
 
     /// The owner's receipt for entry `ordinal` of job `id`: the inclusion proof against the

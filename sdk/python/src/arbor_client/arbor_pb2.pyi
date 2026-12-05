@@ -216,20 +216,32 @@ class GetJobStatusRequest(_message.Message):
     def __init__(self, job_id: _Optional[str] = ...) -> None: ...
 
 class GetJobStatusResponse(_message.Message):
-    __slots__ = ("job_id", "status", "old_size", "new_size", "error", "append_proof")
+    __slots__ = ("job_id", "status", "old_size", "new_size", "error", "append_proof", "proofs")
     JOB_ID_FIELD_NUMBER: _ClassVar[int]
     STATUS_FIELD_NUMBER: _ClassVar[int]
     OLD_SIZE_FIELD_NUMBER: _ClassVar[int]
     NEW_SIZE_FIELD_NUMBER: _ClassVar[int]
     ERROR_FIELD_NUMBER: _ClassVar[int]
     APPEND_PROOF_FIELD_NUMBER: _ClassVar[int]
+    PROOFS_FIELD_NUMBER: _ClassVar[int]
     job_id: str
     status: str
     old_size: int
     new_size: int
     error: str
     append_proof: bytes
-    def __init__(self, job_id: _Optional[str] = ..., status: _Optional[str] = ..., old_size: _Optional[int] = ..., new_size: _Optional[int] = ..., error: _Optional[str] = ..., append_proof: _Optional[bytes] = ...) -> None: ...
+    proofs: _containers.RepeatedCompositeFieldContainer[CoveringProof]
+    def __init__(self, job_id: _Optional[str] = ..., status: _Optional[str] = ..., old_size: _Optional[int] = ..., new_size: _Optional[int] = ..., error: _Optional[str] = ..., append_proof: _Optional[bytes] = ..., proofs: _Optional[_Iterable[_Union[CoveringProof, _Mapping]]] = ...) -> None: ...
+
+class CoveringProof(_message.Message):
+    __slots__ = ("old_size", "new_size", "leaf_indexes")
+    OLD_SIZE_FIELD_NUMBER: _ClassVar[int]
+    NEW_SIZE_FIELD_NUMBER: _ClassVar[int]
+    LEAF_INDEXES_FIELD_NUMBER: _ClassVar[int]
+    old_size: int
+    new_size: int
+    leaf_indexes: _containers.RepeatedScalarFieldContainer[int]
+    def __init__(self, old_size: _Optional[int] = ..., new_size: _Optional[int] = ..., leaf_indexes: _Optional[_Iterable[int]] = ...) -> None: ...
 
 class GetReceiptRequest(_message.Message):
     __slots__ = ("job_id", "index")

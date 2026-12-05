@@ -31,7 +31,8 @@ use arbor_server::node::{
     SyncOutcome, REQUEUE_INTERVAL_MS,
 };
 use arbor_store::{
-    Checkpoint, ManifestOpen, MemoryStore, ProofJob, ProofJobState, Submission, SubmissionState,
+    Checkpoint, ManifestOpen, MemoryStore, ProofJob, ProofJobState, Store, Submission,
+    SubmissionState,
 };
 use ed25519_dalek::{Signer, SigningKey};
 
@@ -1279,6 +1280,23 @@ impl Sim {
                     "admitted {} ended {:?}",
                     submission.id, submission.state
                 ));
+            }
+            // GetJobStatus's covering proofs: each one stored, together every leaf once.
+            match self.node.covering_proofs(&submission) {
+                Ok(covering) => {
+                    for proof in covering {
+                        if !matches!(
+                            Store::proof(&*self.store.inner, proof.size_old, proof.size_new),
+                            Ok(Some(_))
+                        ) {
+                            self.fail(format!(
+                                "{} lists proof {}..{}, which is not stored",
+                                submission.id, proof.size_old, proof.size_new
+                            ));
+                        }
+                    }
+                }
+                Err(e) => self.fail(format!("{} covering proofs: {e}", submission.id)),
             }
         }
         // Speculative state equals the proven state once everything is settled.

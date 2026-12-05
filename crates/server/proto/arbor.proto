@@ -269,15 +269,32 @@ message GetJobStatusResponse {
   string job_id = 1;
   // Current status: "pending", "in_progress", "completed", "failed".
   string status = 2;
-  // Old tree size (set once Trillian sync completes).
+  // Deprecated: use `proofs`. Old tree size of the last proof covering this
+  // job (set when status is "completed"). A job can span several proofs, so
+  // this alone does not cover every entry.
   uint64 old_size = 3;
-  // New tree size (set once Trillian sync completes).
+  // Deprecated: use `proofs`. New tree size of the last proof covering this
+  // job (set when status is "completed").
   uint64 new_size = 4;
   // Error message (only set when status is "failed").
   string error = 5;
-  // The serialized AppendProof (only set when status is "completed").
-  // Same format as ProveAppendResponse.append_proof.
+  // The serialized AppendProof of the last proof covering this job (only set
+  // when status is "completed"). Same format as ProveAppendResponse.append_proof.
+  // Fetch the others in `proofs` with GetStoredProof.
   bytes append_proof = 6;
+  // Every proof covering this job's entries, in log order (set when status is
+  // "completed"). The log may sequence one job's entries into several proof
+  // batches; together these cover every entry exactly once.
+  repeated CoveringProof proofs = 7;
+}
+
+// One append proof covering part of a job.
+message CoveringProof {
+  // The proof's tree size transition; fetch it with GetStoredProof.
+  uint64 old_size = 1;
+  uint64 new_size = 2;
+  // Log indexes of this job's entries in old_size..new_size, ascending.
+  repeated uint64 leaf_indexes = 3;
 }
 
 // ---------------------------------------------------------------------------
