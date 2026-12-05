@@ -1,0 +1,178 @@
+# Arbor proof and receipt files
+
+Arbor writes two portable files:
+
+- **Proof files** (`*.arbor-proof.json`) are for auditors. Each one proves a
+  single batch.
+- **Receipt files** (`*.arbor-receipt.json`) are for entry owners. Each one
+  covers a single entry.
+
+Both are JSON documents. The Rust types are in `crates/proof-file`
+(`arbor-proof-file`), which has no Jolt dependency, so any tool can read the
+files: the `arbor` CLI, `arbor-witness`, or a script.
+
+This page is the specification. Its version is 1 for both formats.
+
+## Rules for readers
+
+- Read `format` and `version` first. Reject a file whose `format` is not the
+  expected string, or whose `version` you do not support, before you read
+  anything else. A later version may change any other field.
+- Reject unknown fields at every level. A file that carries more than the
+  format allows (for example plaintext leaves) is not a valid file.
+- Hashes are 64 lowercase hex digits; readers also accept uppercase. Other
+  byte strings are hex, except `proof`, which is standard base64 with padding.
+- Bound every size before you allocate. These are the limits in
+  `arbor-proof-file`:
+
+| Limit | Value |
+| --- | --- |
+| Whole file | 32 MiB |
+| `proof` (decoded) | 16 MiB |
+| `policy` (decoded) | 64 KiB |
+| `anchor.note`, `anchor.log_root` | 1 MiB |
+| `anchor.log` | 1 KiB |
+| `anchor.consistency` | 128 hashes |
+| `inclusion` | 64 hashes |
+| `entry` (decoded) | 64 KiB |
+
+A file that parses is not yet trusted. Parsing checks shape only. Checking
+the proof, the policy hash, the anchor, and the chain is the verifier's job;
+see [What a verifier checks](#what-a-verifier-checks).
+
+## Proof file (`arbor-proof`, version 1)
+
+```json
+{
+  "format": "arbor-proof",
+  "version": 1,
+  "statement": {
+    "version": 2,
+    "tree_size_old": 0,
+    "tree_size_new": 3,
+    "root_old": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+    "root_new": "9a1f…",
+    "policy": {
+      "policy_id": "5c0e…",
+      "state_before": "1b7d…",
+      "state_after": "c2a4…",
+      "window_not_before": 1796083200,
+      "window_not_after": 1796169599,
+      "entry_count": 3
+    }
+  },
+  "verifier_key_id": "8d3e…",
+  "proof": "AAEC…",
+  "policy": "6172626f722f7031…",
+  "anchor": {
+    "kind": "checkpoint",
+    "log": "http://localhost:2025/",
+    "note": "example.com/log/testdata\n3\nmh8…=\n\n— example.com/log/testdata M7S0lg…\n",
+    "consistency": []
+  }
+}
+```
+
+| Field | Meaning |
+| --- | --- |
+| `statement` | The public `arbor_core::AppendStatement`, exactly what the Jolt guest committed to. The zero-knowledge proof attests to it and nothing else. |
+| `statement.version` | Statement format version. Version 2 (current) hides the frontier and the leaves. |
+| `statement.tree_size_old`, `root_old` | The tree the batch starts from. A verifier must compare these with a root it already trusts: the previous batch's `root_new`, or the empty tree at size 0. |
+| `statement.tree_size_new`, `root_new` | The tree after appending `tree_size_new - tree_size_old` leaves. |
+| `statement.policy` | `null` when no policy was checked. Otherwise: the policy ID; salted commitments to the private policy state before and after the batch; the public timestamp window; and the number of entries checked. |
+| `verifier_key_id` | SHA-256 of the verifier key (`arbor_verify::Verifier::key_id`) the prover used. Verifiers compare it with their own key's ID for a clear error. They still verify the proof under their own key, never under one the file names. |
+| `proof` | The Jolt proof (`jolt_sdk::serialize_verifier_object`), base64. |
+| `policy` | The canonical policy encoding (`arbor_policy::Policy::encode`), hex, or `null`. Its policy ID (`SHA-256("arbor/policy-id/v1" ‖ bytes)`) must equal `statement.policy.policy_id`, so an auditor can read the exact rules that were proven. |
+| `anchor` | What ties `root_new` to a tree head the log committed to, or `null`. See below. |
+
+### Anchors
+
+An anchor shows that the proven `root_new` is the root the log itself
+publishes, not one the operator made up. The anchor holds a tree head of
+size S ≥ `tree_size_new`. `consistency` is the RFC 6962 consistency proof from
+(`tree_size_new`, `root_new`) to that head. It is empty when S equals
+`tree_size_new`. Because of this, a batch can end before the log's latest
+tree head.
+
+**`"kind": "checkpoint"`** is used for C2SP tlog-tiles logs: Tessera,
+Sunlight, Static CT, and Rekor v2.
+
+| Field | Meaning |
+| --- | --- |
+| `log` | Where the log is served, such as `https://log.example/`. Informational only. |
+| `note` | The signed checkpoint note ([c2sp.org/tlog-checkpoint](https://c2sp.org/tlog-checkpoint)), byte for byte as served, including witness cosignatures ([c2sp.org/tlog-cosignature](https://c2sp.org/tlog-cosignature)). |
+| `consistency` | Hex hashes, as above. |
+
+A verifier checks the note's origin and log signature against log keys it
+trusts. When it has a witness policy, it also checks that enough trusted
+witnesses cosigned the note. Finally, it checks `consistency` from `root_new`
+to the note's root.
+
+**`"kind": "trillian_log_root"`** is used for Trillian logs.
+
+| Field | Meaning |
+| --- | --- |
+| `log` | `trillian://host:port/<log id>`. Informational only. |
+| `log_root` | Trillian's TLS-encoded `LogRootV1` (version, size, root, timestamp, revision, metadata), hex. |
+| `consistency` | Hex hashes, as above. |
+
+Trillian stopped signing log roots, so this anchor is not self-certifying.
+`arbor audit --log trillian://…` checks it against the live log: it fetches
+a consistency proof from the anchored size to the log's current root. Without
+`--log`, the report marks a Trillian anchor as unverified.
+
+## Receipt file (`arbor-receipt`, version 1)
+
+The operator gives one receipt to the owner of each entry. Nobody else
+receives it.
+
+```json
+{
+  "format": "arbor-receipt",
+  "version": 1,
+  "statement": { "version": 2, "tree_size_old": 0, "tree_size_new": 3, "...": "same as the proof file" },
+  "leaf_index": 1,
+  "inclusion": ["5d2c…", "ab31…"],
+  "entry": "6172626f722f6531…"
+}
+```
+
+| Field | Meaning |
+| --- | --- |
+| `statement` | The statement of the batch that appended the entry. It must equal the `statement` of a proof file the owner (or an auditor they trust) verified. |
+| `leaf_index` | The entry's position in the log. |
+| `inclusion` | The RFC 6962 inclusion path from the entry to `statement.root_new`, for a tree of `statement.tree_size_new` leaves. |
+| `entry` | The entry bytes (the log leaf), hex. For a policed log, this is the signed `arbor/e1` envelope. |
+
+The inclusion path contains hashes of other entries. RFC 6962 leaf hashes are
+not salted, so an owner who can guess a neighbouring entry exactly can confirm
+the guess. See `docs/privacy.md`.
+
+## What a verifier checks
+
+`arbor verify` (one file) and `arbor audit` (a chain of files) check, in this
+order:
+
+1. The file parses (format, version, shapes, limits).
+2. `statement.version` is 2, and `tree_size_new ≥ tree_size_old`.
+3. `verifier_key_id` equals the ID of the auditor's verifier key.
+4. If there is a policy: `policy` decodes, and its policy ID equals
+   `statement.policy.policy_id`. The policy ID also equals the one the
+   auditor expects. `entry_count` equals `tree_size_new - tree_size_old`. The
+   window is well formed and inside the bounds the auditor accepts.
+5. The zero-knowledge proof verifies under the auditor's key. The proof must
+   be a BlindFold proof, and the guest must not have panicked.
+6. Chain (audit only): `tree_size_old` and `root_old` equal the previous
+   batch's `tree_size_new` and `root_new`. The first batch starts from the
+   trusted start, which is the empty tree unless the auditor gives another.
+   `state_before` equals the previous `state_after`. The first batch starts
+   from `arbor_policy::State::genesis_commitment()`.
+7. Anchor: the tree head verifies, as described in [Anchors](#anchors), and
+   `consistency` links `root_new` to it. The audit requires an anchor on the
+   last batch, the head of the chain.
+
+## Versioning
+
+Any change to the meaning or shape of a field increments `version`. Readers
+reject versions they do not know. They never guess. The statement inside the
+file has its own version (`statement.version`), which `arbor-verify` checks.

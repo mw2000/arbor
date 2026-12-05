@@ -469,6 +469,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "arbor-proof-file"
+version = "0.1.0"
+dependencies = [
+ "arbor-core",
+ "base64",
+ "serde",
+ "serde_json",
+ "thiserror",
+]
+
+[[package]]
 name = "arbor-server"
 version = "0.1.0"
 dependencies = [
