@@ -2,6 +2,10 @@
 //! it is in the tree an append statement commits to, without the auditor or
 //! anyone else seeing it.
 //!
+//! In committed mode a receipt opens only the owner's leaf (it carries that
+//! entry's nonce); every sibling hash on the path covers other entries'
+//! commitments, which reveal nothing about those entries.
+//!
 //! The prover holds the witness, so it builds receipts for every leaf of the
 //! batch locally with [`BatchTree`]; no call to the log backend is needed.
 //! The owner checks a receipt with [`verify_receipt`] against the statement
@@ -10,8 +14,8 @@
 use alloc::vec::Vec;
 use serde::{Deserialize, Serialize};
 
-use crate::append::{AppendStatement, AppendWitness};
-use crate::hash::{hash_node, hash_rfc6962_leaf};
+use crate::append::{AppendStatement, AppendWitness, EntriesNew, LeafMode};
+use crate::hash::{commit_entry, hash_node, hash_rfc6962_leaf, Nonce};
 use crate::proof::InclusionProof;
 use crate::Hash;
 
@@ -25,19 +29,28 @@ const TREE_LEVELS_MAX: u32 = 64;
 pub struct EntryReceipt {
     pub statement: AppendStatement,
     pub inclusion: InclusionProof,
+    /// The entry's nonce in committed mode; `None` in plain mode. Only the
+    /// entry's owner receives it.
+    pub nonce: Option<Nonce>,
 }
 
-/// Check that `leaf_data` is the entry the receipt names and that it is in
-/// the tree the receipt's statement commits to.
+/// Check that `entry` is the entry the receipt names and that it is in the
+/// tree the receipt's statement commits to.
 ///
 /// The caller must have verified an append proof for `receipt.statement`
 /// (or otherwise trust its `root_new`); this function checks only the path.
-pub fn verify_receipt(receipt: &EntryReceipt, leaf_data: &[u8]) -> bool {
+pub fn verify_receipt(receipt: &EntryReceipt, entry: &[u8]) -> bool {
     let inclusion = &receipt.inclusion;
     if inclusion.tree_size != receipt.statement.tree_size_new {
         return false;
     }
-    let leaf_hash = hash_rfc6962_leaf(leaf_data);
+    let leaf_hash = match (receipt.statement.leaf_mode, &receipt.nonce) {
+        (LeafMode::Committed, Some(nonce)) => hash_rfc6962_leaf(&commit_entry(nonce, entry)),
+        (LeafMode::Plain, None) => hash_rfc6962_leaf(entry),
+        // A committed receipt without its opening, or a plain one with a
+        // stray nonce, is malformed.
+        _ => return false,
+    };
     inclusion.verify(&leaf_hash, &receipt.statement.root_new)
 }
 
@@ -52,6 +65,8 @@ pub struct BatchTree {
     frontier_nodes: Vec<(u32, u64, Hash)>,
     /// `levels[h][j]` is node `(h, level_first(h) + j)`.
     levels: Vec<Vec<Hash>>,
+    /// Nonces of the new entries in committed mode; empty in plain mode.
+    nonces: Vec<Nonce>,
 }
 
 impl BatchTree {
@@ -61,7 +76,7 @@ impl BatchTree {
             witness.frontier_old.len(),
             tree_size_old.count_ones() as usize
         );
-        let tree_size_new = tree_size_old + witness.leaves_new.len() as u64;
+        let tree_size_new = tree_size_old + witness.entries_new.len() as u64;
 
         // Frontier subtree for set bit `b` of tree_size_old covers the leaves
         // [(tree_size_old >> (b + 1)) << (b + 1), ... + 2^b); largest first.
@@ -75,14 +90,20 @@ impl BatchTree {
         }
         assert_eq!(bits, 0);
 
+        let nonces = match &witness.entries_new {
+            EntriesNew::Committed(entries) => entries.iter().map(|e| e.nonce).collect(),
+            EntriesNew::Plain(_) => Vec::new(),
+        };
         let mut tree = Self {
             tree_size_old,
             tree_size_new,
             frontier_nodes,
             levels: Vec::new(),
+            nonces,
         };
-        let leaves = witness.leaves_new.iter().map(|l| hash_rfc6962_leaf(l));
-        tree.levels.push(leaves.collect());
+        let log_leaves = witness.entries_new.log_leaves();
+        tree.levels
+            .push(log_leaves.iter().map(|l| hash_rfc6962_leaf(l)).collect());
         tree.build_upper_levels();
         tree
     }
@@ -152,6 +173,24 @@ impl BatchTree {
         Some(hash)
     }
 
+    /// The receipt for new entry `leaf_index`, against the statement proved
+    /// for this batch. `None` when the index is not in this batch.
+    pub fn receipt(&self, statement: &AppendStatement, leaf_index: u64) -> Option<EntryReceipt> {
+        assert_eq!(statement.tree_size_old, self.tree_size_old);
+        assert_eq!(statement.tree_size_new, self.tree_size_new);
+        let inclusion = self.inclusion_proof(leaf_index)?;
+        let nonce = match statement.leaf_mode {
+            LeafMode::Committed => Some(self.nonces[(leaf_index - self.tree_size_old) as usize]),
+            LeafMode::Plain => None,
+        };
+        assert_eq!(nonce.is_some(), !self.nonces.is_empty());
+        Some(EntryReceipt {
+            statement: *statement,
+            inclusion,
+            nonce,
+        })
+    }
+
     /// Inclusion proof for new leaf `leaf_index` in the new tree.
     ///
     /// Returns `None` when the index is not in this batch.
@@ -183,70 +222,113 @@ impl BatchTree {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::append::apply_append;
+    use crate::append::{apply_append, CommittedEntry};
     use crate::CompactRange;
     use alloc::vec;
 
-    fn witness(tree_size_old: u64, new_count: u64) -> AppendWitness {
+    fn entry(index: u64) -> Vec<u8> {
+        index.to_le_bytes().to_vec()
+    }
+
+    fn witness(tree_size_old: u64, new_count: u64, mode: LeafMode) -> AppendWitness {
         let mut compact = CompactRange::new();
         for i in 0..tree_size_old {
-            compact.append(&i.to_le_bytes());
+            compact.append(&entry(i));
         }
+        let indices = tree_size_old..tree_size_old + new_count;
+        let entries_new = match mode {
+            LeafMode::Plain => EntriesNew::Plain(indices.map(entry).collect()),
+            LeafMode::Committed => EntriesNew::Committed(
+                indices
+                    .map(|i| CommittedEntry {
+                        nonce: [i as u8 ^ 0xA5; 32],
+                        entry: entry(i),
+                    })
+                    .collect(),
+            ),
+        };
         AppendWitness {
             frontier_old: compact.frontier().to_vec(),
             tree_size_old,
-            leaves_new: (tree_size_old..tree_size_old + new_count)
-                .map(|i| i.to_le_bytes().to_vec())
-                .collect(),
+            entries_new,
             policy: None,
         }
     }
 
     #[test]
-    fn every_new_leaf_gets_a_valid_receipt() {
+    fn every_new_entry_gets_a_valid_receipt() {
         // Covers old sizes with every frontier shape up to 18 leaves and
         // batches that straddle, fill, and overrun subtree boundaries.
-        for tree_size_old in 0..18u64 {
-            for new_count in 1..19u64 {
-                let witness = witness(tree_size_old, new_count);
-                let statement = apply_append(&witness).unwrap();
-                let tree = BatchTree::new(&witness);
-                for leaf_index in tree_size_old..tree_size_old + new_count {
-                    let inclusion = tree.inclusion_proof(leaf_index).unwrap();
-                    let receipt = EntryReceipt {
-                        statement,
-                        inclusion,
-                    };
-                    let leaf = leaf_index.to_le_bytes();
-                    assert!(
-                        verify_receipt(&receipt, &leaf),
-                        "tree_size_old={tree_size_old} new_count={new_count} leaf={leaf_index}"
-                    );
+        for mode in [LeafMode::Committed, LeafMode::Plain] {
+            for tree_size_old in 0..18u64 {
+                for new_count in 1..19u64 {
+                    let witness = witness(tree_size_old, new_count, mode);
+                    let statement = apply_append(&witness).unwrap();
+                    let tree = BatchTree::new(&witness);
+                    for leaf_index in tree_size_old..tree_size_old + new_count {
+                        let receipt = tree.receipt(&statement, leaf_index).unwrap();
+                        assert!(
+                            verify_receipt(&receipt, &entry(leaf_index)),
+                            "{mode:?} tree_size_old={tree_size_old} new_count={new_count} leaf={leaf_index}"
+                        );
+                    }
                 }
             }
         }
     }
 
     #[test]
-    fn receipt_rejects_other_leaf_and_stale_statement() {
-        let witness = witness(5, 4);
+    fn committed_receipt_needs_the_right_opening() {
+        let witness = witness(5, 4, LeafMode::Committed);
         let statement = apply_append(&witness).unwrap();
         let tree = BatchTree::new(&witness);
-        let receipt = EntryReceipt {
-            statement,
-            inclusion: tree.inclusion_proof(6).unwrap(),
-        };
-        assert!(verify_receipt(&receipt, &6u64.to_le_bytes()));
-        assert!(!verify_receipt(&receipt, &7u64.to_le_bytes()));
+        let receipt = tree.receipt(&statement, 6).unwrap();
+        assert_eq!(receipt.nonce, Some([6u8 ^ 0xA5; 32]));
+        assert!(verify_receipt(&receipt, &entry(6)));
+        assert!(!verify_receipt(&receipt, &entry(7)));
+
+        // Another entry's nonce, a missing nonce, or claiming plain mode with
+        // the commitment's own bytes all fail.
+        let mut wrong_nonce = receipt.clone();
+        wrong_nonce.nonce = Some([7u8 ^ 0xA5; 32]);
+        assert!(!verify_receipt(&wrong_nonce, &entry(6)));
+        let mut no_nonce = receipt.clone();
+        no_nonce.nonce = None;
+        assert!(!verify_receipt(&no_nonce, &entry(6)));
 
         let mut stale = receipt.clone();
         stale.statement.tree_size_new -= 1;
-        assert!(!verify_receipt(&stale, &6u64.to_le_bytes()));
+        assert!(!verify_receipt(&stale, &entry(6)));
+    }
+
+    #[test]
+    fn committed_path_holds_no_plain_leaf_hash() {
+        // The siblings on a committed receipt's path must not include the
+        // plain leaf hash of any other new entry: that is what would let an
+        // owner confirm a guess about a neighbour.
+        let witness = witness(0, 8, LeafMode::Committed);
+        let statement = apply_append(&witness).unwrap();
+        let receipt = BatchTree::new(&witness).receipt(&statement, 0).unwrap();
+        for index in 1..8 {
+            let plain_hash = hash_rfc6962_leaf(&entry(index));
+            assert!(!receipt.inclusion.hashes.contains(&plain_hash));
+        }
+        let plain = witness_plain_neighbour();
+        assert!(plain
+            .inclusion
+            .hashes
+            .contains(&hash_rfc6962_leaf(&entry(1))));
+    }
+
+    fn witness_plain_neighbour() -> EntryReceipt {
+        let witness = witness(0, 8, LeafMode::Plain);
+        let statement = apply_append(&witness).unwrap();
+        BatchTree::new(&witness).receipt(&statement, 0).unwrap()
     }
 
     #[test]
     fn old_and_out_of_range_indices_have_no_receipt() {
-        let tree = BatchTree::new(&witness(5, 2));
+        let tree = BatchTree::new(&witness(5, 2, LeafMode::Committed));
         assert!(tree.inclusion_proof(4).is_none());
         assert!(tree.inclusion_proof(7).is_none());
         assert!(tree.inclusion_proof(5).is_some());

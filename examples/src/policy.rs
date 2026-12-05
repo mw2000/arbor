@@ -12,7 +12,10 @@
 
 use std::time::Instant;
 
-use arbor_core::{empty_tree_root, AppendProof, AppendWitness, CompactRange, Hash, PolicyWitness};
+use arbor_core::{
+    empty_tree_root, AppendProof, AppendWitness, CommittedEntry, CompactRange, EntriesNew, Hash,
+    LeafMode, PolicyWitness,
+};
 use arbor_policy::{check_batch, Policy, PolicyId, Salt, State, Window};
 use arbor_verify::Verifier;
 use jolt_sdk::PrivateInput;
@@ -94,10 +97,22 @@ impl Operator {
         self.check(&entries, window)
             .expect("operator only proves batches that pass");
         let salt_after = fresh_salt();
+        // The log stores only commitments; each entry gets a fresh nonce,
+        // which the operator keeps to issue its owner a receipt.
+        let entries_new = EntriesNew::Committed(
+            entries
+                .iter()
+                .map(|entry| CommittedEntry {
+                    nonce: fresh_salt(),
+                    entry: entry.clone(),
+                })
+                .collect(),
+        );
+        let log_leaves = entries_new.log_leaves();
         let witness = AppendWitness {
             frontier_old: self.tree.frontier().to_vec(),
             tree_size_old: self.tree.size(),
-            leaves_new: entries.clone(),
+            entries_new,
             policy: Some(PolicyWitness {
                 policy_bytes: self.policy_bytes.clone(),
                 state_before: self.state.encode(),
@@ -131,8 +146,8 @@ impl Operator {
             &entries,
         )
         .expect("checked above");
-        for entry in &entries {
-            self.tree.append(entry);
+        for leaf in &log_leaves {
+            self.tree.append(leaf);
         }
         assert_eq!(statement.root_new, self.tree.root());
         self.state = state_after;
@@ -168,6 +183,9 @@ impl Auditor {
     pub fn accept(&mut self, proof: &AppendProof) -> Result<(), String> {
         let statement = proof.statement;
         let policy = statement.policy.ok_or("the proof checked no policy")?;
+        if statement.leaf_mode != LeafMode::Committed {
+            return Err("the log stores plain entries, not commitments".into());
+        }
         if !self
             .verifier
             .verify_append(proof)

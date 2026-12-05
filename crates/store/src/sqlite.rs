@@ -193,6 +193,7 @@ mod tests {
                 root_new: new_root,
                 tree_size_old: old_size,
                 tree_size_new: new_size,
+                leaf_mode: arbor_core::LeafMode::Committed,
                 policy: None,
             },
             vec![0xDE, 0xAD, 0xBE, 0xEF], // fake proof bytes

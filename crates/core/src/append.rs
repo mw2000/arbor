@@ -1,21 +1,125 @@
-//! Append proof format v2: a public statement, a private witness, and the
+//! Append proof format v3: a public statement, a private witness, and the
 //! proof bundle a verifier receives.
 //!
 //! The guest program reads an [`AppendWitness`] as a Jolt private input and
 //! commits only to an [`AppendStatement`]. An auditor verifies that the log
 //! grew from `(root_old, tree_size_old)` to `(root_new, tree_size_new)`
-//! without seeing the old frontier or any new leaf.
+//! without seeing the old frontier or any new entry.
+//!
+//! In [`LeafMode::Committed`], the default, the log stores only
+//! [`commit_entry`] commitments, so readers of the log (anyone, for a tile
+//! log) learn nothing about entries either. [`LeafMode::Plain`] is an
+//! explicit opt-in for logs whose leaves are already public, such as a
+//! third-party Certificate Transparency log.
 
 use alloc::vec::Vec;
 use core::fmt;
 use serde::{Deserialize, Serialize};
 
 use crate::compact_merkle::CompactRange;
+use crate::hash::{commit_entry, Nonce};
 use crate::Hash;
 
 /// Version of the public statement and proof format. Version 1 shipped the
-/// frontier and every new leaf in plain text; version 2 hides both.
-pub const APPEND_STATEMENT_VERSION: u32 = 2;
+/// frontier and every new leaf in plain text; version 2 hid both from the
+/// verifier; version 3 adds [`LeafMode`] so the log itself stores only
+/// commitments.
+pub const APPEND_STATEMENT_VERSION: u32 = 3;
+
+/// What the log's leaves are. Public: auditors and receipt holders need it to
+/// interpret the tree.
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum LeafMode {
+    /// Each leaf is `commit_entry(nonce, entry)`; entries and nonces stay
+    /// with the operator and the entry's owner.
+    Committed,
+    /// Each leaf is the entry itself, readable by anyone who reads the log.
+    Plain,
+}
+
+/// One new entry and the nonce that hides it in the log. Private.
+#[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct CommittedEntry {
+    pub nonce: Nonce,
+    #[serde(with = "serde_bytes")]
+    pub entry: Vec<u8>,
+}
+
+impl CommittedEntry {
+    /// The 32-byte leaf the log stores for this entry.
+    pub fn leaf(&self) -> Hash {
+        commit_entry(&self.nonce, &self.entry)
+    }
+}
+
+/// Policies check the opened entry, never the commitment.
+impl AsRef<[u8]> for CommittedEntry {
+    fn as_ref(&self) -> &[u8] {
+        &self.entry
+    }
+}
+
+impl fmt::Debug for CommittedEntry {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("CommittedEntry")
+            .field("entry_len", &self.entry.len())
+            .finish()
+    }
+}
+
+/// The new entries of one batch, all in one [`LeafMode`].
+#[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub enum EntriesNew {
+    Committed(Vec<CommittedEntry>),
+    /// Leaf bytes as stored in the log.
+    Plain(#[serde(with = "leaves_as_bytes")] Vec<Vec<u8>>),
+}
+
+impl EntriesNew {
+    pub fn leaf_mode(&self) -> LeafMode {
+        match self {
+            EntriesNew::Committed(_) => LeafMode::Committed,
+            EntriesNew::Plain(_) => LeafMode::Plain,
+        }
+    }
+
+    pub fn len(&self) -> usize {
+        match self {
+            EntriesNew::Committed(entries) => entries.len(),
+            EntriesNew::Plain(leaves) => leaves.len(),
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// The leaf bytes to write to the log, in order: commitments in committed
+    /// mode, the entries themselves in plain mode.
+    pub fn log_leaves(&self) -> Vec<Vec<u8>> {
+        match self {
+            EntriesNew::Committed(entries) => entries.iter().map(|e| e.leaf().to_vec()).collect(),
+            EntriesNew::Plain(leaves) => leaves.clone(),
+        }
+    }
+
+    /// Append every leaf of the batch to `compact`.
+    fn append_to(&self, compact: &mut CompactRange) {
+        match self {
+            EntriesNew::Committed(entries) => {
+                for entry in entries {
+                    compact.append(&entry.leaf());
+                }
+            }
+            EntriesNew::Plain(leaves) => {
+                for leaf in leaves {
+                    compact.append(leaf);
+                }
+            }
+        }
+    }
+}
 
 /// Maximum number of leaves one append proof covers.
 ///
@@ -59,6 +163,8 @@ pub struct AppendStatement {
     pub root_new: Hash,
     pub tree_size_old: u64,
     pub tree_size_new: u64,
+    /// Whether the appended leaves are entry commitments or plain entries.
+    pub leaf_mode: LeafMode,
     /// `None` when the batch was appended without a policy check.
     pub policy: Option<PolicyStatement>,
 }
@@ -85,21 +191,20 @@ pub struct PolicyWitness {
     pub window_not_after: u64,
 }
 
-/// The prover's private input: the old frontier, the new leaves, and the
-/// optional policy inputs.
+/// The prover's private input: the old frontier, the new entries (with their
+/// nonces in committed mode), and the optional policy inputs.
 ///
-/// Never send this to a verifier. Its `Debug` output omits leaf contents,
-/// state, and salts so they do not leak into logs.
+/// Never send this to a verifier or write it to the log. Its `Debug` output
+/// omits entries, nonces, state, and salts so they do not leak into logs.
 #[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct AppendWitness {
     /// Compact range of the old tree: subtree roots, largest first.
     pub frontier_old: Vec<Hash>,
     /// Leaf count of the old tree.
     pub tree_size_old: u64,
-    /// Leaf data to append, in log order. Encoded as byte strings, which
-    /// the guest decodes with one copy per leaf instead of one call per byte.
-    #[serde(with = "leaves_as_bytes")]
-    pub leaves_new: Vec<Vec<u8>>,
+    /// Entries to append, in log order. Byte strings, which the guest
+    /// decodes with one copy per entry instead of one call per byte.
+    pub entries_new: EntriesNew,
     /// Policy inputs; `None` appends without a policy check.
     pub policy: Option<PolicyWitness>,
 }
@@ -109,7 +214,8 @@ impl fmt::Debug for AppendWitness {
         f.debug_struct("AppendWitness")
             .field("frontier_old_len", &self.frontier_old.len())
             .field("tree_size_old", &self.tree_size_old)
-            .field("leaves_new_count", &self.leaves_new.len())
+            .field("leaf_mode", &self.entries_new.leaf_mode())
+            .field("entries_new_count", &self.entries_new.len())
             .field("policy", &self.policy.is_some())
             .finish()
     }
@@ -146,9 +252,10 @@ pub enum AppendError {
     BatchTooLarge,
 }
 
-/// Append the witness's leaves to the tree its frontier describes and return
+/// Append the witness's entries to the tree its frontier describes and return
 /// the statement, with `policy` left `None`; the guest fills it in after its
-/// policy check.
+/// policy check. In committed mode each leaf is recomputed from its opening,
+/// so the leaves in the tree are bound to the entries the policy sees.
 ///
 /// The old root is computed from the private frontier, so the statement
 /// binds the frontier to `root_old`: a prover who invents a different
@@ -159,7 +266,7 @@ pub fn apply_append(witness: &AppendWitness) -> Result<AppendStatement, AppendEr
     if witness.frontier_old.len() != tree_size_old.count_ones() as usize {
         return Err(AppendError::FrontierShape);
     }
-    let leaves_appended_count = witness.leaves_new.len() as u64;
+    let leaves_appended_count = witness.entries_new.len() as u64;
     if leaves_appended_count > APPEND_BATCH_LEAVES_MAX {
         return Err(AppendError::BatchTooLarge);
     }
@@ -169,9 +276,7 @@ pub fn apply_append(witness: &AppendWitness) -> Result<AppendStatement, AppendEr
 
     let mut compact = CompactRange::from_parts(witness.frontier_old.clone(), tree_size_old);
     let root_old = compact.root();
-    for leaf in &witness.leaves_new {
-        compact.append(leaf);
-    }
+    witness.entries_new.append_to(&mut compact);
     assert_eq!(compact.size(), tree_size_new);
     assert!(tree_size_new >= tree_size_old);
 
@@ -181,6 +286,7 @@ pub fn apply_append(witness: &AppendWitness) -> Result<AppendStatement, AppendEr
         root_new: compact.root(),
         tree_size_old,
         tree_size_new,
+        leaf_mode: witness.entries_new.leaf_mode(),
         policy: None,
     })
 }
@@ -225,7 +331,7 @@ mod tests {
     use crate::{empty_tree_root, hash_node, hash_rfc6962_leaf};
     use alloc::vec;
 
-    fn witness_after(prefix_count: u8, leaves_new: Vec<Vec<u8>>) -> AppendWitness {
+    fn witness_after(prefix_count: u8, entries_new: EntriesNew) -> AppendWitness {
         let mut compact = CompactRange::new();
         for i in 0..prefix_count {
             compact.append(&[i]);
@@ -233,15 +339,31 @@ mod tests {
         AppendWitness {
             frontier_old: compact.frontier().to_vec(),
             tree_size_old: compact.size(),
-            leaves_new,
+            entries_new,
             policy: None,
         }
     }
 
+    fn plain(leaves: Vec<Vec<u8>>) -> EntriesNew {
+        EntriesNew::Plain(leaves)
+    }
+
+    fn committed(entries: &[&[u8]]) -> EntriesNew {
+        let entries = entries.iter().enumerate();
+        EntriesNew::Committed(
+            entries
+                .map(|(i, entry)| CommittedEntry {
+                    nonce: [i as u8 + 0x40; 32],
+                    entry: entry.to_vec(),
+                })
+                .collect(),
+        )
+    }
+
     #[test]
-    fn statement_matches_tree_built_from_scratch() {
+    fn plain_statement_matches_tree_built_from_scratch() {
         // Three old leaves, two new: roots computed by hand per RFC 6962.
-        let witness = witness_after(3, vec![vec![3], vec![4]]);
+        let witness = witness_after(3, plain(vec![vec![3], vec![4]]));
         let statement = apply_append(&witness).unwrap();
 
         let h = |b: u8| hash_rfc6962_leaf(&[b]);
@@ -252,12 +374,50 @@ mod tests {
         assert_eq!(statement.root_old, root_old);
         assert_eq!(statement.root_new, root_new);
         assert_eq!((statement.tree_size_old, statement.tree_size_new), (3, 5));
+        assert_eq!(statement.leaf_mode, LeafMode::Plain);
         assert_eq!(statement.policy, None);
     }
 
     #[test]
+    fn committed_statement_appends_commitments_not_entries() {
+        let witness = witness_after(1, committed(&[b"alpha", b"beta"]));
+        let statement = apply_append(&witness).unwrap();
+        assert_eq!(statement.leaf_mode, LeafMode::Committed);
+
+        // Leaves are SHA-256("arbor/leaf/v1" || nonce || entry), then RFC 6962.
+        let leaf = |nonce: u8, entry: &[u8]| hash_rfc6962_leaf(&commit_entry(&[nonce; 32], entry));
+        let left = hash_node(&hash_rfc6962_leaf(&[0]), &leaf(0x40, b"alpha"));
+        assert_eq!(statement.root_new, hash_node(&left, &leaf(0x41, b"beta")));
+
+        // The same entries appended in plain give a different root, and so
+        // does the same entry under another nonce.
+        let as_plain = witness_after(1, plain(vec![b"alpha".to_vec(), b"beta".to_vec()]));
+        assert_ne!(
+            apply_append(&as_plain).unwrap().root_new,
+            statement.root_new
+        );
+        let mut other_nonce = witness.clone();
+        let EntriesNew::Committed(entries) = &mut other_nonce.entries_new else {
+            unreachable!()
+        };
+        entries[1].nonce[0] ^= 1;
+        assert_ne!(
+            apply_append(&other_nonce).unwrap().root_new,
+            statement.root_new
+        );
+
+        assert_eq!(
+            witness.entries_new.log_leaves(),
+            vec![
+                commit_entry(&[0x40; 32], b"alpha").to_vec(),
+                commit_entry(&[0x41; 32], b"beta").to_vec()
+            ]
+        );
+    }
+
+    #[test]
     fn empty_batch_keeps_root() {
-        let witness = witness_after(0, vec![]);
+        let witness = witness_after(0, committed(&[]));
         let statement = apply_append(&witness).unwrap();
         assert_eq!(statement.root_old, empty_tree_root());
         assert_eq!(statement.root_new, empty_tree_root());
@@ -266,7 +426,7 @@ mod tests {
 
     #[test]
     fn forged_frontier_changes_old_root() {
-        let honest = witness_after(5, vec![b"x".to_vec()]);
+        let honest = witness_after(5, committed(&[b"x"]));
         let mut forged = honest.clone();
         forged.frontier_old[1][0] ^= 1;
         let honest_statement = apply_append(&honest).unwrap();
@@ -277,7 +437,7 @@ mod tests {
 
     #[test]
     fn frontier_shape_is_checked() {
-        let mut witness = witness_after(5, vec![]);
+        let mut witness = witness_after(5, committed(&[]));
         witness.frontier_old.pop();
         assert_eq!(apply_append(&witness), Err(AppendError::FrontierShape));
     }
@@ -286,7 +446,7 @@ mod tests {
     fn statement_holds_only_public_fields() {
         // Exhaustive destructuring: adding a field to the public statement
         // fails to compile here, so it cannot happen without review.
-        let witness = witness_after(2, vec![b"private".to_vec()]);
+        let witness = witness_after(2, committed(&[b"private"]));
         let statement = apply_append(&witness).unwrap();
         let AppendStatement {
             version: _,
@@ -294,6 +454,7 @@ mod tests {
             root_new: _,
             tree_size_old: _,
             tree_size_new: _,
+            leaf_mode: _,
             policy: _,
         } = statement;
         let PolicyStatement {
@@ -314,58 +475,67 @@ mod tests {
 
         let proof = AppendProof::new(statement, vec![0xAA; 8]);
         let json = serde_json::to_string(&proof).unwrap();
-        assert!(!json.contains("leaves"), "{json}");
+        assert!(!json.contains("entries"), "{json}");
+        assert!(!json.contains("nonce"), "{json}");
         assert!(!json.contains("frontier"), "{json}");
         // b"private" as JSON bytes would be [112,114,105,...].
         assert!(!json.contains("112,114,105"), "{json}");
     }
 
     #[test]
-    fn version_1_bundle_with_plaintext_leaves_is_rejected() {
+    fn older_bundles_are_rejected() {
         let v1 = r#"{"input":{"frontier":[],"tree_size":0,"new_leaves":[[1]]},
             "output":{"old_root":[],"new_root":[],"old_size":0,"new_size":1},
             "proof_bytes":[]}"#;
         assert!(serde_json::from_str::<AppendProof>(v1).is_err());
 
-        // Extra fields cannot ride along with a v2 bundle either.
-        let statement = apply_append(&witness_after(0, vec![])).unwrap();
+        // A v2 statement has no leaf_mode and does not parse as v3.
+        let statement = apply_append(&witness_after(0, committed(&[]))).unwrap();
         let mut value = serde_json::to_value(AppendProof::new(statement, vec![])).unwrap();
-        value["leaves_new"] = serde_json::json!([[1, 2, 3]]);
+        value["statement"]
+            .as_object_mut()
+            .unwrap()
+            .remove("leaf_mode");
+        assert!(serde_json::from_value::<AppendProof>(value).is_err());
+
+        // Extra fields cannot ride along either.
+        let mut value = serde_json::to_value(AppendProof::new(statement, vec![])).unwrap();
+        value["entries_new"] = serde_json::json!([[1, 2, 3]]);
         assert!(serde_json::from_value::<AppendProof>(value).is_err());
     }
 
     #[test]
-    fn leaves_encode_like_plain_byte_vectors() {
-        #[derive(Serialize)]
-        struct Plain<'a> {
-            frontier_old: &'a [Hash],
-            tree_size_old: u64,
-            leaves_new: &'a [Vec<u8>],
-            policy: Option<PolicyWitness>,
+    fn witness_round_trips_in_both_modes() {
+        for entries in [
+            plain(vec![vec![], vec![7; 200], b"abc".to_vec()]),
+            committed(&[b"", &[7; 200], b"abc"]),
+        ] {
+            let witness = witness_after(3, entries);
+            let json = serde_json::to_vec(&witness).unwrap();
+            assert_eq!(
+                serde_json::from_slice::<AppendWitness>(&json).unwrap(),
+                witness
+            );
         }
-        let witness = witness_after(3, vec![vec![], vec![7; 200], b"abc".to_vec()]);
-        let plain = Plain {
-            frontier_old: &witness.frontier_old,
-            tree_size_old: witness.tree_size_old,
-            leaves_new: &witness.leaves_new,
-            policy: None,
-        };
+        // Plain leaves keep the encoding of a plain Vec<Vec<u8>>.
+        let leaves = vec![vec![1u8, 2], vec![3]];
         assert_eq!(
-            serde_json::to_string(&witness).unwrap(),
-            serde_json::to_string(&plain).unwrap()
-        );
-        let json = serde_json::to_vec(&witness).unwrap();
-        assert_eq!(
-            serde_json::from_slice::<AppendWitness>(&json).unwrap(),
-            witness
+            serde_json::to_value(plain(leaves.clone())).unwrap()["Plain"],
+            serde_json::to_value(&leaves).unwrap()
         );
     }
 
     #[test]
-    fn witness_debug_hides_leaves() {
-        let witness = witness_after(1, vec![b"secret-entry".to_vec()]);
+    fn witness_debug_hides_entries_and_nonces() {
+        let witness = witness_after(1, committed(&[b"secret-entry"]));
         let text = alloc::format!("{witness:?}");
         assert!(!text.contains("[115, 101"), "{text}"); // b"se" as decimal bytes
-        assert!(text.contains("leaves_new_count: 1"), "{text}");
+        assert!(!text.contains("64, 64"), "{text}"); // the 0x40 nonce bytes
+        assert!(text.contains("entries_new_count: 1"), "{text}");
+        let entry = CommittedEntry {
+            nonce: [9; 32],
+            entry: b"secret".to_vec(),
+        };
+        assert!(!alloc::format!("{entry:?}").contains("115"));
     }
 }

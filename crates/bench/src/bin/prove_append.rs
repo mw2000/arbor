@@ -2,7 +2,7 @@
 //! peak resident memory it reports belongs to that batch alone.
 //!
 //! ```sh
-//! cargo run --release -p arbor-bench --bin prove_append -- 256 [leaf_bytes] [tree_size_old]
+//! cargo run --release -p arbor-bench --bin prove_append -- 256 [leaf_bytes] [tree_size_old] [committed|plain]
 //! ```
 //!
 //! Prints one JSON line: trace length, prove and verify time, proof size,
@@ -13,7 +13,10 @@ extern crate jolt_inlines_sha2;
 
 use std::time::Instant;
 
-use arbor_core::{AppendProof, AppendWitness, CompactRange, APPEND_BATCH_LEAVES_MAX};
+use arbor_core::{
+    AppendProof, AppendWitness, CommittedEntry, CompactRange, EntriesNew, LeafMode,
+    APPEND_BATCH_LEAVES_MAX,
+};
 use arbor_verify::Verifier;
 use jolt_sdk::PrivateInput;
 
@@ -32,9 +35,14 @@ fn main() {
         .get(3)
         .map_or(TREE_SIZE_OLD_DEFAULT, |a| a.parse().expect("tree size"));
     assert!(leaves_count <= APPEND_BATCH_LEAVES_MAX);
+    let leaf_mode = match args.get(4).map(String::as_str) {
+        None | Some("committed") => LeafMode::Committed,
+        Some("plain") => LeafMode::Plain,
+        Some(other) => panic!("leaf mode must be committed or plain, got {other}"),
+    };
     assert!(leaf_bytes <= LEAF_BYTES_MAX);
 
-    let witness = witness(tree_size_old, leaves_count, leaf_bytes);
+    let witness = witness(tree_size_old, leaves_count, leaf_bytes, leaf_mode);
     let witness_bytes = jolt_sdk::postcard::to_stdvec(&witness).unwrap().len();
 
     // ARBOR_BENCH_TRACE_ONLY=1: report the trace length without proving.
@@ -47,7 +55,7 @@ fn main() {
             .map(|(name, count)| format!("\"{name}\":{count}"))
             .collect();
         println!(
-            "{{\"leaves\":{leaves_count},\"leaf_bytes\":{leaf_bytes},\"tree_size_old\":{tree_size_old},\
+            "{{\"leaves\":{leaves_count},\"leaf_mode\":\"{leaf_mode:?}\",\"leaf_bytes\":{leaf_bytes},\"tree_size_old\":{tree_size_old},\
 \"trace_length\":{},\"instructions\":{{{}}}}}",
             summary.trace_len(),
             top.join(",")
@@ -80,7 +88,7 @@ fn main() {
     let verify_ms = started.elapsed().as_millis();
 
     println!(
-        "{{\"leaves\":{leaves_count},\"leaf_bytes\":{leaf_bytes},\"tree_size_old\":{tree_size_old},\
+        "{{\"leaves\":{leaves_count},\"leaf_mode\":\"{leaf_mode:?}\",\"leaf_bytes\":{leaf_bytes},\"tree_size_old\":{tree_size_old},\
 \"witness_bytes\":{witness_bytes},\"trace_length\":{trace_length},\"setup_ms\":{setup_ms},\
 \"prove_ms\":{prove_ms},\"verify_ms\":{verify_ms},\"proof_bytes\":{},\
 \"rss_after_setup_mib\":{rss_after_setup_mib},\"rss_peak_mib\":{}}}",
@@ -89,23 +97,40 @@ fn main() {
     );
 }
 
-fn witness(tree_size_old: u64, leaves_count: u64, leaf_bytes: usize) -> AppendWitness {
+fn witness(
+    tree_size_old: u64,
+    leaves_count: u64,
+    leaf_bytes: usize,
+    leaf_mode: LeafMode,
+) -> AppendWitness {
     // Build the old frontier without hashing a million leaves: any frontier
     // of the right shape is a valid old tree for proving cost.
     let frontier_old = (0..tree_size_old.count_ones())
         .map(|i| [i as u8 + 1; 32])
         .collect();
     let compact = CompactRange::from_parts(frontier_old, tree_size_old);
+    let entries = (0..leaves_count).map(|i| {
+        let mut entry = vec![0u8; leaf_bytes];
+        entry[..8].copy_from_slice(&i.to_le_bytes());
+        entry
+    });
+    let entries_new = match leaf_mode {
+        LeafMode::Plain => EntriesNew::Plain(entries.collect()),
+        // Fixed nonces: proving cost does not depend on their values.
+        LeafMode::Committed => EntriesNew::Committed(
+            entries
+                .enumerate()
+                .map(|(i, entry)| CommittedEntry {
+                    nonce: [i as u8; 32],
+                    entry,
+                })
+                .collect(),
+        ),
+    };
     AppendWitness {
         frontier_old: compact.frontier().to_vec(),
         tree_size_old,
-        leaves_new: (0..leaves_count)
-            .map(|i| {
-                let mut leaf = vec![0u8; leaf_bytes];
-                leaf[..8].copy_from_slice(&i.to_le_bytes());
-                leaf
-            })
-            .collect(),
+        entries_new,
         policy: None,
     }
 }

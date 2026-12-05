@@ -261,7 +261,9 @@ impl<L: LogBackend, W: LogWriter, S: Store, P: Prover> Node<L, W, S, P> {
                 witness: AppendWitness {
                     frontier_old: checkpoint.frontier,
                     tree_size_old: local_size,
-                    leaves_new: leaves,
+                    // Leaves read back from the log; the commitment flow
+                    // (submission_entries) will prove openings instead.
+                    entries_new: arbor_core::EntriesNew::Plain(leaves),
                     policy: None,
                 },
                 state: ProofJobState::Pending,

@@ -10,8 +10,8 @@ extern crate jolt_inlines_sha2;
 use std::sync::OnceLock;
 
 use arbor_core::{
-    apply_append, AppendProof, AppendStatement, AppendWitness, BatchTree, CompactRange,
-    EntryReceipt, PolicyStatement, PolicyWitness,
+    apply_append, AppendProof, AppendStatement, AppendWitness, BatchTree, CommittedEntry,
+    CompactRange, EntriesNew, EntryReceipt, LeafMode, PolicyStatement, PolicyWitness,
 };
 use arbor_policy::{EntryBuilder, Policy, State, TimeRule};
 use arbor_verify::{Verifier, VerifyError};
@@ -54,11 +54,39 @@ fn witness_with_history(tree_size_old: u64, leaves_new_count: u64) -> AppendWitn
     AppendWitness {
         frontier_old: compact.frontier().to_vec(),
         tree_size_old,
-        leaves_new: (tree_size_old..tree_size_old + leaves_new_count)
-            .map(leaf)
-            .collect(),
+        entries_new: committed(
+            (tree_size_old..tree_size_old + leaves_new_count)
+                .map(leaf)
+                .collect(),
+        ),
         policy: None,
     }
+}
+
+/// Each entry gets a distinct high-entropy nonce derived from its bytes, so
+/// a leak search for nonces cannot match by accident either.
+fn committed(entries: Vec<Vec<u8>>) -> EntriesNew {
+    let entries = entries.into_iter().enumerate();
+    EntriesNew::Committed(
+        entries
+            .map(|(i, entry)| {
+                let mut nonce = [0u8; 32];
+                nonce.copy_from_slice(&leaf(1_000_000 + i as u64)[..32]);
+                CommittedEntry { nonce, entry }
+            })
+            .collect(),
+    )
+}
+
+/// The private bytes of a committed witness: entries and nonces.
+fn opened(witness: &AppendWitness) -> Vec<Vec<u8>> {
+    let EntriesNew::Committed(entries) = &witness.entries_new else {
+        panic!("committed witness expected")
+    };
+    let entries_bytes = entries.iter().map(|e| e.entry.clone());
+    entries_bytes
+        .chain(entries.iter().map(|e| e.nonce.to_vec()))
+        .collect()
 }
 
 /// Three entries in a strictly increasing time policy, onto a 2-leaf log.
@@ -68,10 +96,12 @@ fn witness_with_policy() -> AppendWitness {
         ..Policy::default()
     };
     let mut witness = witness_with_history(2, 0);
-    witness.leaves_new = [1_000u64, 1_001, 1_005]
-        .iter()
-        .map(|t| EntryBuilder::new(*t).build(&[0; 32], |_| [0; 64]))
-        .collect();
+    witness.entries_new = committed(
+        [1_000u64, 1_001, 1_005]
+            .iter()
+            .map(|t| EntryBuilder::new(*t).build(&[0; 32], |_| [0; 64]))
+            .collect(),
+    );
     witness.policy = Some(PolicyWitness {
         policy_bytes: policy.encode(),
         state_before: State::default().encode(),
@@ -143,11 +173,8 @@ fn proof_bundle_carries_no_leaf_or_frontier_bytes() {
         jolt_sdk::deserialize_verifier_object(&bundle.proof_bytes).unwrap();
     assert!(proof.claims.is_zk(), "prover must run with BlindFold");
 
-    let secrets = fixture
-        .witness
-        .leaves_new
-        .iter()
-        .cloned()
+    let secrets = opened(&fixture.witness)
+        .into_iter()
         .chain(fixture.witness.frontier_old.iter().map(|h| h.to_vec()));
     for secret in secrets {
         // Any 16-byte window of a secret in the proof would be a leak.
@@ -188,7 +215,13 @@ fn forged_frontier_does_not_verify_against_real_history() {
 fn tampered_statement_does_not_verify() {
     let fixture = fixture();
     let real = fixture.honest.statement;
+    assert_eq!(real.leaf_mode, LeafMode::Committed);
     let tampered = [
+        // The same proof read as if the log held plain entries.
+        AppendStatement {
+            leaf_mode: LeafMode::Plain,
+            ..real
+        },
         AppendStatement {
             tree_size_new: real.tree_size_new + 1,
             ..real
@@ -244,12 +277,15 @@ fn verifier_key_round_trips_and_receipts_check() {
     assert!(auditor.verify_append(&fixture.honest).unwrap());
 
     let tree = BatchTree::new(&fixture.witness);
-    let receipt = EntryReceipt {
-        statement: fixture.honest.statement,
-        inclusion: tree.inclusion_proof(6).unwrap(),
-    };
+    let receipt = tree.receipt(&fixture.honest.statement, 6).unwrap();
+    assert!(receipt.nonce.is_some());
     assert!(Verifier::verify_receipt(&receipt, &leaf(6)));
     assert!(!Verifier::verify_receipt(&receipt, &leaf(5)));
+    let without_opening = EntryReceipt {
+        nonce: None,
+        ..receipt
+    };
+    assert!(!Verifier::verify_receipt(&without_opening, &leaf(6)));
 }
 
 fn contains(haystack: &[u8], needle: &[u8]) -> bool {

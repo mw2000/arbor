@@ -243,7 +243,7 @@ fn read_job(row: &Row<'_>) -> rusqlite::Result<(ProofJob, Vec<u8>, String)> {
         witness: AppendWitness {
             frontier_old: Vec::new(),
             tree_size_old: 0,
-            leaves_new: Vec::new(),
+            entries_new: arbor_core::EntriesNew::Plain(Vec::new()),
             policy: None,
         },
         state: ProofJobState::Pending,

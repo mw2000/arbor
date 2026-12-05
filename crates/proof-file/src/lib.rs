@@ -1,5 +1,7 @@
-//! The portable Arbor proof file (`arbor-proof`, version 1) and entry receipt
-//! file (`arbor-receipt`, version 1).
+//! The portable Arbor proof file (`arbor-proof`, version 2) and entry receipt
+//! file (`arbor-receipt`, version 2). Version 2 carries the statement's
+//! `leaf_mode` and, in receipts, the nonce that opens the owner's committed
+//! leaf.
 //!
 //! A proof file is everything an auditor needs to check one batch without
 //! talking to the operator: the public [`AppendStatement`], the
@@ -17,7 +19,8 @@
 //! CLI (`crates/cli`) checks anchors and chains.
 
 use arbor_core::{
-    AppendProof, AppendStatement, EntryReceipt, Hash, InclusionProof, PolicyStatement,
+    AppendProof, AppendStatement, EntryReceipt, Hash, InclusionProof, LeafMode, Nonce,
+    PolicyStatement,
 };
 use base64::engine::general_purpose::STANDARD as BASE64;
 use base64::Engine as _;
@@ -26,11 +29,11 @@ use serde::{Deserialize, Serialize};
 /// `format` field of a proof file.
 pub const PROOF_FILE_FORMAT: &str = "arbor-proof";
 /// The proof file version this crate reads and writes.
-pub const PROOF_FILE_VERSION: u32 = 1;
+pub const PROOF_FILE_VERSION: u32 = 2;
 /// `format` field of a receipt file.
 pub const RECEIPT_FILE_FORMAT: &str = "arbor-receipt";
 /// The receipt file version this crate reads and writes.
-pub const RECEIPT_FILE_VERSION: u32 = 1;
+pub const RECEIPT_FILE_VERSION: u32 = 2;
 
 /// Largest proof or receipt file accepted, in bytes.
 pub const FILE_BYTES_MAX: usize = 32 << 20;
@@ -198,8 +201,11 @@ pub struct ReceiptFile {
     pub statement: AppendStatement,
     pub leaf_index: u64,
     pub inclusion: Vec<Hash>,
-    /// The entry bytes (the log leaf). Only the owner receives a receipt.
+    /// The entry bytes. Only the owner receives a receipt.
     pub entry: Vec<u8>,
+    /// Opens the committed leaf to `entry`; `None` when the statement's
+    /// `leaf_mode` is plain (the log leaf is the entry itself).
+    pub nonce: Option<Nonce>,
 }
 
 impl ReceiptFile {
@@ -211,6 +217,7 @@ impl ReceiptFile {
                 tree_size: self.statement.tree_size_new,
                 hashes: self.inclusion.clone(),
             },
+            nonce: self.nonce,
         }
     }
 
@@ -224,6 +231,7 @@ impl ReceiptFile {
             leaf_index: self.leaf_index,
             inclusion: self.inclusion.iter().map(|h| hex(h)).collect(),
             entry: hex(&self.entry),
+            nonce: self.nonce.map(|nonce| hex(&nonce)),
         };
         let mut json = serde_json::to_string_pretty(&wire).expect("serializable");
         json.push('\n');
@@ -239,6 +247,11 @@ impl ReceiptFile {
             leaf_index: wire.leaf_index,
             inclusion: hashes("inclusion", &wire.inclusion, INCLUSION_HASHES_MAX)?,
             entry: unhex(&wire.entry).ok_or_else(|| bad("entry", "hex"))?,
+            nonce: wire
+                .nonce
+                .as_deref()
+                .map(|n| hash("nonce", n))
+                .transpose()?,
         })
     }
 }
@@ -307,6 +320,7 @@ struct ReceiptWire {
     leaf_index: u64,
     inclusion: Vec<String>,
     entry: String,
+    nonce: Option<String>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -317,6 +331,7 @@ struct StatementWire {
     tree_size_new: u64,
     root_old: String,
     root_new: String,
+    leaf_mode: LeafMode,
     policy: Option<PolicyWire>,
 }
 
@@ -354,6 +369,7 @@ impl From<&AppendStatement> for StatementWire {
             tree_size_new: statement.tree_size_new,
             root_old: hex(&statement.root_old),
             root_new: hex(&statement.root_new),
+            leaf_mode: statement.leaf_mode,
             policy: statement.policy.map(|policy| PolicyWire {
                 policy_id: hex(&policy.policy_id),
                 state_before: hex(&policy.state_before),
@@ -388,6 +404,7 @@ impl StatementWire {
             root_new: hash("statement.root_new", &self.root_new)?,
             tree_size_old: self.tree_size_old,
             tree_size_new: self.tree_size_new,
+            leaf_mode: self.leaf_mode,
             policy,
         })
     }
@@ -520,11 +537,12 @@ mod tests {
     fn sample() -> ProofFile {
         ProofFile {
             statement: AppendStatement {
-                version: 2,
+                version: 3,
                 root_old: [1; 32],
                 root_new: [2; 32],
                 tree_size_old: 3,
                 tree_size_new: 5,
+                leaf_mode: LeafMode::Committed,
                 policy: Some(PolicyStatement {
                     policy_id: [3; 32],
                     state_before: [4; 32],
@@ -564,17 +582,20 @@ mod tests {
             leaf_index: 4,
             inclusion: vec![[1; 32], [2; 32]],
             entry: b"entry".to_vec(),
+            nonce: Some([7; 32]),
         };
         let json = receipt.to_json();
+        assert!(json.contains("\"leaf_mode\": \"committed\""), "{json}");
         assert_eq!(ReceiptFile::from_json(json.as_bytes()).unwrap(), receipt);
         assert_eq!(receipt.entry_receipt().inclusion.tree_size, 5);
+        assert_eq!(receipt.entry_receipt().nonce, Some([7; 32]));
     }
 
     #[test]
     fn json_uses_hex_and_base64() {
         let json = sample().to_json();
         assert!(json.contains("\"format\": \"arbor-proof\""), "{json}");
-        assert!(json.contains("\"version\": 1"), "{json}");
+        assert!(json.contains("\"version\": 2"), "{json}");
         assert!(json.contains(&"02".repeat(32)), "{json}");
         assert!(json.contains("\"proof\": \"BwgJ\""), "{json}");
         assert!(json.contains("\"kind\": \"checkpoint\""), "{json}");
@@ -583,16 +604,16 @@ mod tests {
     #[test]
     fn rejects_other_formats_versions_and_unknown_fields() {
         let mut value: serde_json::Value = serde_json::from_str(&sample().to_json()).unwrap();
-        value["version"] = 2.into();
+        value["version"] = 1.into();
         assert_eq!(
             ProofFile::from_json(value.to_string().as_bytes()),
             Err(FormatError::UnsupportedVersion {
                 format: PROOF_FILE_FORMAT,
-                found: 2,
-                supported: 1
+                found: 1,
+                supported: 2
             })
         );
-        value["version"] = 1.into();
+        value["version"] = 2.into();
         value["format"] = "arbor-receipt".into();
         assert!(matches!(
             ProofFile::from_json(value.to_string().as_bytes()),

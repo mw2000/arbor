@@ -52,7 +52,8 @@ impl SyncOutcome {
         arbor_core::AppendWitness {
             frontier_old: self.frontier_old.clone(),
             tree_size_old: self.size_old,
-            leaves_new: self.leaves.clone(),
+            // Plain: these leaves were read from the (public) tile log.
+            entries_new: arbor_core::EntriesNew::Plain(self.leaves.clone()),
             policy: None,
         }
     }

@@ -2,7 +2,7 @@ use crate::{Hash, HASH_BYTES};
 
 /// SHA-256 over the concatenation of `parts`. Uses the Jolt inline on RISC-V
 /// targets (guest) and the `sha2` crate on all other targets (host).
-fn sha256_parts(parts: &[&[u8]]) -> Hash {
+pub(crate) fn sha256_parts(parts: &[&[u8]]) -> Hash {
     #[cfg(any(target_arch = "riscv32", target_arch = "riscv64"))]
     {
         let mut hasher = jolt_inlines_sha2::Sha256::new();
@@ -39,6 +39,23 @@ pub fn hash_rfc6962_leaf(data: &[u8]) -> Hash {
     sha256_parts(&[&[0x00], data])
 }
 
+/// Domain separator for entry commitments. Fixed length, as is the nonce, so
+/// `domain || nonce || entry` parses one way.
+pub const LEAF_COMMITMENT_DOMAIN: &[u8; 13] = b"arbor/leaf/v1";
+
+/// Random bytes that hide an entry inside its commitment.
+pub type Nonce = [u8; 32];
+
+/// The leaf a committed-mode log stores for `entry`:
+/// SHA-256(`LEAF_COMMITMENT_DOMAIN` || nonce || entry).
+///
+/// Hiding: with a uniformly random nonce the leaf reveals nothing about the
+/// entry, even a guessable one. Binding: opening one leaf to two entries
+/// needs a SHA-256 collision.
+pub fn commit_entry(nonce: &Nonce, entry: &[u8]) -> Hash {
+    sha256_parts(&[LEAF_COMMITMENT_DOMAIN, nonce, entry])
+}
+
 /// Root of an empty tree (0 leaves): SHA-256("") per RFC 6962 section 2.1.
 pub fn empty_tree_root() -> Hash {
     sha256_parts(&[])
@@ -47,6 +64,20 @@ pub fn empty_tree_root() -> Hash {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn commitment_is_domain_separated_sha256() {
+        use sha2::{Digest, Sha256};
+        let nonce = [7u8; 32];
+        let mut preimage = b"arbor/leaf/v1".to_vec();
+        preimage.extend_from_slice(&nonce);
+        preimage.extend_from_slice(b"entry");
+        let expected: Hash = Sha256::digest(&preimage).into();
+        assert_eq!(commit_entry(&nonce, b"entry"), expected);
+        // Different nonce, different leaf; and never the plain leaf hash.
+        assert_ne!(commit_entry(&[8u8; 32], b"entry"), expected);
+        assert_ne!(commit_entry(&nonce, b"entry"), hash_rfc6962_leaf(b"entry"));
+    }
 
     #[test]
     fn known_answers() {

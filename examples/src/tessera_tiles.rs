@@ -120,7 +120,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         "  tree (size {}, root {}) + {} private leaves = (size {}, root {})",
         statement.tree_size_old,
         hex(&statement.root_old),
-        witness.leaves_new.len(),
+        witness.entries_new.len(),
         statement.tree_size_new,
         hex(&statement.root_new)
     );

@@ -13,7 +13,10 @@ use criterion::{black_box, criterion_group, criterion_main, BenchmarkId, Criteri
 
 use arbor_core::proof::{ConsistencyProof, InclusionProof};
 use arbor_core::{hash_node, hash_rfc6962_leaf, CompactRange, Hash};
-use arbor_core::{AppendProof, AppendStatement, AppendWitness, APPEND_STATEMENT_VERSION};
+use arbor_core::{
+    AppendProof, AppendStatement, AppendWitness, CommittedEntry, EntriesNew, LeafMode,
+    APPEND_STATEMENT_VERSION,
+};
 use arbor_store::SqliteProofStore;
 
 // ---------------------------------------------------------------------------
@@ -128,7 +131,7 @@ fn bench_native_prove_append(c: &mut Criterion) {
         let input = AppendWitness {
             frontier_old: cr.frontier().to_vec(),
             tree_size_old: cr.size(),
-            leaves_new: leaves,
+            entries_new: committed(leaves),
             policy: None,
         };
 
@@ -158,7 +161,7 @@ fn bench_native_prove_append_incremental(c: &mut Criterion) {
         let input = AppendWitness {
             frontier_old: cr.frontier().to_vec(),
             tree_size_old: cr.size(),
-            leaves_new: new_leaves,
+            entries_new: committed(new_leaves),
             policy: None,
         };
 
@@ -264,8 +267,22 @@ fn statement(
         root_new,
         tree_size_old,
         tree_size_new,
+        leaf_mode: LeafMode::Committed,
         policy: None,
     }
+}
+
+/// Entries with distinct fixed nonces (benchmarks need no randomness).
+fn committed(entries: Vec<Vec<u8>>) -> EntriesNew {
+    let entries = entries.into_iter().enumerate();
+    EntriesNew::Committed(
+        entries
+            .map(|(i, entry)| CommittedEntry {
+                nonce: [i as u8; 32],
+                entry,
+            })
+            .collect(),
+    )
 }
 
 fn bench_proof_store(c: &mut Criterion) {

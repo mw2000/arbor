@@ -457,11 +457,15 @@ pub struct SyncResult {
 
 impl SyncResult {
     /// Build the guest prover's private `AppendWitness` from this result.
+    ///
+    /// Plain mode: the leaves were read back from the log, so they are
+    /// already public. To prove entries the log stores as commitments, build
+    /// an `EntriesNew::Committed` witness from the openings you hold.
     pub fn to_append_witness(&self) -> arbor_core::AppendWitness {
         arbor_core::AppendWitness {
             frontier_old: self.old_frontier.clone(),
             tree_size_old: self.old_size,
-            leaves_new: self.leaf_values.clone(),
+            entries_new: arbor_core::EntriesNew::Plain(self.leaf_values.clone()),
             policy: None,
         }
     }

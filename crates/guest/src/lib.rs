@@ -12,8 +12,11 @@
 //! # Policy hook
 //!
 //! When the witness carries a [`PolicyWitness`], [`append_checked`] runs
-//! `arbor_policy::check_batch` over exactly the leaf bytes it appends and
-//! puts the resulting [`PolicyStatement`] in the public statement. A batch
+//! `arbor_policy::check_batch` over the opened entries and puts the resulting
+//! [`PolicyStatement`] in the public statement. In committed mode the guest
+//! recomputes each appended leaf as `commit_entry(nonce, entry)` from the
+//! same entry bytes the policy sees, so the log's commitments and the
+//! policed entries cannot diverge. A batch
 //! the policy rejects panics, so no proof of it exists. Without a policy
 //! witness the statement's `policy` is `None`.
 
@@ -23,7 +26,8 @@ extern crate alloc;
 extern crate jolt_inlines_p256;
 
 pub use arbor_core::{
-    apply_append, AppendProof, AppendStatement, AppendWitness, PolicyStatement, PolicyWitness,
+    apply_append, AppendProof, AppendStatement, AppendWitness, CommittedEntry, EntriesNew,
+    LeafMode, PolicyStatement, PolicyWitness,
 };
 
 /// Bytes the private witness may occupy (postcard encoding). Bounds the
@@ -54,14 +58,16 @@ pub fn append_checked(witness: &AppendWitness) -> Result<AppendStatement, GuestE
         not_before: policy.window_not_before,
         not_after: policy.window_not_after,
     };
-    let (checked, _state_after) = arbor_policy::check_batch(
-        &policy.policy_bytes,
-        state,
-        &policy.salt_before,
-        &policy.salt_after,
-        window,
-        &witness.leaves_new,
-    )
+    let (salt_before, salt_after) = (&policy.salt_before, &policy.salt_after);
+    let bytes = &policy.policy_bytes;
+    let (checked, _state_after) = match &witness.entries_new {
+        EntriesNew::Committed(entries) => {
+            arbor_policy::check_batch(bytes, state, salt_before, salt_after, window, entries)
+        }
+        EntriesNew::Plain(leaves) => {
+            arbor_policy::check_batch(bytes, state, salt_before, salt_after, window, leaves)
+        }
+    }
     .map_err(GuestError::Policy)?;
     assert_eq!(
         u64::from(checked.entry_count),
@@ -118,7 +124,15 @@ mod tests {
         AppendWitness {
             frontier_old: vec![],
             tree_size_old: 0,
-            leaves_new: timestamps.iter().map(|t| entry(*t)).collect(),
+            entries_new: EntriesNew::Committed(
+                timestamps
+                    .iter()
+                    .map(|t| CommittedEntry {
+                        nonce: [*t as u8; 32],
+                        entry: entry(*t),
+                    })
+                    .collect(),
+            ),
             policy: Some(PolicyWitness {
                 policy_bytes: policy.encode(),
                 state_before: State::default().encode(),
@@ -130,6 +144,26 @@ mod tests {
         }
     }
 
+    fn opened_entries(witness: &AppendWitness) -> Vec<Vec<u8>> {
+        let EntriesNew::Committed(entries) = &witness.entries_new else {
+            panic!("committed witness expected")
+        };
+        entries.iter().map(|e| e.entry.clone()).collect()
+    }
+
+    #[test]
+    fn committed_policy_run_appends_commitments_of_policed_entries() {
+        let witness = time_policy_witness(&[100, 150, 200]);
+        let statement = append_checked(&witness).unwrap();
+        assert_eq!(statement.leaf_mode, LeafMode::Committed);
+        let mut compact = CompactRange::new();
+        for (t, opened) in [100u64, 150, 200].iter().zip(opened_entries(&witness)) {
+            compact.append(&arbor_core::commit_entry(&[*t as u8; 32], &opened));
+        }
+        assert_eq!(statement.root_new, compact.root());
+        assert_eq!(statement.policy.unwrap().entry_count, 3);
+    }
+
     #[test]
     fn native_run_matches_compact_range() {
         let mut compact = CompactRange::new();
@@ -137,7 +171,7 @@ mod tests {
         let witness = AppendWitness {
             frontier_old: compact.frontier().to_vec(),
             tree_size_old: compact.size(),
-            leaves_new: vec![b"b".to_vec(), b"c".to_vec()],
+            entries_new: EntriesNew::Plain(vec![b"b".to_vec(), b"c".to_vec()]),
             policy: None,
         };
         let root_old = compact.root();
@@ -168,7 +202,7 @@ mod tests {
             &pw.salt_before,
             &pw.salt_after,
             window,
-            &witness.leaves_new,
+            &opened_entries(&witness),
         )
         .unwrap();
         assert_eq!(policy.policy_id, expected.policy_id.0);
@@ -213,7 +247,7 @@ mod tests {
         let witness = AppendWitness {
             frontier_old: vec![],
             tree_size_old: 3,
-            leaves_new: vec![],
+            entries_new: EntriesNew::Committed(vec![]),
             policy: None,
         };
         prove_append(jolt::PrivateInput::new(witness));
