@@ -29,7 +29,9 @@ pub const REPORT_FORMAT: &str = "arbor-audit-report";
 /// 2: `batches[].leaves`, `entries`, and `manifests`, and the chain's
 /// `leaves_total`, `entries_total`, and `manifests_total`. Leaves are
 /// entries plus signed manifest leaves (statement v5's `manifest_count`).
-pub const REPORT_VERSION: u32 = 2;
+/// 3: `batches[].transitions` and `transitions_total` (statement v8
+/// `transition_count`); `entries` no longer counts transition leaves.
+pub const REPORT_VERSION: u32 = 3;
 
 #[derive(Clone, Debug, Serialize)]
 pub struct AuditReport {
@@ -51,13 +53,11 @@ pub struct AuditReport {
     pub origin: Option<String>,
     pub trusted_start: StartReport,
     pub batches: Vec<BatchReport>,
-    /// Leaves appended across the chain: entries plus manifest leaves.
+    /// Leaves appended across the chain: entries, manifests, and transitions.
     pub leaves_total: u64,
     pub entries_total: u64,
     pub manifests_total: u64,
-    /// Whether any batch may hold policy transition leaves, which
-    /// `entries_total` then counts: the statement does not count them yet.
-    pub transitions_possible: bool,
+    pub transitions_total: u64,
     pub head: Option<HeadReport>,
     pub live_log: Option<LiveReport>,
     /// What each `--witness-url` showed.
@@ -104,14 +104,13 @@ pub struct BatchReport {
     pub statement: AppendStatement,
     pub tree_size_old: u64,
     pub tree_size_new: u64,
-    /// Leaves this batch appended: entries plus manifest leaves.
+    /// Leaves this batch appended: entries, manifests, and transitions.
     pub leaves: u64,
-    /// Entries this batch appended, and manifest leaves; they sum to `leaves`.
+    /// Entries, signed manifest leaves, and policy transition leaves
+    /// (statement v8); they sum to `leaves`.
     pub entries: u64,
     pub manifests: u64,
-    /// The batch switched the policy or carries an announced change, so
-    /// `entries` may include policy transition leaves.
-    pub transitions_possible: bool,
+    pub transitions: u64,
     pub root_new: String,
     pub window: Option<[u64; 2]>,
     pub state_after: Option<String>,
@@ -237,7 +236,7 @@ pub fn audit_chain(
         batches: Vec::new(),
         leaves_total: 0,
         entries_total: 0,
-        transitions_possible: false,
+        transitions_total: 0,
         manifests_total: 0,
         head: None,
         live_log: None,
@@ -299,7 +298,7 @@ pub fn audit_chain(
         report.leaves_total += batch.leaves;
         report.entries_total += batch.entries;
         report.manifests_total += batch.manifests;
-        report.transitions_possible |= batch.transitions_possible;
+        report.transitions_total += batch.transitions;
         report.batches.push(batch);
     }
     assert!(!report.batches.is_empty());
@@ -389,21 +388,22 @@ fn check_batch(
         tree_size_new = statement.tree_size_new,
         "batch verified"
     );
-    // The guest proves `manifest_count <= entry_count`; the chain check
-    // tied `entry_count` to the leaves appended.
+    // The guest and the chain check prove manifest_count + transition_count
+    // <= entry_count, and tie entry_count to the leaves appended.
     let manifests = statement.policy.map_or(0, |p| u64::from(p.manifest_count));
-    assert!(manifests <= statement.leaves_appended_count());
+    let transitions = statement
+        .policy
+        .map_or(0, |p| u64::from(p.transition_count));
+    assert!(manifests + transitions <= statement.leaves_appended_count());
     let batch = BatchReport {
         file: path.display().to_string(),
         statement: *statement,
         tree_size_old: statement.tree_size_old,
         tree_size_new: statement.tree_size_new,
         leaves: statement.leaves_appended_count(),
-        entries: statement.leaves_appended_count() - manifests,
+        entries: statement.leaves_appended_count() - manifests - transitions,
         manifests,
-        transitions_possible: statement
-            .policy
-            .is_some_and(|p| p.transition_index.is_some() || p.pending_policy_id.is_some()),
+        transitions,
         root_new: hex(&statement.root_new),
         window: statement
             .policy
@@ -671,7 +671,7 @@ pub fn render(report: &AuditReport) -> String {
             counts(
                 report.entries_total,
                 report.manifests_total,
-                report.transitions_possible
+                report.transitions_total
             ),
             report.batches.len(),
             if report.batches.len() == 1 { "" } else { "es" }
@@ -688,19 +688,24 @@ pub fn render(report: &AuditReport) -> String {
     out
 }
 
-/// "3 entries + 1 manifest", or "3 entries" when there are no manifests.
-/// With `transitions`, the statement counted policy transition leaves as
-/// entries, and the text says so.
-pub fn counts(entries: u64, manifests: u64, transitions: bool) -> String {
-    let entries_text = match transitions {
-        false => format!("{entries} entr{}", if entries == 1 { "y" } else { "ies" }),
-        true => format!("{entries} entries and policy transitions"),
-    };
-    match manifests {
-        0 => entries_text,
-        1 => format!("{entries_text} + 1 manifest"),
-        _ => format!("{entries_text} + {manifests} manifests"),
+/// "3 entries + 1 manifest + 2 transitions"; zero counts after the entries
+/// are left out.
+pub fn counts(entries: u64, manifests: u64, transitions: u64) -> String {
+    let plural = |n: u64, one: &str, many: &str| format!("{n} {}", if n == 1 { one } else { many });
+    let mut text = plural(entries, "entry", "entries");
+    if manifests > 0 {
+        text.push_str(&format!(
+            " + {}",
+            plural(manifests, "manifest", "manifests")
+        ));
     }
+    if transitions > 0 {
+        text.push_str(&format!(
+            " + {}",
+            plural(transitions, "transition", "transitions")
+        ));
+    }
+    text
 }
 
 fn render_batch(line: &mut impl FnMut(String), index: usize, batch: &BatchReport) {
@@ -712,7 +717,7 @@ fn render_batch(line: &mut impl FnMut(String), index: usize, batch: &BatchReport
         index + 1,
         batch.tree_size_old,
         batch.tree_size_new,
-        counts(batch.entries, batch.manifests, batch.transitions_possible)
+        counts(batch.entries, batch.manifests, batch.transitions)
     ));
     line(format!("        file {}", batch.file));
     line(format!("        root_new {}", short(&batch.root_new)));

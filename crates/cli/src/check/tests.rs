@@ -243,6 +243,8 @@ fn the_report_lists_proven_policy_changes_and_announcements() {
     policy.policy_id_after = [7; 32];
     policy.pending_policy_id = Some([9; 32]);
     policy.pending_effective_time = 4_000;
+    // Statement v8 counts the transition leaf apart from entries.
+    policy.transition_count = 1;
     let report = run_audit(&chain.files, &config(&chain.log, 0));
     assert_eq!(report.verdict, "pass", "{:?}", report.failure);
     // The policy line stays the one the chain started under.
@@ -263,14 +265,17 @@ fn the_report_lists_proven_policy_changes_and_announcements() {
         )),
         "{text}"
     );
-    // The statement does not count transition leaves apart from entries yet,
-    // so the counts must not claim they are all entries.
-    assert!(
-        text.contains("3 -> 5 (+2 entries and policy transitions)"),
-        "{text}"
+    assert_eq!(
+        (
+            report.entries_total,
+            report.transitions_total,
+            report.leaves_total
+        ),
+        (4, 1, 5)
     );
+    assert!(text.contains("3 -> 5 (+1 entry + 1 transition)"), "{text}");
     assert!(
-        text.contains("PASS: 5 entries and policy transitions in 2 batches"),
+        text.contains("PASS: 4 entries + 1 transition in 2 batches"),
         "{text}"
     );
 }

@@ -698,7 +698,7 @@ pub fn render(report: &DisclosureReport) -> String {
         audit::counts(
             chain.entries_total,
             chain.manifests_total,
-            chain.transitions_possible,
+            chain.transitions_total,
         )
     ));
     if chain.verdict != "pass" {
